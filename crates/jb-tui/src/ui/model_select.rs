@@ -5,7 +5,7 @@
 //! [`crate::app`]'s input routing). Над меню — ascii-заставка
 //! [`BANNER`]; узкий или низкий терминал остаётся без неё.
 
-use super::centered_rect;
+use super::{centered_rect, panel_title};
 use crate::app::{App, Focus};
 use jb_core::model::Model;
 use ratatui::Frame;
@@ -84,7 +84,7 @@ pub(super) fn render(f: &mut Frame, app: &mut App) {
         Paragraph::new(lines).block(
             Block::default()
                 .borders(Borders::ALL)
-                .title(" Выберите колонку "),
+                .title(panel_title("Выберите колонку")),
         ),
         card,
     );

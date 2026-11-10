@@ -16,7 +16,7 @@ use crate::app::{App, Focus, Screen};
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Rect};
 use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::Line;
+use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 
 pub fn render(f: &mut Frame, app: &mut App) {
@@ -45,10 +45,21 @@ pub fn render(f: &mut Frame, app: &mut App) {
             Color::Yellow
         };
         f.render_widget(
-            Paragraph::new(status).style(Style::default().fg(color)),
+            Paragraph::new(status).style(Style::default().fg(color).add_modifier(Modifier::BOLD)),
             area,
         );
     }
+}
+
+/// The panel title look shared by every screen: bold cyan — distinct
+/// from the content, quiet enough for text panels.
+pub(super) fn panel_title(label: &str) -> Span<'static> {
+    Span::styled(
+        format!(" {label} "),
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD),
+    )
 }
 
 fn status_line_rect(area: Rect) -> Rect {
@@ -63,7 +74,9 @@ fn status_line_rect(area: Rect) -> Rect {
 /// The log tail with scroll-from-bottom.
 fn log_pane(f: &mut Frame, app: &mut App, area: Rect) {
     app.log_rect = area;
-    let block = Block::default().borders(Borders::ALL).title(" Лог ");
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(panel_title("Лог"));
     let inner = block.inner(area);
     f.render_widget(block, area);
     if inner.width < 4 {

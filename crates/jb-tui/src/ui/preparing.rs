@@ -4,7 +4,7 @@
 //! bring-up log is the content; Esc leaves the tool (nothing is being
 //! written yet).
 
-use super::log_pane;
+use super::{log_pane, panel_title};
 use crate::app::App;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout};
@@ -15,10 +15,18 @@ use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 pub(super) fn render(f: &mut Frame, app: &mut App) {
     let [head, log] = Layout::vertical([Constraint::Length(5), Constraint::Min(3)]).areas(f.area());
 
-    let title = format!(" Подготавливаем колонку: {} ", app.selected_model.label());
+    let title = panel_title(&format!(
+        "Подготавливаем колонку: {}",
+        app.selected_model.label()
+    ));
     let text = vec![
         Line::from(vec![
-            Span::styled("Колонка найдена", Style::default().fg(Color::Green)),
+            Span::styled(
+                "Колонка найдена",
+                Style::default()
+                    .fg(Color::Green)
+                    .add_modifier(Modifier::BOLD),
+            ),
             Span::raw(" — поднимаю рабочий режим"),
         ]),
         Line::from("загрузчик, драйверы — это может занять до полминуты"),
@@ -26,7 +34,6 @@ pub(super) fn render(f: &mut Frame, app: &mut App) {
     f.render_widget(
         Paragraph::new(text)
             .block(Block::default().borders(Borders::ALL).title(title))
-            .style(Style::default().add_modifier(Modifier::DIM))
             .wrap(Wrap { trim: false }),
         head,
     );

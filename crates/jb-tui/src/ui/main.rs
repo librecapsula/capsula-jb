@@ -1,7 +1,7 @@
 //! Screen 3, the working screen: the column info + its backups (top),
 //! the jailbreak settings, the log and the progress + flash button.
 
-use super::{button, checkbox, log_pane};
+use super::{button, checkbox, log_pane, panel_title};
 use crate::app::{ActiveProgress, App, BackupSnapshot, Busy, Focus};
 use jb_core::format::humansize;
 use ratatui::Frame;
@@ -120,7 +120,11 @@ fn render_info(f: &mut Frame, app: &App, area: Rect) {
     }
     f.render_widget(
         Paragraph::new(lines)
-            .block(Block::default().borders(Borders::ALL).title(" Колонка "))
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(panel_title("Колонка")),
+            )
             .wrap(Wrap { trim: false }),
         area,
     );
@@ -129,7 +133,7 @@ fn render_info(f: &mut Frame, app: &App, area: Rect) {
 fn render_backups(f: &mut Frame, app: &mut App, area: Rect) {
     let inner = Block::default()
         .borders(Borders::ALL)
-        .title(" Бэкапы этой колонки ");
+        .title(panel_title("Бэкапы этой колонки"));
     let inner_area = inner.inner(area);
     f.render_widget(inner, area);
 
@@ -203,9 +207,11 @@ fn render_progress(f: &mut Frame, app: &App, area: Rect) {
         ),
         Some(p) => {
             let (label, ratio) = progress_label(p);
+            let done = ratio >= 1.0;
             f.render_widget(
                 Gauge::default()
                     .block(Block::default().borders(Borders::ALL))
+                    .gauge_style(Style::default().fg(if done { Color::Green } else { Color::Cyan }))
                     .label(label)
                     .ratio(ratio.clamp(0.0, 1.0)),
                 area,

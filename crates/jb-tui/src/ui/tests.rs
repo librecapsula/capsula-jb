@@ -149,3 +149,40 @@ fn reconnect_modal_is_continue_only() {
     assert!(a.hit.contains_key(&Focus::ModalOk));
     assert!(!a.hit.contains_key(&Focus::ModalCancel));
 }
+
+/// The modal must stand out of the page: everything behind it is
+/// veiled dark, the modal rect returns to the terminal default, and
+/// the title sits on the border as a chip in the accent color (red
+/// for the connect error).
+#[test]
+fn modal_veils_the_page_and_carries_an_accent_chip() {
+    let mut a = app();
+    a.activate(Focus::Model(0));
+    a.screen = Screen::Waiting;
+    a.confirm = Some(Confirm::Reconnect {
+        why: "wrong device mode".into(),
+        reply: None,
+    });
+    a.focus = Focus::ModalOk;
+    let backend = ratatui::backend::TestBackend::new(100, 30);
+    let mut terminal = ratatui::Terminal::new(backend).unwrap();
+    terminal.draw(|f| render(f, &mut a)).unwrap();
+
+    let buf = terminal.backend().buffer();
+    // the veil: a corner far outside the modal is darkened
+    assert_eq!(buf[(0, 0)].bg, ratatui::style::Color::Black);
+    // the modal geometry from the button hit-rect: the button row is
+    // the last inner row of a 14-row modal (12 rows up to the top
+    // border), the button starts one cell inside the left border
+    let btn = a.hit[&Focus::ModalOk];
+    let (top, left) = (btn.y - 12, btn.x - 1);
+    // the modal interior returns to the terminal default
+    let inside = &buf[(left + 30, top + 6)];
+    assert_eq!(inside.bg, ratatui::style::Color::Reset);
+    // the title chip on the modal's top border: black on red, right
+    // after the border corner (the title's leading space + "О")
+    let title = &buf[(left + 2, top)];
+    assert_eq!(title.fg, ratatui::style::Color::Black);
+    assert_eq!(title.bg, ratatui::style::Color::Red);
+    assert_eq!(title.symbol(), "О");
+}
