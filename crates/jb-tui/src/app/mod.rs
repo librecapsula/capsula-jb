@@ -338,9 +338,14 @@ impl App {
 
     fn on_progress(&mut self, ev: Progress) {
         match ev {
+            // A step is a log record like any other: route it through
+            // the `log` facade so the bridge formats it with the
+            // timestamp/level prefix — the same single path as the
+            // domain crates' messages (a raw push_log here would show
+            // up in the pane without the prefix).
             Progress::Step(msg) => {
                 self.progress = None;
-                self.push_log(msg);
+                log::info!("{msg}");
             }
             Progress::PartitionStart { name, sectors } => {
                 self.progress = Some(ActiveProgress {

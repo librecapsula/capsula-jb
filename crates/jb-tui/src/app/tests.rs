@@ -374,9 +374,18 @@ fn progress_events_map_to_the_line_and_log() {
         total: 100,
     }));
     assert_eq!(a.progress.as_ref().unwrap().done, 40);
+    // A step is a log record: it goes through the bridge (timestamp +
+    // level prefix), never a raw pane push.
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    crate::logger::install(tx);
     a.on_session_event(Event::Progress(Progress::Step("шаг".into())));
     assert!(a.progress.is_none());
-    assert_eq!(a.logs.back().unwrap(), "шаг");
+    let line = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("шаг не ушёл в лог");
+    assert!(line.ends_with("шаг"), "{line}");
+    assert!(line.contains("INFO"), "{line}");
+    assert!(a.logs.is_empty(), "панель наполняет только канал моста");
 }
 
 #[test]
