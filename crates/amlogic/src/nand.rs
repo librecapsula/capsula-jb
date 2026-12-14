@@ -1,7 +1,8 @@
 //! A113X NAND geometry and the streaming read path (the only one).
 
+use crate::bbt::{BBT_RSV_LEN, BBT_RSV_OFF, BadBlockTable, PEB_SIZE};
 use crate::transport::Transport;
-use crate::{AmlogicSession, Error, Result, RAM_SCRATCH};
+use crate::{AmlogicSession, Error, RAM_SCRATCH, Result};
 use std::io::Write;
 
 pub const NAND_SIZE: u32 = 0x1000_0000;
@@ -42,6 +43,17 @@ impl<T: Transport> AmlogicSession<T> {
     pub fn partition_readable_size(&mut self, name: &str) -> Result<usize> {
         let (_, _, physical) = crate::partition(name)
             .ok_or_else(|| Error::InvalidArgument(format!("unknown partition {name:?}")))?;
+        self.partition_readable_size_bounded(name, physical)
+    }
+
+    /// `store size` for a partition with an explicit physical bound (the
+    /// live resolved physical partition size when BBT-shifted layout is
+    /// in use).
+    pub fn partition_readable_size_bounded(
+        &mut self,
+        name: &str,
+        max_physical: u32,
+    ) -> Result<usize> {
         self.bulk_cmd(&format!("echo; mw.b {RAM_SCRATCH:#x} 0xa5 0x8"))?;
         self.bulk_cmd(&format!("echo; store size {name} {RAM_SCRATCH:#x}"))?;
         let bytes = self.upload_read(RAM_SCRATCH, 8)?;
@@ -51,17 +63,128 @@ impl<T: Transport> AmlogicSession<T> {
                 .try_into()
                 .map_err(|_| Error::InvalidResponse("short store size result".into()))?,
         );
-        if size == 0 || size > physical as u64 || !size.is_multiple_of(PAGE_SIZE as u64) {
+        if size == 0 || size > max_physical as u64 || !size.is_multiple_of(PAGE_SIZE as u64) {
             return Err(Error::InvalidResponse(format!(
-                "partition {name}: invalid logical size {size:#x} for physical {physical:#x}"
+                "partition {name}: invalid logical size {size:#x} for physical {max_physical:#x}"
             )));
         }
         Ok(size as usize)
     }
 
-    /// `nand erase <off> <len>` — erasing a range of the logical
-    /// address space. Idempotent: an interrupted window simply repeats
-    /// the command in the next one. Bounds are page multiples.
+    /// Read the raw four-PEB reserved BBT area one PEB at a time. Any
+    /// `failed:` from the device is an error: a bad reserved PEB can make
+    /// u-boot skip to another PEB, so silently substituting 0xFF could
+    /// accept an older BBT copy. Only genuinely all-0xFF erased PEBs are
+    /// empty. Transport and session errors propagate.
+    pub fn read_bbt_reserved(&mut self) -> Result<Vec<u8>> {
+        let len = PEB_SIZE as usize;
+        let mut raw = Vec::with_capacity(BBT_RSV_LEN as usize);
+        for i in 0..(BBT_RSV_LEN / PEB_SIZE) {
+            let off = BBT_RSV_OFF + i * PEB_SIZE;
+            self.identify()?;
+            self.bulk_cmd(&format!("echo; mw.b {RAM_SCRATCH:#x} 0xa5 {len:#x}"))?;
+            self.bulk_cmd(&format!(
+                "echo; nand read {RAM_SCRATCH:#x} {off:#x} {len:#x}"
+            ))?;
+            self.send_bulk_cmd(&format!("upload mem {RAM_SCRATCH:#x} normal {len:#x}"))?;
+            self.wait_bulk_status()?;
+            let mut buf = Vec::with_capacity(len);
+            let staged = self.upload_stream(len, &mut buf)?;
+            if staged != len {
+                return Err(Error::InvalidResponse(format!(
+                    "BBT PEB {i} at {off:#x}: uploaded {staged:#x} of {len:#x} bytes"
+                )));
+            }
+            if buf.iter().all(|&b| b == 0xa5) {
+                return Err(Error::InvalidResponse(format!(
+                    "BBT PEB {i} at {off:#x}: staging buffer still holds the sentinel"
+                )));
+            }
+            raw.extend_from_slice(&buf);
+        }
+        Ok(raw)
+    }
+
+    /// Read and parse the NAND bad-block table from the reserved area.
+    pub fn read_bbt(&mut self) -> Result<BadBlockTable> {
+        let raw = self.read_bbt_reserved()?;
+        BadBlockTable::parse_rsv(&raw)
+    }
+
+    /// Read a logical range of a partition through BBT-resolved good
+    /// runs: every `nand read` uses a physical offset with no known bad
+    /// block inside, so a `failed:` status is a real error (a newly bad
+    /// block or a read failure), never a silently shortened capture.
+    #[allow(clippy::too_many_arguments)]
+    pub fn read_nand_good_runs(
+        &mut self,
+        bbt: &BadBlockTable,
+        part_off: u32,
+        part_phys_len: u32,
+        logical_start: u32,
+        logical_len: u32,
+        out: &mut dyn Write,
+        progress: &dyn Fn(usize),
+    ) -> Result<usize> {
+        let runs = bbt.good_runs(
+            part_off,
+            part_phys_len,
+            logical_start,
+            logical_len,
+            READ_STAGE_MAIN as u32,
+        )?;
+        let mut written = 0usize;
+        for run in runs {
+            let len = run.len as usize;
+            self.identify()?;
+            self.bulk_cmd(&format!("echo; mw.b {RAM_SCRATCH:#x} 0xa5 {len:#x}"))?;
+            self.bulk_cmd(&format!(
+                "echo; nand read {RAM_SCRATCH:#x} {:#x} {len:#x}",
+                run.phys_off
+            ))?;
+            self.send_bulk_cmd(&format!("upload mem {RAM_SCRATCH:#x} normal {len:#x}"))?;
+            self.wait_bulk_status()?;
+            let mut buf = Vec::with_capacity(len);
+            let staged = match self.upload_stream(len, &mut buf) {
+                Ok(n) => n,
+                Err(e) => {
+                    if !buf.is_empty() {
+                        out.write_all(&buf)?;
+                        written += buf.len();
+                        progress(written);
+                    }
+                    return Err(e);
+                }
+            };
+            if staged != len {
+                if !buf.is_empty() {
+                    out.write_all(&buf)?;
+                    written += buf.len();
+                    progress(written);
+                }
+                return Err(Error::InvalidResponse(format!(
+                    "good run at {:#x}: uploaded {staged:#x} of {len:#x} bytes",
+                    run.phys_off
+                )));
+            }
+            if buf.iter().all(|&b| b == 0xa5) {
+                return Err(Error::InvalidResponse(format!(
+                    "good run at {:#x}: staging buffer still holds the sentinel",
+                    run.phys_off
+                )));
+            }
+            out.write_all(&buf)?;
+            written += staged;
+            progress(written);
+        }
+        Ok(written)
+    }
+
+    /// `nand erase <off> <len>` — erasing a range of the PHYSICAL
+    /// address space (bad blocks are skipped on the way, but the range
+    /// length is not extended; pass the full physical partition range).
+    /// Idempotent: an interrupted window simply repeats the command in
+    /// the next one. Bounds are page multiples.
     pub fn nand_erase(&mut self, offset: u32, len: u32) -> Result<()> {
         if len == 0
             || !offset.is_multiple_of(PAGE_SIZE)
@@ -76,7 +199,8 @@ impl<T: Transport> AmlogicSession<T> {
             .map(|_| ())
     }
 
-    /// Stream a NAND range to `out` — the one read path of this crate.
+    /// Stream a NAND range to `out` — used for raw reads and reserved
+    /// areas; partitions with bad blocks use [`Self::read_nand_good_runs`].
     ///
     /// Mechanics per stage (flasher.sh `read_big_from_flash`):
     /// identify keepalive, `mw.b` sentinel, one blocking `nand read`
@@ -84,8 +208,11 @@ impl<T: Transport> AmlogicSession<T> {
     /// `upload mem` arm, device-paced bursts written straight to `out`
     /// — a session death keeps every completed stage on disk.
     ///
-    /// `len` is in MAIN-area bytes; with `raw` the stream carries
-    /// page+OOB (`raw_bytes(len)` total) and the offset is physical.
+    /// `off` is a PHYSICAL NAND offset; u-boot applies `len` over the
+    /// skip-bad logical stream, so advancing a chunked read by logical
+    /// bytes across a bad block would drift (partition reads resolve
+    /// good runs through the BBT instead). `len` is in MAIN-area bytes;
+    /// with `raw` the stream carries page+OOB (`raw_bytes(len)` total).
     /// Returns the number of bytes written to `out`. A `failed:` from
     /// the device with a changed staging buffer (bad block past the
     /// good prefix) still uploads and keeps the received bytes without

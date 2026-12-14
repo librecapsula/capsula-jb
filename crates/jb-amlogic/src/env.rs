@@ -2,7 +2,7 @@
 //! (the `deviceid` key) and the boot state live there.
 
 use amlogic::{AmlogicSession, Transport};
-use anyhow::anyhow;
+use anyhow::{Context, anyhow};
 
 /// Capture the raw text export of the u-boot environment. bulkcmd
 /// replies go to the serial console, so the environment is exported
@@ -15,12 +15,12 @@ pub fn capture_env_raw<T: Transport>(s: &mut AmlogicSession<T>) -> anyhow::Resul
         amlogic::ENV_ADDR,
         amlogic::ENV_SIZE
     ))
-    .map_err(|e| anyhow!("mw.b: {e}"))?;
+    .context("mw.b")?;
     s.bulk_cmd(&format!("echo; env export -t {:#x}", amlogic::ENV_ADDR))
-        .map_err(|e| anyhow!("env export: {e}"))?;
+        .context("env export")?;
     let buf = s
         .read_dram(amlogic::ENV_ADDR, amlogic::ENV_SIZE, &|_| {})
-        .map_err(|e| anyhow!("чтение окружения из DRAM: {e}"))?;
+        .context("чтение окружения из DRAM")?;
     Ok(buf)
 }
 
