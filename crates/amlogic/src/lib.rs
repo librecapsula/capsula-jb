@@ -38,6 +38,7 @@
 //! promptly; the window's lifetime depends on the bootloader. Secure
 //! boot does not gate this window on A113X.
 
+pub mod bbt;
 pub mod checksum;
 pub mod error;
 pub mod fdt;

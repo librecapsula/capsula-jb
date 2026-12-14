@@ -1,22 +1,25 @@
 //! The chunked partition write (flasher.sh `write_big_to_flash`
-//! mechanics): erase, then per chunk — an identify keepalive,
-//! `download mem` into RAM (the TPL channel) + media packets +
-//! `download get_status`, and one `nand write` at the logical offset.
+//! mechanics): erase the full resolved physical partition range, then
+//! per BBT good-run chunk — an identify keepalive, `download mem` into
+//! RAM (the TPL channel) + media packets + `download get_status`, and
+//! one `nand write` at the run's PHYSICAL offset.
 //!
 //! THE ERASE/WRITE ARITHMETIC MISMATCH (measured live, 2026-11-01): in
-//! this u-boot `nand write`/`nand read` count the length over the
-//! LOGICAL space (bad blocks are skipped, the same space `store size`
-//! reports), while `nand erase` takes a PHYSICAL address range — it
-//! skips bad blocks on the way but does not extend the range. Inside a
-//! partition with bad blocks, an erase of the image size covers fewer
-//! PEBs than the write lays down: the tail keeps stale erase headers
-//! with an old image sequence number, and UBI refuses to attach ("bad
-//! image sequence number ... in PEB ...") — the stock system then
-//! reformats the partition ("default file-system created") and falls
-//! into factory mode. Therefore the erase ALWAYS covers the full
-//! physical partition range: after the write every physical PEB is
-//! either ours or clean 0xFF (free for UBI), whatever the write's own
-//! skip-bad arithmetic does.
+//! this u-boot `nand write`/`nand read` take a PHYSICAL start offset
+//! and count the length over the LOGICAL space (bad blocks are skipped,
+//! the same space `store size` reports), while `nand erase` takes a
+//! PHYSICAL address range — it skips bad blocks on the way but does not
+//! extend the range. Inside a partition with bad blocks, an erase of
+//! the image size covers fewer PEBs than the write lays down: the tail
+//! keeps stale erase headers with an old image sequence number, and
+//! UBI refuses to attach ("bad image sequence number ... in PEB ...") —
+//! the stock system then reformats the partition ("default file-system
+//! created") and falls into factory mode. Therefore the erase ALWAYS
+//! covers the full physical partition range, every write chunk is
+//! resolved through the BBT to a run with ZERO bad PEBs inside (so the
+//! physical start offset and the logical seek match exactly), and after
+//! the write every physical PEB is either ours or clean 0xFF (free for
+//! UBI).
 //!
 //! A session death mid-chunk leaves that chunk's flash state
 //! undefined, and reprogramming a partially programmed page corrupts
@@ -24,6 +27,7 @@
 //! The write fits one session (~13 s for the whole data partition),
 //! which makes the all-or-nothing restart cheap.
 
+use amlogic::bbt::BadBlockTable;
 use amlogic::store::NAND_WRITE_CHUNK;
 use amlogic::{AmlogicSession, Transport, nand};
 use anyhow::ensure;
@@ -51,16 +55,20 @@ impl WriteState {
 }
 
 /// One write pass: erase the FULL physical partition range (if due)
-/// and write the image in chunks of [`NAND_WRITE_CHUNK`] — each chunk:
-/// identify-keepalive, `download mem` into RAM (the TPL channel) +
-/// media packets + `download get_status` + `nand write` at the logical
-/// offset. The pass lasts until the end of the image or until the
-/// session dies (no artificial budgets). `erase_len` is the PHYSICAL
-/// partition size (the erase arithmetic is physical — see the module
-/// docs). Returns `true` when the image is written in full; `Ok(false)`
-/// — the session died: reconnect the board and call again (state in
-/// `st`; the retry re-erases and restarts from zero); disk/source
-/// errors are `Err`.
+/// and write the image through BBT-resolved good runs of at most
+/// [`NAND_WRITE_CHUNK`] — each run: identify-keepalive, `download mem`
+/// into RAM (the TPL channel) + media packets + `download get_status` +
+/// `nand write` at the run's PHYSICAL offset. All runs are resolved and
+/// validated before the first erase, so an image larger than the live
+/// good capacity fails without touching the device.
+///
+/// The pass lasts until the end of the image or until the session dies
+/// (no artificial budgets). `off`/`erase_len` are the PHYSICAL resolved
+/// partition range. Returns `true` when the image is written in full;
+/// `Ok(false)` — the session died: reconnect the board and call again
+/// (state in `st`; the retry re-erases and restarts from zero);
+/// disk/source errors are `Err`.
+#[allow(clippy::too_many_arguments)]
 pub fn write_data_pass<T: Transport>(
     s: &mut AmlogicSession<T>,
     image: &mut (impl Read + Seek),
@@ -68,6 +76,7 @@ pub fn write_data_pass<T: Transport>(
     erase_len: u32,
     total: usize,
     st: &mut WriteState,
+    bbt: &BadBlockTable,
     progress: &dyn Fn(usize),
 ) -> anyhow::Result<bool> {
     let page = nand::PAGE_SIZE as usize;
@@ -76,13 +85,30 @@ pub fn write_data_pass<T: Transport>(
         "размер образа некратен странице"
     );
     ensure!(
-        off.is_multiple_of(page as u32),
+        off.is_multiple_of(nand::PAGE_SIZE),
         "смещение записи некратно странице"
     );
     ensure!(
-        erase_len >= total as u32 && (off + erase_len) <= nand::NAND_SIZE,
+        erase_len.is_multiple_of(nand::PAGE_SIZE),
+        "erase-диапазон некратен странице"
+    );
+    let total_u32 = u32::try_from(total)
+        .map_err(|_| anyhow::anyhow!("размер образа не помещается в 32 бита"))?;
+    ensure!(
+        erase_len >= total_u32
+            && off
+                .checked_add(erase_len)
+                .is_some_and(|end| end <= nand::NAND_SIZE),
         "erase-диапазон не накрывает образ или выходит за NAND"
     );
+    let good = bbt.good_bytes_in(off, erase_len)?;
+    ensure!(
+        total_u32 <= good,
+        "образ ({total:#x}) больше живой логической ёмкости раздела ({good:#x})"
+    );
+    // Resolve every physical run up front: a layout/BBT error must not
+    // leave a partially erased partition.
+    let runs = bbt.good_runs(off, erase_len, 0, total_u32, NAND_WRITE_CHUNK as u32)?;
     if st.need_erase {
         // The full physical range, not the image remainder: stale PEBs
         // with an old image sequence number make UBI refuse the whole
@@ -91,41 +117,54 @@ pub fn write_data_pass<T: Transport>(
         // zero.
         if let Err(e) = s.nand_erase(off, erase_len) {
             log::warn!("amlogic: nand erase {off:#x}+{erase_len:#x} не дожился (окно?): {e}");
+            st.need_erase = true;
+            st.written = 0;
             return Ok(false);
         }
         st.need_erase = false;
         st.written = 0;
     }
     let mut buf = vec![0u8; NAND_WRITE_CHUNK];
-    while st.written < total {
+    for run in runs {
+        let start = run.logical_off as usize;
+        let len = run.len as usize;
+        if start + len <= st.written {
+            continue;
+        }
+        ensure!(
+            start >= st.written,
+            "позиция прохода записи не совпала с границей хорошего прогона"
+        );
         // keepalive: identify resets the gadget idle timer before a
         // chunk (the nand write that follows is silent on the device)
         if let Err(e) = s.identify() {
             log::warn!("amlogic: identify не дожился (окно?): {e}");
+            st.need_erase = true;
+            st.written = 0;
             return Ok(false);
         }
-        let n = (total - st.written).min(NAND_WRITE_CHUNK);
-        image.seek(SeekFrom::Start(st.written as u64))?;
-        image.read_exact(&mut buf[..n])?;
-        let mut cursor = std::io::Cursor::new(&buf[..n]);
-        if let Err(e) = s.write_nand_chunk(
-            amlogic::RAM_SCRATCH,
-            off + st.written as u32,
-            n,
-            &mut cursor,
-        ) {
+        image.seek(SeekFrom::Start(start as u64))?;
+        image.read_exact(&mut buf[..len])?;
+        let mut cursor = std::io::Cursor::new(&buf[..len]);
+        if let Err(e) = s.write_nand_chunk(amlogic::RAM_SCRATCH, run.phys_off, len, &mut cursor) {
             log::warn!(
-                "amlogic: кусок {:#x} не дожился (окно?): {e}",
-                off + st.written as u32
+                "amlogic: кусок {:#x}+{len:#x} (образ {start:#x}) не дожился (окно?): {e}",
+                run.phys_off
             );
             // the chunk's flash state is undefined — the retry erases
             // the whole partition and starts over
             st.need_erase = true;
+            st.written = 0;
             return Ok(false);
         }
-        st.written += n;
+        st.written = start + len;
         progress(st.written);
     }
+    ensure!(
+        st.written == total,
+        "не все прогоны записи покрыли образ ({:#x} из {total:#x})",
+        st.written
+    );
     Ok(true)
 }
 
@@ -134,6 +173,10 @@ mod tests {
     use super::*;
     use amlogic::req;
     use amlogic::{MockTransport, Step};
+
+    fn empty_bbt() -> BadBlockTable {
+        BadBlockTable::empty()
+    }
 
     fn command(text: &str) -> Vec<u8> {
         let mut payload = vec![0; 64];
@@ -236,8 +279,17 @@ mod tests {
         let mut s = AmlogicSession::new(MockTransport::new(steps), 0x81, 0x02);
         let mut src = std::io::Cursor::new(image);
         let mut st = WriteState::fresh();
-        let done =
-            write_data_pass(&mut s, &mut src, OFF, ERASE_LEN, TOTAL, &mut st, &|_| {}).unwrap();
+        let done = write_data_pass(
+            &mut s,
+            &mut src,
+            OFF,
+            ERASE_LEN,
+            TOTAL,
+            &mut st,
+            &empty_bbt(),
+            &|_| {},
+        )
+        .unwrap();
         assert!(done);
         assert_eq!((st.written, st.need_erase), (TOTAL, false));
         assert_eq!(s.transport().pos, s.transport().steps.len());
@@ -263,8 +315,17 @@ mod tests {
         let mut s = AmlogicSession::new(MockTransport::new(steps), 0x81, 0x02);
         let mut src = std::io::Cursor::new(image.clone());
         let mut st = WriteState::fresh();
-        let done =
-            write_data_pass(&mut s, &mut src, OFF, ERASE_LEN, TOTAL, &mut st, &|_| {}).unwrap();
+        let done = write_data_pass(
+            &mut s,
+            &mut src,
+            OFF,
+            ERASE_LEN,
+            TOTAL,
+            &mut st,
+            &empty_bbt(),
+            &|_| {},
+        )
+        .unwrap();
         assert!(!done);
         assert_eq!((st.written, st.need_erase), (0, true));
 
@@ -274,8 +335,17 @@ mod tests {
         steps.extend(chunk_steps(&image, OFF, TOTAL));
         let mut s = AmlogicSession::new(MockTransport::new(steps), 0x81, 0x02);
         let mut src = std::io::Cursor::new(image);
-        let done =
-            write_data_pass(&mut s, &mut src, OFF, ERASE_LEN, TOTAL, &mut st, &|_| {}).unwrap();
+        let done = write_data_pass(
+            &mut s,
+            &mut src,
+            OFF,
+            ERASE_LEN,
+            TOTAL,
+            &mut st,
+            &empty_bbt(),
+            &|_| {},
+        )
+        .unwrap();
         assert!(done);
         assert_eq!(st.written, TOTAL);
         assert_eq!(s.transport().pos, s.transport().steps.len());
@@ -295,10 +365,185 @@ mod tests {
             (TOTAL - 2048) as u32,
             TOTAL,
             &mut st,
+            &empty_bbt(),
             &|_| {},
         )
         .expect_err("short erase range must be rejected");
         assert!(err.to_string().contains("erase-диапазон"), "{err}");
+        assert_eq!(s.transport().pos, 0);
+    }
+    fn run_steps(payload: &[u8], phys_off: u32, final_status: &[u8]) -> Vec<Step> {
+        let total = payload.len();
+        let mut steps = vec![
+            Step::ControlOut(
+                req::TPL_CMD,
+                0,
+                1,
+                command(&format!("download mem 0x1080000 normal {total:#x}")),
+            ),
+            Step::ControlIn(req::TPL_STAT, 0, 0, ok_64()),
+        ];
+        for (seq, part) in payload.chunks(amlogic::MEDIA_CHUNK).enumerate() {
+            steps.push(Step::ControlOut(
+                req::WRITE_MEDIA,
+                1,
+                0xffff,
+                media_head(part.len(), seq as u32, amlogic::add_sum(part)),
+            ));
+            steps.push(Step::BulkOut(part.to_vec()));
+            steps.push(Step::BulkIn(b"OK!!\0".to_vec()));
+        }
+        steps.push(Step::ControlOut(
+            req::BULKCMD,
+            0,
+            2,
+            command("download get_status"),
+        ));
+        steps.push(Step::BulkIn(ok_512()));
+        steps.push(Step::ControlOut(
+            req::BULKCMD,
+            0,
+            2,
+            command(&format!(
+                "echo; nand write 0x1080000 {phys_off:#x} {total:#x}"
+            )),
+        ));
+        steps.push(Step::BulkIn(final_status.to_vec()));
+        steps
+    }
+
+    fn bbt_with(bad: &[u32]) -> BadBlockTable {
+        let mut entries = vec![0u8; amlogic::bbt::BLOCK_COUNT];
+        for &peb in bad {
+            entries[peb as usize] = amlogic::bbt::BLOCK_FACTORY_BAD;
+        }
+        BadBlockTable::from_entries(entries).unwrap()
+    }
+
+    /// Bad blocks inside the partition: every chunk goes to the physical
+    /// good-run offset (never to `off + logical_offset`), the full range
+    /// is erased once, and no neighbor PE B is touched.
+    #[test]
+    fn write_data_pass_writes_good_runs_at_physical_offsets() {
+        const BASE_PEB: u32 = 1500;
+        const PEB: u32 = amlogic::bbt::PEB_SIZE;
+        const TOTAL: usize = 3 * PEB as usize;
+        let base = BASE_PEB * PEB;
+        let erase_len = 6 * PEB;
+        let bbt = bbt_with(&[BASE_PEB + 2, BASE_PEB + 3]);
+        let image: Vec<u8> = (0..TOTAL).map(|i| ((i / 2048) % 251) as u8).collect();
+        let mut steps = vec![
+            Step::ControlOut(
+                req::BULKCMD,
+                0,
+                2,
+                command(&format!("echo; nand erase {base:#x} {erase_len:#x}")),
+            ),
+            Step::BulkIn(ok_512()),
+        ];
+        // Good runs: PEBs BASE and BASE+1 are one contiguous 256 KiB
+        // run; PEBs BASE+2..+3 are bad; PEB BASE+4 is the next run.
+        for (payload, phys_off) in [
+            (&image[..2 * PEB as usize], base),
+            (&image[2 * PEB as usize..], (BASE_PEB + 4) * PEB),
+        ] {
+            steps.push(identify_step());
+            steps.extend(run_steps(payload, phys_off, b"success\0"));
+        }
+        let mut s = AmlogicSession::new(MockTransport::new(steps), 0x81, 0x02);
+        let mut src = std::io::Cursor::new(image.clone());
+        let mut st = WriteState::fresh();
+        let progress = std::cell::RefCell::new(Vec::new());
+        let done = write_data_pass(
+            &mut s,
+            &mut src,
+            base,
+            erase_len,
+            TOTAL,
+            &mut st,
+            &bbt,
+            &|n| progress.borrow_mut().push(n),
+        )
+        .unwrap();
+        assert!(done);
+        assert_eq!((st.written, st.need_erase), (TOTAL, false));
+        assert_eq!(*progress.borrow(), vec![2 * PEB as usize, TOTAL]);
+        assert_eq!(s.transport().pos, s.transport().steps.len());
+    }
+
+    /// A failed write inside a good run aborts the pass with the retry
+    /// state (full erase next time) and never attempts later runs.
+    #[test]
+    fn write_data_pass_aborts_on_error_inside_a_good_run() {
+        const BASE_PEB: u32 = 1600;
+        const PEB: u32 = amlogic::bbt::PEB_SIZE;
+        const TOTAL: usize = 2 * PEB as usize;
+        let base = BASE_PEB * PEB;
+        let erase_len = 4 * PEB;
+        // PEB BASE+1 is bad, so logical PEB 1 is physical BASE+2.
+        let bbt = bbt_with(&[BASE_PEB + 1]);
+        let image = vec![0x44u8; TOTAL];
+        let mut steps = vec![
+            Step::ControlOut(
+                req::BULKCMD,
+                0,
+                2,
+                command(&format!("echo; nand erase {base:#x} {erase_len:#x}")),
+            ),
+            Step::BulkIn(ok_512()),
+        ];
+        steps.push(identify_step());
+        steps.extend(run_steps(&image[..PEB as usize], base, b"success\0"));
+        steps.push(identify_step());
+        steps.extend(run_steps(
+            &image[PEB as usize..],
+            (BASE_PEB + 2) * PEB,
+            b"failed:\0",
+        ));
+        let mut s = AmlogicSession::new(MockTransport::new(steps), 0x81, 0x02);
+        let mut src = std::io::Cursor::new(image);
+        let mut st = WriteState::fresh();
+        let done = write_data_pass(
+            &mut s,
+            &mut src,
+            base,
+            erase_len,
+            TOTAL,
+            &mut st,
+            &bbt,
+            &|_| {},
+        )
+        .unwrap();
+        assert!(!done);
+        assert_eq!((st.written, st.need_erase), (0, true));
+        assert_eq!(s.transport().pos, s.transport().steps.len());
+    }
+
+    /// An image larger than the live good capacity is rejected before
+    /// the erase command touches USB.
+    #[test]
+    fn write_data_pass_validates_capacity_before_erase() {
+        const BASE_PEB: u32 = 1700;
+        const PEB: u32 = amlogic::bbt::PEB_SIZE;
+        let base = BASE_PEB * PEB;
+        let erase_len = 4 * PEB;
+        // 2 good PEBs -> capacity 2*PEB; asking for 3*PEB must fail.
+        let bbt = bbt_with(&[BASE_PEB + 1, BASE_PEB + 2]);
+        let mut s = AmlogicSession::new(MockTransport::new(vec![]), 0x81, 0x02);
+        let mut src = std::io::Cursor::new(vec![0u8; 3 * PEB as usize]);
+        let mut st = WriteState::fresh();
+        let err = write_data_pass(
+            &mut s,
+            &mut src,
+            base,
+            erase_len,
+            3 * PEB as usize,
+            &mut st,
+            &bbt,
+            &|_| {},
+        )
+        .expect_err("image must not fit the good capacity");
+        assert!(err.to_string().contains("ёмкости"), "{err}");
         assert_eq!(s.transport().pos, 0);
     }
 }

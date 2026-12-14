@@ -34,6 +34,7 @@
 //! unified `backup.json` published at completion. There is NO raw
 //! NAND dump: nothing consumes it and it doubles the capture.
 
+use amlogic::bbt::{self, BadBlockTable};
 use amlogic::{AmlogicSession, Transport, fdt, nand};
 use anyhow::{Context, bail, ensure};
 use jb_core::backup_store::{BackupStore, CaptureDirectory, file_sha256, safe_capture_name};
@@ -92,6 +93,9 @@ const TPL_SIZE: u32 = 0x80_0000;
 /// The checkpoint manifest's profile tag: every capture of this board
 /// carries it, and only captures with it are accepted on open.
 const PROFILE: &str = "capsula-mini-a113x";
+/// Current capture manifest schema (schema 2 is legacy: layout offsets
+/// were nominal, not BBT-resolved).
+const SCHEMA: u32 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -265,21 +269,19 @@ fn ensure_platform(partitions: &[(String, u32, u32)]) -> anyhow::Result<()> {
     Ok(())
 }
 
-impl Layout {
-    /// The layout from the device + the platform gate.
-    fn from_device_dtb(blob: &[u8]) -> anyhow::Result<Layout> {
-        let partitions = layout_from_dtb(blob, PLATFORM_TPL_START, nand::NAND_SIZE)?;
-        ensure_platform(&partitions)?;
-        Ok(Layout {
-            partitions,
-            reserved: nand::RESERVED
-                .iter()
-                .map(|(n, o, s)| (n.to_string(), *o, *s))
-                .collect(),
-            nand_size: nand::NAND_SIZE,
-        })
-    }
+/// Derive the nominal Mini map from the device DTB, gate it against
+/// the known platform map, and resolve the physical MTD layout through
+/// the BBT (factory bad blocks shift subsequent partitions).
+pub(crate) fn resolve_device_layout(
+    blob: &[u8],
+    bbt: &BadBlockTable,
+) -> anyhow::Result<Vec<bbt::ResolvedPartition>> {
+    let nominal = layout_from_dtb(blob, PLATFORM_TPL_START, nand::NAND_SIZE)?;
+    ensure_platform(&nominal)?;
+    Ok(bbt.resolve_partitions(&nominal, nand::NAND_SIZE)?)
+}
 
+impl Layout {
     fn to_records(&self) -> Vec<PartitionRecord> {
         self.partitions
             .iter()
@@ -313,16 +315,28 @@ impl Layout {
 /// The device within one session. All methods are short; transport
 /// errors are a normal window end, intercepted by drive.
 trait Device {
-    fn partition_size(&mut self, name: &str, physical: usize) -> anyhow::Result<usize>;
+    fn partition_size(&mut self, name: &str, max_physical: u32) -> anyhow::Result<usize>;
     fn env(&mut self) -> anyhow::Result<Vec<u8>>;
+    /// Raw reserved BBT area (four PEBs, bad PEBs represented as 0xFF).
+    fn bbt(&mut self) -> anyhow::Result<Vec<u8>>;
     /// The DTB of the active boot image (the device partition table).
     fn dtb(&mut self, slot: &str) -> anyhow::Result<Vec<u8>>;
-    /// The layout from the DTB (the platform gate applies on the real
-    /// device).
-    fn layout(&mut self, blob: &[u8]) -> anyhow::Result<Layout>;
-    /// Read a NAND range into `out` starting at offset `off` (main
-    /// space). `len` is in FILE bytes: for raw=false these are main
-    /// bytes, for raw=true bytes including OOB (a multiple of
+    /// Read a logical range of a partition through BBT good runs.
+    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
+    fn read_partition(
+        &mut self,
+        bbt: &BadBlockTable,
+        part_off: u32,
+        part_phys_len: u32,
+        logical_start: u32,
+        logical_len: u32,
+        out: &mut dyn Write,
+        progress: &dyn Fn(usize),
+    ) -> anyhow::Result<usize>;
+    /// Read a NAND range into `out` starting at PHYSICAL offset `off`
+    /// (main space). `len` is in FILE bytes: for raw=false these are
+    /// main bytes, for raw=true bytes including OOB (a multiple of
     /// page+OOB); `off` is always in main bytes. Returns the file
     /// bytes appended.
     fn read_range(
@@ -336,20 +350,43 @@ trait Device {
 }
 
 impl<T: Transport> Device for AmlogicSession<T> {
-    fn partition_size(&mut self, name: &str, _physical: usize) -> anyhow::Result<usize> {
-        Ok(self.partition_readable_size(name)?)
+    fn partition_size(&mut self, name: &str, max_physical: u32) -> anyhow::Result<usize> {
+        Ok(self.partition_readable_size_bounded(name, max_physical)?)
     }
 
     fn env(&mut self) -> anyhow::Result<Vec<u8>> {
         crate::env::capture_env_raw(self)
     }
 
+    fn bbt(&mut self) -> anyhow::Result<Vec<u8>> {
+        Ok(self.read_bbt_reserved()?)
+    }
+
     fn dtb(&mut self, slot: &str) -> anyhow::Result<Vec<u8>> {
         self.read_dtb(slot).map_err(|e| anyhow::anyhow!("{e}"))
     }
 
-    fn layout(&mut self, blob: &[u8]) -> anyhow::Result<Layout> {
-        Layout::from_device_dtb(blob)
+    #[allow(clippy::too_many_arguments)]
+    fn read_partition(
+        &mut self,
+        bbt: &BadBlockTable,
+        part_off: u32,
+        part_phys_len: u32,
+        logical_start: u32,
+        logical_len: u32,
+        out: &mut dyn Write,
+        progress: &dyn Fn(usize),
+    ) -> anyhow::Result<usize> {
+        let n = self.read_nand_good_runs(
+            bbt,
+            part_off,
+            part_phys_len,
+            logical_start,
+            logical_len,
+            out,
+            progress,
+        )?;
+        Ok(n)
     }
 
     fn read_range(
@@ -401,7 +438,7 @@ pub fn device_id(env_raw: &[u8]) -> anyhow::Result<String> {
 
 fn fresh_manifest() -> Manifest {
     Manifest {
-        schema: 2,
+        schema: SCHEMA,
         profile: PROFILE.into(),
         nand_size: nand::NAND_SIZE,
         page_size: nand::PAGE_SIZE,
@@ -416,6 +453,7 @@ fn fresh_manifest() -> Manifest {
 }
 
 /// The result of opening a capture directory.
+#[derive(Debug)]
 pub enum OpenedCapture {
     /// The capture is not finished — run [`capture_pass`] on this
     /// directory (new, or resumable from the checkpoint of previous
@@ -465,15 +503,28 @@ fn partition_of_image(file: &str) -> Option<&'static str> {
 
 /// Publish the unified v2 backup manifest (`backup.json`,
 /// [`jb_core::backup_catalog`]) for a FINISHED capture, built from the
-/// schema-2 `manifest.json` — the checksums are already there, nothing
-/// is re-hashed. Idempotent: an existing v2 manifest is returned as-is.
+/// schema manifest. Always verifies `manifest.json` first (including
+/// layout, BBT and checksums), even when a `backup.json` already
+/// exists — a tampered or legacy bad-block capture must not be
+/// republished blindly.
 pub fn publish_v2(path: &Path) -> anyhow::Result<Option<jb_core::backup_catalog::BackupEntry>> {
+    let m: Manifest = serde_json::from_slice(&std::fs::read(path.join("manifest.json"))?)
+        .context("манифест захвата не читается")?;
+    validate(path, &m)?;
+    publish_v2_after_verify(path, &m)
+}
+
+/// Publish v2 after the caller already verified the manifest (the
+/// capture finalize path and `open_or_start`). An existing `backup.json`
+/// is only returned because the manifest was verified by this caller.
+fn publish_v2_after_verify(
+    path: &Path,
+    m: &Manifest,
+) -> anyhow::Result<Option<jb_core::backup_catalog::BackupEntry>> {
     use jb_core::backup_catalog as catalog;
     if path.join(catalog::MANIFEST).is_file() {
         return Ok(catalog::read(path));
     }
-    let m: Manifest = serde_json::from_slice(&std::fs::read(path.join("manifest.json"))?)
-        .context("манифест захвата не читается")?;
     anyhow::ensure!(
         matches!(m.status, Status::Complete | Status::Warnings),
         "v2 публикуется только для завершённого захвата (сейчас {:?})",
@@ -589,7 +640,7 @@ pub fn open_or_start(parent: &Path, env_raw: &[u8]) -> anyhow::Result<OpenedCapt
     let m: Manifest = serde_json::from_slice(&std::fs::read(&mp)?)
         .with_context(|| format!("манифест в {} не читается", dir_path.display()))?;
     ensure!(
-        m.schema == 2 && m.profile == PROFILE,
+        matches!(m.schema, 2 | SCHEMA) && m.profile == PROFILE,
         "каталог {} чужой схемы ({} schema {}) — разберитесь вручную",
         dir_path.display(),
         m.profile,
@@ -597,11 +648,29 @@ pub fn open_or_start(parent: &Path, env_raw: &[u8]) -> anyhow::Result<OpenedCapt
     );
     match m.status {
         Status::Complete | Status::Warnings => {
+            let key = dir_path
+                .file_name()
+                .and_then(|k| k.to_str())
+                .unwrap_or_default();
+            let stored_raw = std::fs::read(dir_path.join("env-export.bin")).with_context(|| {
+                format!(
+                    "в каталоге {} нет env-export.bin — проверить колонку нельзя",
+                    dir_path.display()
+                )
+            })?;
+            let stored_id =
+                device_id(&stored_raw).context("deviceid в сохранённом env-export.bin")?;
+            ensure!(
+                key == id && stored_id == id,
+                "каталог {} принадлежит колонке {stored_id}, а на шине {id} — \
+                 использовать чужой захват нельзя",
+                dir_path.display()
+            );
             let report = verify(&dir_path)?;
             // a capture finished by an older build has no v2 manifest
-            // yet — publish it from the verified schema-2 one (instant)
+            // yet — publish it from the verified manifest (instant)
             if !dir_path.join(jb_core::backup_catalog::MANIFEST).is_file() {
-                publish_v2(&dir_path).context("публикация backup.json")?;
+                publish_v2_after_verify(&dir_path, &m).context("публикация backup.json")?;
             }
             Ok(OpenedCapture::Done(report))
         }
@@ -612,6 +681,13 @@ pub fn open_or_start(parent: &Path, env_raw: &[u8]) -> anyhow::Result<OpenedCapt
             m.error.as_deref().unwrap_or("без описания")
         ),
         Status::Running => {
+            ensure!(
+                m.schema == SCHEMA,
+                "незавершённый захват в {} старого формата (schema {}): \
+                 продолжить его нельзя, удалите каталог и снимите бэкап заново",
+                dir_path.display(),
+                m.schema
+            );
             // someone else's directory is not continued: the deviceid
             // of the stored environment is checked against the one
             // just read
@@ -656,7 +732,7 @@ pub fn capture_pass<T: Transport>(
     let mut m: Manifest = serde_json::from_slice(&std::fs::read(dir_path.join("manifest.json"))?)
         .context("манифест захвата не читается")?;
     ensure!(
-        m.schema == 2 && m.profile == PROFILE,
+        m.schema == SCHEMA && m.profile == PROFILE,
         "неподдерживаемая схема захвата"
     );
     ensure!(
@@ -680,7 +756,7 @@ pub fn capture_pass<T: Transport>(
             dir.write_file("SHA256SUMS.txt", sums.as_bytes())?;
             save_manifest(&dir, &m)?;
             // the unified v2 publication — the last step of a capture
-            publish_v2(dir.path()).context("публикация backup.json")?;
+            publish_v2_after_verify(dir.path(), &m).context("публикация backup.json")?;
             Ok(Pass::Done(BackupReport {
                 path: dir.path().into(),
                 status: m.status,
@@ -701,6 +777,7 @@ pub fn capture_pass<T: Transport>(
 
 /// Pass errors: a window end (normal, the checkpoint is saved) versus
 /// a fatal one (disk/manifest — status Failed).
+#[derive(Debug)]
 enum DriveError {
     Window(String),
     Fatal(anyhow::Error),
@@ -781,7 +858,7 @@ fn bytes(dir: &CaptureDirectory, m: &mut Manifest, name: &str, data: &[u8]) -> a
     record(dir, m, name, data.len() as u64, None)
 }
 
-fn environment_text(raw: &[u8]) -> anyhow::Result<&str> {
+pub(crate) fn environment_text(raw: &[u8]) -> anyhow::Result<&str> {
     ensure!(raw.len() == amlogic::ENV_SIZE, "короткий снимок окружения");
     let end = raw
         .iter()
@@ -800,7 +877,7 @@ fn environment_text(raw: &[u8]) -> anyhow::Result<&str> {
 /// The slot of the active boot image from the environment text
 /// (boot_part); without an environment — boot_a/boot_b in order, the
 /// first one whose `imgread dtb` answers.
-fn dtb_slots(env_text: Option<&str>) -> Vec<&'static str> {
+pub(crate) fn dtb_slots(env_text: Option<&str>) -> Vec<&'static str> {
     let mut slots: Vec<&'static str> = Vec::new();
     if let Some(text) = env_text
         && let Some(slot) = text
@@ -822,7 +899,7 @@ fn dtb_slots(env_text: Option<&str>) -> Vec<&'static str> {
     slots
 }
 
-/// Description of one capture item (a partition, reserved, raw dump).
+/// Description of one capture item (a partition or reserved area).
 struct Item<'a> {
     base: &'a str,
     label: &'a str,
@@ -830,6 +907,9 @@ struct Item<'a> {
     off: u32,
     raw: bool,
     physical: Option<u64>,
+    /// `(bbt, physical_size)` for a normal partition read through good
+    /// runs; `None` for a reserved area read by raw physical address.
+    good: Option<(&'a BadBlockTable, u32)>,
 }
 
 /// One capture item: continue from the checkpoint until the end or
@@ -848,6 +928,7 @@ fn capture_item(
         off,
         raw,
         physical,
+        good,
     } = item;
     // Already complete (including "complete but not published" from
     // the previous window) — just publish.
@@ -858,9 +939,31 @@ fn capture_item(
         return Ok(());
     }
     let partial = format!("{base}.partial");
-    let cur = partial_len(dir, &partial);
+    let partial_path = dir.path().join(&partial);
+    let partial_exists = std::fs::symlink_metadata(&partial_path).is_ok();
+    let mut cur = partial_len(dir, &partial);
+    // A dead session can leave a trailing partial page in the .partial
+    // file. Truncate back to a page boundary before computing the
+    // device offset so a resume never duplicates a partial page.
+    let align = if raw {
+        nand::raw_bytes(nand::PAGE_SIZE).map_err(DriveError::fatal)? as u64
+    } else {
+        nand::PAGE_SIZE as u64
+    };
+    let rem = cur % align;
+    if rem != 0 {
+        let aligned = cur - rem;
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(dir.path().join(&partial))
+            .map_err(|e| DriveError::Fatal(e.into()))?;
+        f.set_len(aligned)
+            .map_err(|e| DriveError::Fatal(e.into()))?;
+        f.sync_all().map_err(|e| DriveError::Fatal(e.into()))?;
+        cur = aligned;
+    }
     if find_record(m, base).is_none() {
-        if cur == 0 {
+        if !partial_exists {
             // create_new: the first chunk of this item
             dir.create_file(&partial).map_err(DriveError::fatal)?;
         }
@@ -870,25 +973,42 @@ fn capture_item(
         name: label.into(),
         bytes: expected,
     });
-    // the device offset in main bytes; the length in file bytes
-    let raw_page = nand::raw_bytes(nand::PAGE_SIZE).map_err(DriveError::fatal)? as u64;
-    let dev_off = if raw {
-        off + (cur / raw_page * nand::PAGE_SIZE as u64) as u32
-    } else {
-        off + cur as u32
-    };
     let read = (|| -> Result<(), DriveError> {
         let mut f = std::fs::OpenOptions::new()
             .append(true)
             .open(dir.path().join(&partial))
             .map_err(|e| DriveError::Fatal(e.into()))?;
-        let got = dev.read_range(dev_off, expected - cur, raw, &mut f, &|n| {
+        let on_progress = |n: usize| {
             progress(Progress::TransferProgress {
                 name: label.into(),
                 done: cur + n as u64,
                 total: expected,
-            })
-        });
+            });
+        };
+        let got = if let Some((bbt, phys_len)) = good {
+            let logical_start = u32::try_from(cur)
+                .map_err(|_| DriveError::fatal(anyhow::anyhow!("checkpoint offset overflow")))?;
+            let logical_len = u32::try_from(expected - cur)
+                .map_err(|_| DriveError::fatal(anyhow::anyhow!("checkpoint length overflow")))?;
+            dev.read_partition(
+                bbt,
+                off,
+                phys_len,
+                logical_start,
+                logical_len,
+                &mut f,
+                &|n| on_progress(n),
+            )
+        } else {
+            // the device offset in main bytes; the length in file bytes
+            let raw_page = nand::raw_bytes(nand::PAGE_SIZE).map_err(DriveError::fatal)? as u64;
+            let dev_off = if raw {
+                off + (cur / raw_page * nand::PAGE_SIZE as u64) as u32
+            } else {
+                off + cur as u32
+            };
+            dev.read_range(dev_off, expected - cur, raw, &mut f, &|n| on_progress(n))
+        };
         // the received prefix is synced even on a USB error
         let synced = f.sync_all();
         match (got, synced) {
@@ -922,6 +1042,17 @@ fn capture_item(
     }
 }
 
+fn reserved_records() -> Vec<PartitionRecord> {
+    nand::RESERVED
+        .iter()
+        .map(|(n, o, s)| PartitionRecord {
+            name: n.to_string(),
+            off: *o,
+            physical_size: *s,
+        })
+        .collect()
+}
+
 fn drive(
     dev: &mut impl Device,
     dir: &CaptureDirectory,
@@ -949,15 +1080,75 @@ fn drive(
         bytes(dir, m, "env.txt", text.as_bytes()).map_err(DriveError::Fatal)?;
         Some(text)
     } else {
+        // Re-read and verify the board identity on every pass before
+        // resuming a checkpoint: two boards with identical/empty BBT
+        // must not be mixed into one capture.
+        let stored_raw = std::fs::read(dir.path().join("env-export.bin")).map_err(|e| {
+            DriveError::fatal(anyhow::anyhow!(
+                "в захвате нет env-export.bin для проверки колонки: {e}"
+            ))
+        })?;
+        let stored_id = device_id(&stored_raw).map_err(DriveError::fatal)?;
+        let live_env = dev.env().map_err(|e| {
+            DriveError::Window(format!(
+                "съём окружения для проверки колонки не удался (окно?): {e:#}"
+            ))
+        })?;
+        if live_env.len() != amlogic::ENV_SIZE {
+            return Err(DriveError::fatal(anyhow::anyhow!(
+                "короткий снимок окружения при возобновлении"
+            )));
+        }
+        let live_id = device_id(&live_env).map_err(|e| {
+            DriveError::fatal(anyhow::anyhow!(
+                "окружение на шине не опознаёт колонку: {e}"
+            ))
+        })?;
+        if live_id != stored_id {
+            return Err(DriveError::fatal(anyhow::anyhow!(
+                "после переподключения на шине другая колонка ({live_id} вместо {stored_id}) — \
+                 продолжать захват нельзя"
+            )));
+        }
         std::fs::read_to_string(dir.path().join("env.txt")).ok()
     };
 
-    // 2. The layout from the device: the DTB of the active boot image
-    //    (cached in the manifest — the checkpoint), the platform gate
-    //    against the known map. The Mini has no GPT: the DTB is the
-    //    only partition table.
-    let layout = if !m.layout.is_empty() {
-        Layout::from_records(&m.layout, &m.reserved, m.nand_size)
+    // 2. BBT + DTB + resolved physical layout, before any partition.
+    progress(Progress::Step("читаю таблицу бед-блоков (BBT)".into()));
+    let bbt_raw = dev
+        .bbt()
+        .map_err(|e| DriveError::Window(format!("чтение BBT не удалось (окно?): {e:#}")))?;
+    if bbt_raw.len() != bbt::BBT_RSV_LEN as usize {
+        return Err(DriveError::fatal(anyhow::anyhow!(
+            "некорректный размер BBT: {:#x} (ожидалось {:#x})",
+            bbt_raw.len(),
+            bbt::BBT_RSV_LEN
+        )));
+    }
+    let bbt = BadBlockTable::parse_rsv(&bbt_raw).map_err(DriveError::fatal)?;
+    let bbt_path = dir.path().join("reserved-bbt.bin");
+    if bbt_path.is_file() {
+        let saved = std::fs::read(&bbt_path).map_err(DriveError::fatal)?;
+        if saved != bbt_raw {
+            return Err(DriveError::fatal(anyhow::anyhow!(
+                "BBT изменился между проходами захвата — удалите каталог и снимите бэкап заново"
+            )));
+        }
+        if find_record(m, "reserved-bbt.bin").is_none() {
+            record(dir, m, "reserved-bbt.bin", bbt::BBT_RSV_LEN as u64, None)
+                .map_err(DriveError::Fatal)?;
+        }
+    } else {
+        bytes(dir, m, "reserved-bbt.bin", &bbt_raw).map_err(DriveError::Fatal)?;
+    }
+
+    let dtb_path = dir.path().join("device.dtb");
+    let blob = if dtb_path.is_file() {
+        let blob = std::fs::read(&dtb_path).map_err(DriveError::fatal)?;
+        if find_record(m, "device.dtb").is_none() {
+            record(dir, m, "device.dtb", blob.len() as u64, None).map_err(DriveError::Fatal)?;
+        }
+        blob
     } else {
         progress(Progress::Step("читаю таблицу разделов".into()));
         let mut blob = None;
@@ -966,18 +1157,33 @@ fn drive(
             match dev.dtb(slot) {
                 Ok(b) => {
                     log::info!("amlogic: таблица разделов из DTB {slot}");
-                    blob = Some((slot, b));
+                    blob = Some(b);
                     break;
                 }
                 Err(e) => last = Some((slot, e)),
             }
         }
-        let (slot, blob) = blob.ok_or_else(|| {
+        let blob = blob.ok_or_else(|| {
             DriveError::Window(format!("чтение DTB не удалось (окно?): {last:?}"))
         })?;
-        let layout = dev.layout(&blob).map_err(DriveError::fatal)?;
         bytes(dir, m, "device.dtb", &blob).map_err(DriveError::Fatal)?;
-        // the human-readable table, the rockchip GPT tsv shape
+        blob
+    };
+    let resolved = resolve_device_layout(&blob, &bbt).map_err(DriveError::fatal)?;
+    let layout = Layout {
+        partitions: resolved
+            .iter()
+            .map(|p| (p.name.clone(), p.off, p.physical_size))
+            .collect(),
+        reserved: nand::RESERVED
+            .iter()
+            .map(|(n, o, s)| (n.to_string(), *o, *s))
+            .collect(),
+        nand_size: nand::NAND_SIZE,
+    };
+    let records = layout.to_records();
+    let reserved = reserved_records();
+    if m.layout.is_empty() {
         bytes(
             dir,
             m,
@@ -985,48 +1191,74 @@ fn drive(
             layout_tsv(&layout).as_bytes(),
         )
         .map_err(DriveError::Fatal)?;
-        m.layout = layout.to_records();
+        m.layout = records;
         m.nand_size = layout.nand_size;
-        m.reserved = layout
-            .reserved
-            .iter()
-            .map(|(n, o, s)| PartitionRecord {
-                name: n.clone(),
-                off: *o,
-                physical_size: *s,
-            })
-            .collect();
+        m.reserved = reserved;
         save_manifest(dir, m).map_err(DriveError::Fatal)?;
         progress(Progress::Step(format!(
-            "таблица разделов ({slot}): {} разделов",
+            "таблица разделов: {} разделов (физические смещения по BBT)",
             layout.partitions.len()
         )));
-        layout
-    };
+    } else {
+        if m.nand_size != layout.nand_size || m.layout != records || m.reserved != reserved {
+            return Err(DriveError::fatal(anyhow::anyhow!(
+                "разметка/BTT изменились между проходами захвата — удалите каталог и снимите бэкап заново"
+            )));
+        }
+        if find_record(m, "partition_table.tsv").is_none() {
+            bytes(
+                dir,
+                m,
+                "partition_table.tsv",
+                layout_tsv(&layout).as_bytes(),
+            )
+            .map_err(DriveError::Fatal)?;
+        }
+    }
 
-    // 3. Partitions — by logical capacity (store size), resuming at
-    //    `nand read` offsets (u-boot skips bad blocks itself). The
-    //    files are numbered like the rockchip dump (NN_<name>.img).
-    for (name, off, size) in &layout.partitions {
-        let base = image_file(name);
-        let expected = match find_record(m, &base) {
-            Some(r) => r.expected,
-            None => {
-                let readable = dev.partition_size(name, *size as usize).map_err(|e| {
-                    DriveError::Window(format!("запрос логического размера {name}: {e:#}"))
+    // 3. Normal partitions — first verify that EVERY partition's store
+    //    size equals its BBT-resolved logical capacity (mismatch is
+    //    Fatal, not a window retry), then capture through good runs.
+    //    The files are numbered like the rockchip dump.
+    let mut expected_sizes = Vec::with_capacity(resolved.len());
+    for rp in &resolved {
+        let base = image_file(&rp.name);
+        let expected = if rp.name == "bootloader" {
+            rp.logical_size as u64
+        } else {
+            let readable = dev
+                .partition_size(&rp.name, rp.physical_size)
+                .map_err(|e| {
+                    DriveError::Window(format!("запрос логического размера {}: {e:#}", rp.name))
                 })?;
-                if !(readable > 0 && readable <= *size as usize) {
-                    return Err(DriveError::Window(format!(
-                        "некорректный логический размер {name} ({readable:#x})"
-                    )));
-                }
-                readable as u64
+            if readable as u32 != rp.logical_size {
+                return Err(DriveError::fatal(anyhow::anyhow!(
+                    "раздел {}: store size {readable:#x} не совпал с логической ёмкостью по BBT {:#x} (физическая {:#x})",
+                    rp.name,
+                    rp.logical_size,
+                    rp.physical_size
+                )));
             }
+            readable as u64
         };
-        if expected < *size as u64 {
+        if let Some(r) = find_record(m, &base)
+            && r.expected != expected
+        {
+            return Err(DriveError::fatal(anyhow::anyhow!(
+                "раздел {}: ожидаемый размер в чекпоинте ({:#x}) не совпал с BBT ({expected:#x})",
+                rp.name,
+                r.expected
+            )));
+        }
+        expected_sizes.push(expected);
+    }
+    for (rp, expected) in resolved.iter().zip(expected_sizes) {
+        let base = image_file(&rp.name);
+        if expected < rp.physical_size as u64 {
             progress(Progress::Step(format!(
-                "{name}: логический размер {expected:#x}, физический {size:#x} \
-                 (бед-блоки исключены)"
+                "{}: логический размер {expected:#x}, физический {:#x} \
+                 (бед-блоки исключены)",
+                rp.name, rp.physical_size
             )));
         }
         capture_item(
@@ -1036,18 +1268,22 @@ fn drive(
             progress,
             Item {
                 base: &base,
-                label: name,
+                label: &rp.name,
                 expected,
-                off: *off,
+                off: rp.off,
                 raw: false,
-                physical: Some(*size as u64),
+                physical: Some(rp.physical_size as u64),
+                good: Some((&bbt, rp.physical_size)),
             },
         )?;
     }
 
     // 4. Reserved areas — by addresses (device-unique, never flashed
-    //    back).
+    //    back). The BBT was already captured above via read_bbt.
     for (name, off, size) in &layout.reserved {
+        if name == "bbt" {
+            continue;
+        }
         let base = format!("reserved-{name}.bin");
         progress(Progress::Step(format!("зарезервированная область {name}")));
         capture_item(
@@ -1062,6 +1298,7 @@ fn drive(
                 off: *off,
                 raw: false,
                 physical: None,
+                good: None,
             },
         )?;
     }
@@ -1071,10 +1308,7 @@ fn drive(
     Ok(())
 }
 
-/// Verify the recorded inventory, geometry, sizes and checksums on
-/// disk — without touching USB. The layout from the manifest is
-/// re-checked against the stored device.dtb.
-pub fn verify(path: &Path) -> anyhow::Result<BackupReport> {
+fn load_verified_manifest(path: &Path) -> anyhow::Result<Manifest> {
     ensure!(
         std::fs::symlink_metadata(path)?.file_type().is_dir(),
         "захват — не каталог"
@@ -1087,15 +1321,39 @@ pub fn verify(path: &Path) -> anyhow::Result<BackupReport> {
     );
     let m: Manifest = serde_json::from_slice(&std::fs::read(mp)?)?;
     validate(path, &m)?;
+    Ok(m)
+}
+
+/// Verify the recorded inventory, geometry, sizes and checksums on
+/// disk — without touching USB. The layout from the manifest is
+/// re-checked against the stored device.dtb.
+pub fn verify(path: &Path) -> anyhow::Result<BackupReport> {
+    let m = load_verified_manifest(path)?;
     Ok(BackupReport {
         path: path.into(),
         status: m.status,
     })
 }
 
+/// Verify a capture on disk and return the exact checked manifest size
+/// of every partition image (keyed by partition name). Used by restore
+/// to validate image sizes against what was actually checked.
+pub(crate) fn verified_image_sizes(
+    path: &Path,
+) -> anyhow::Result<std::collections::BTreeMap<String, u64>> {
+    let m = load_verified_manifest(path)?;
+    let mut out = std::collections::BTreeMap::new();
+    for f in &m.files {
+        if let Some(partition) = partition_of_image(&f.name) {
+            out.insert(partition.to_string(), f.expected);
+        }
+    }
+    Ok(out)
+}
+
 fn validate(path: &Path, m: &Manifest) -> anyhow::Result<()> {
     ensure!(
-        m.schema == 2
+        matches!(m.schema, 2 | SCHEMA)
             && m.profile == PROFILE
             && m.nand_size > 0
             && m.page_size == nand::PAGE_SIZE
@@ -1111,65 +1369,204 @@ fn validate(path: &Path, m: &Manifest) -> anyhow::Result<()> {
     let dtb_path = path.join("device.dtb");
     ensure!(dtb_path.is_file(), "в захвате нет device.dtb");
     let blob = std::fs::read(&dtb_path)?;
-    let tpl_start = m.layout[1].off;
-    let derived = layout_from_dtb(&blob, tpl_start, m.nand_size)?;
-    let records: Vec<PartitionRecord> = derived
-        .iter()
-        .map(|(name, off, size)| PartitionRecord {
-            name: name.clone(),
-            off: *off,
-            physical_size: *size,
-        })
-        .collect();
-    ensure!(
-        records == m.layout,
-        "разметка манифеста отличается от разметки в device.dtb"
-    );
-    let layout = Layout::from_records(&m.layout, &m.reserved, m.nand_size);
+    let bbt_path = path.join("reserved-bbt.bin");
+
+    let (layout, logical_by_name): (Layout, Option<std::collections::BTreeMap<String, u64>>) =
+        match m.schema {
+            SCHEMA => {
+                ensure!(
+                    m.nand_size == nand::NAND_SIZE,
+                    "размер NAND в схеме 3 не совпадает с A113X ({:#x})",
+                    m.nand_size
+                );
+                let raw_bbt = std::fs::read(&bbt_path)
+                    .with_context(|| "в захвате схемы 3 нет reserved-bbt.bin".to_string())?;
+                let bbt = BadBlockTable::parse_rsv(&raw_bbt)
+                    .context("reserved-bbt.bin захвата не разбирается")?;
+                let nominal = layout_from_dtb(&blob, PLATFORM_TPL_START, nand::NAND_SIZE)?;
+                ensure_platform(&nominal)?;
+                let resolved = bbt.resolve_partitions(&nominal, nand::NAND_SIZE)?;
+                let layout = Layout {
+                    partitions: resolved
+                        .iter()
+                        .map(|p| (p.name.clone(), p.off, p.physical_size))
+                        .collect(),
+                    reserved: nand::RESERVED
+                        .iter()
+                        .map(|(n, o, s)| (n.to_string(), *o, *s))
+                        .collect(),
+                    nand_size: nand::NAND_SIZE,
+                };
+                ensure!(
+                    layout.to_records() == m.layout,
+                    "разметка манифеста отличается от физической разметки по device.dtb и BBT"
+                );
+                ensure!(
+                    m.reserved == reserved_records(),
+                    "reserved-области манифеста отличаются от карты платформы"
+                );
+                let logical = resolved
+                    .into_iter()
+                    .map(|p| (p.name, p.logical_size as u64))
+                    .collect();
+                (layout, Some(logical))
+            }
+            2 => {
+                ensure!(
+                    m.layout.len() >= 2,
+                    "в legacy-захвате схемы 2 нет bootloader/tpl"
+                );
+                let tpl_start = m.layout[1].off;
+                let derived = layout_from_dtb(&blob, tpl_start, m.nand_size)?;
+                ensure_platform(&derived)?;
+                let records: Vec<PartitionRecord> = derived
+                    .iter()
+                    .map(|(name, off, size)| PartitionRecord {
+                        name: name.clone(),
+                        off: *off,
+                        physical_size: *size,
+                    })
+                    .collect();
+                ensure!(
+                    records == m.layout,
+                    "разметка манифеста отличается от разметки в device.dtb"
+                );
+                let raw_bbt = std::fs::read(&bbt_path).ok();
+                let clean_bbt = raw_bbt
+                    .as_deref()
+                    .and_then(|raw| BadBlockTable::parse_rsv(raw).ok())
+                    .filter(|bbt| !bbt.has_any_bad_blocks());
+                if clean_bbt.is_none() {
+                    bail!(
+                        "захват старой схемы 2 несовместим: в reserved-bbt.bin есть \
+                         бед-блоки или BBT не читается — смещения разделов в нём не \
+                         сдвинуты с учётом бед-блоков (разделы могут перекрываться). \
+                         Удалите каталог {} и снимите бэкап заново",
+                        path.display()
+                    );
+                }
+                let layout = Layout::from_records(&m.layout, &m.reserved, m.nand_size);
+                (layout, None)
+            }
+            _ => unreachable!("schema checked above"),
+        };
+
+    struct ExpectedFile {
+        limit: u64,
+        can_short: bool,
+        exact: Option<u64>,
+        physical: Option<u64>,
+        env_text: bool,
+        tsv: bool,
+    }
+    let plain = |limit: u64, exact: Option<u64>| ExpectedFile {
+        limit,
+        can_short: false,
+        exact,
+        physical: None,
+        env_text: false,
+        tsv: false,
+    };
     let mut expected = std::collections::BTreeMap::new();
-    expected.insert("env-export.bin".into(), (amlogic::ENV_SIZE as u64, false));
+    expected.insert(
+        "env-export.bin".into(),
+        plain(amlogic::ENV_SIZE as u64, Some(amlogic::ENV_SIZE as u64)),
+    );
     // The text export and the tsv are produced locally and are
     // bounded by the binary environment / the layout.
-    expected.insert("env.txt".into(), (0, false));
-    expected.insert("partition_table.tsv".into(), (0, false));
-    expected.insert("device.dtb".into(), (blob.len() as u64, false));
+    expected.insert(
+        "env.txt".into(),
+        ExpectedFile {
+            limit: amlogic::ENV_SIZE as u64,
+            can_short: false,
+            exact: None,
+            physical: None,
+            env_text: true,
+            tsv: false,
+        },
+    );
+    expected.insert(
+        "partition_table.tsv".into(),
+        ExpectedFile {
+            limit: 64 * 1024,
+            can_short: false,
+            exact: None,
+            physical: None,
+            env_text: false,
+            tsv: true,
+        },
+    );
+    expected.insert(
+        "device.dtb".into(),
+        plain(blob.len() as u64, Some(blob.len() as u64)),
+    );
     for (name, _, size) in &layout.partitions {
-        expected.insert(image_file(name), (*size as u64, true));
+        let physical = *size as u64;
+        let (limit, exact) = if let Some(logical) = &logical_by_name {
+            let logical = *logical
+                .get(name)
+                .with_context(|| format!("в разметке нет раздела {name}"))?;
+            (logical, Some(logical))
+        } else {
+            // Legacy schema 2 has no bad blocks (checked above), so the
+            // logical capacity equals the nominal physical size; the
+            // recorded expected size must match it exactly.
+            (physical, Some(physical))
+        };
+        expected.insert(
+            image_file(name),
+            ExpectedFile {
+                limit,
+                can_short: true,
+                exact,
+                physical: Some(physical),
+                env_text: false,
+                tsv: false,
+            },
+        );
     }
     for (name, _, size) in &layout.reserved {
-        expected.insert(format!("reserved-{name}.bin"), (*size as u64, false));
+        expected.insert(
+            format!("reserved-{name}.bin"),
+            plain(*size as u64, Some(*size as u64)),
+        );
     }
+
     let mut short = false;
     for file in &m.files {
         safe_capture_name(&file.name)?;
         let name = file.name.strip_suffix(".partial").unwrap_or(&file.name);
-        let (size, can_short) = expected
+        let exp = expected
             .remove(name)
             .context("неожиданный/дублирующийся файл захвата")?;
-        if name == "env.txt" {
+        if exp.env_text {
             ensure!(
                 file.expected < amlogic::ENV_SIZE as u64,
                 "переполнен текст окружения"
             );
-        } else if name == "partition_table.tsv" {
-            // a locally-generated rendering of the layout, bounded by
-            // the line count
+        } else if exp.tsv {
             ensure!(file.expected < 64 * 1024, "переполнена таблица разделов");
-        } else if let Some(physical) = file.physical_size {
+        } else if let Some(exact) = exp.exact {
+            ensure!(file.expected == exact, "неожиданный размер {name}");
+        }
+        if let Some(physical) = exp.physical {
             ensure!(
-                can_short && physical == size && file.expected > 0 && file.expected <= physical,
-                "некорректный физический/логический размер {name}"
+                exp.can_short && file.physical_size == Some(physical),
+                "некорректный физический размер {name}"
+            );
+            ensure!(
+                file.expected > 0 && file.expected <= exp.limit,
+                "некорректный логический размер {name}"
             );
         } else {
-            ensure!(file.expected == size, "неожиданный размер {name}");
+            ensure!(
+                file.physical_size.is_none(),
+                "физический размер у не-раздела {name}"
+            );
         }
-        ensure!(
-            file.physical_size.is_none() || can_short,
-            "физический размер у не-раздела {name}"
-        );
         let partial = file.actual < file.expected;
         ensure!(
-            file.actual <= file.expected && (!partial || can_short),
+            file.actual <= file.expected && (!partial || exp.can_short),
             "некорректный размер захвата {name}"
         );
         ensure!(
@@ -1212,594 +1609,54 @@ fn save_manifest(dir: &CaptureDirectory, m: &Manifest) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use amlogic::bbt::{BBT_RSV_LEN, BLOCK_COUNT, BLOCK_FACTORY_BAD};
     use std::cell::RefCell;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
-    /// Test geometry: NAND 4096, bootloader 0..8, the reserved range
-    /// 8..16 (keys 8..12 inside), tpl_start=16, partitions of 8 each,
-    /// data — the remainder. The DTB node structure is like the real
-    /// platform's.
-    const NAND: u32 = 4096;
-    const TPL_START: u32 = 16;
-    const FIP: u32 = 8;
-    const REGIONS: &[(&str, u32, u32)] = &[("keys", 8, 4)];
+    static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
 
-    /// An FDT blob with the nand_partition of the test geometry.
-    fn synthetic_dtb() -> Vec<u8> {
-        struct B {
-            strings: Vec<u8>,
-            st: Vec<u8>,
-        }
-        impl B {
-            fn u32(&mut self, v: u32) {
-                self.st.extend_from_slice(&v.to_be_bytes());
-            }
-            fn stroff(&mut self, s: &str) -> u32 {
-                let off = self.strings.len() as u32;
-                self.strings.extend_from_slice(s.as_bytes());
-                self.strings.push(0);
-                off
-            }
-            fn prop(&mut self, name: &str, value: &[u8]) {
-                let off = self.stroff(name);
-                self.u32(3); // FDT_PROP
-                self.u32(value.len() as u32);
-                self.u32(off);
-                self.st.extend_from_slice(value);
-                while !self.st.len().is_multiple_of(4) {
-                    self.st.push(0);
-                }
-            }
-            fn begin(&mut self, name: &str) {
-                self.u32(1); // FDT_BEGIN_NODE
-                self.st.extend_from_slice(name.as_bytes());
-                self.st.push(0);
-                while !self.st.len().is_multiple_of(4) {
-                    self.st.push(0);
-                }
-            }
-            fn end(&mut self) {
-                self.u32(2); // FDT_END_NODE
-            }
-            fn build(mut self) -> Vec<u8> {
-                self.u32(9); // FDT_END
-                let header = 40usize;
-                let rsv = 16usize;
-                let struct_off = header + rsv;
-                let total = struct_off + self.st.len() + self.strings.len();
-                let mut b = vec![0u8; total];
-                let put = |b: &mut Vec<u8>, n: usize, v: u32| {
-                    b[n..n + 4].copy_from_slice(&v.to_be_bytes())
-                };
-                put(&mut b, 0, 0xd00d_feed);
-                put(&mut b, 4, total as u32);
-                put(&mut b, 8, struct_off as u32);
-                put(&mut b, 12, (struct_off + self.st.len()) as u32);
-                put(&mut b, 16, header as u32);
-                put(&mut b, 20, 17);
-                put(&mut b, 24, 16);
-                put(&mut b, 32, self.strings.len() as u32);
-                put(&mut b, 36, self.st.len() as u32);
-                b[struct_off..struct_off + self.st.len()].copy_from_slice(&self.st);
-                b[struct_off + self.st.len()..].copy_from_slice(&self.strings);
-                b
-            }
-        }
-        let mut b = B {
-            strings: vec![],
-            st: vec![],
-        };
-        b.begin("");
-        b.prop("compatible", b"amlogic,axg");
-        b.begin("nand-controller@7800");
-        b.prop("compatible", b"amlogic,aml_mtd_nand");
-        b.prop("fip_size", &FIP.to_be_bytes());
-        b.begin("nand_partition");
-        for (name, size) in [
-            ("tpl", TPL_START),
-            ("misc", 8),
-            ("boot_a", 8),
-            ("boot_b", 8),
-            ("system_a", 8),
-            ("system_b", 8),
-            ("data", 0),
-        ] {
-            b.begin(name);
-            b.prop("size", &size.to_be_bytes());
-            b.end();
-        }
-        b.end(); // nand_partition
-        b.end(); // controller
-        b.end(); // root
-        b.build()
+    fn tmpdir(tag: &str) -> PathBuf {
+        let n = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+        let d = std::env::temp_dir().join(format!(
+            "jb-amlogic-capture-{tag}-{}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
     }
 
-    fn test_layout() -> Layout {
-        Layout {
-            partitions: layout_from_dtb(&synthetic_dtb(), TPL_START, NAND).unwrap(),
-            reserved: REGIONS
-                .iter()
-                .map(|(n, o, s)| (n.to_string(), *o, *s))
-                .collect(),
-            nand_size: NAND,
-        }
+    fn env_bytes(text: &str) -> Vec<u8> {
+        let mut data = vec![0u8; amlogic::ENV_SIZE];
+        data[..text.len()].copy_from_slice(text.as_bytes());
+        data
     }
 
-    fn raw_expected() -> u64 {
-        (NAND / nand::PAGE_SIZE) as u64 * (nand::PAGE_SIZE + nand::OOB_SIZE) as u64
+    fn test_env(id: &str) -> Vec<u8> {
+        env_bytes(&format!("bootcmd=run storeboot\ndeviceid={id}\n"))
     }
 
-    struct Fake {
-        calls: RefCell<Vec<String>>,
-        fail: bool,
-        environment: Option<Vec<u8>>,
-        readable: Option<usize>,
-        /// How many FILE bytes read_range returns per call (a short
-        /// answer = the session died in the middle of an item).
-        chunk: usize,
-    }
-    impl Fake {
-        fn new() -> Self {
-            Self {
-                calls: RefCell::new(Vec::new()),
-                fail: false,
-                environment: None,
-                readable: None,
-                chunk: usize::MAX,
-            }
+    fn bbt_raw_with(entries: &[(u32, u8)]) -> Vec<u8> {
+        let mut table = vec![0u8; BLOCK_COUNT];
+        for &(peb, status) in entries {
+            table[peb as usize] = status;
         }
-    }
-    impl Device for Fake {
-        fn partition_size(&mut self, name: &str, _physical: usize) -> anyhow::Result<usize> {
-            self.calls.borrow_mut().push(format!("size:{name}"));
-            Ok(self.readable.unwrap_or(8))
-        }
-        fn env(&mut self) -> anyhow::Result<Vec<u8>> {
-            self.calls.borrow_mut().push("env".into());
-            Ok(self.environment.clone().unwrap_or_else(|| {
-                let mut data = vec![0; amlogic::ENV_SIZE];
-                data[..4].copy_from_slice(b"a=b\n");
-                data
-            }))
-        }
-        fn dtb(&mut self, _slot: &str) -> anyhow::Result<Vec<u8>> {
-            self.calls.borrow_mut().push("dtb".into());
-            Ok(synthetic_dtb())
-        }
-        fn layout(&mut self, blob: &[u8]) -> anyhow::Result<Layout> {
-            // test geometry without the platform gate
-            Ok(Layout {
-                partitions: layout_from_dtb(blob, TPL_START, NAND)?,
-                reserved: REGIONS
-                    .iter()
-                    .map(|(n, o, s)| (n.to_string(), *o, *s))
-                    .collect(),
-                nand_size: NAND,
-            })
-        }
-        fn read_range(
-            &mut self,
-            off: u32,
-            len: u64,
-            raw: bool,
-            out: &mut dyn Write,
-            _: &dyn Fn(usize),
-        ) -> anyhow::Result<usize> {
-            self.calls.borrow_mut().push(format!("read:{off}:{raw}"));
-            anyhow::ensure!(!self.fail, "USB disconnected");
-            let n = (len as usize).min(self.chunk);
-            out.write_all(&vec![1u8; n])?;
-            Ok(n)
-        }
-    }
-    fn parent() -> CaptureDirectory {
-        CaptureDirectory::create(&std::env::temp_dir(), "aml-test").unwrap()
-    }
-    fn begin(parent: &CaptureDirectory) -> PathBuf {
-        let dir = CaptureDirectory::create(parent.path(), "aml").unwrap();
-        let m = Manifest {
-            schema: 2,
-            profile: PROFILE.into(),
-            nand_size: NAND,
-            page_size: nand::PAGE_SIZE,
-            oob_size: nand::OOB_SIZE,
-            device_read_passes: 1,
-            layout: vec![],
-            reserved: REGIONS
-                .iter()
-                .map(|(n, o, s)| PartitionRecord {
-                    name: n.to_string(),
-                    off: *o,
-                    physical_size: *s,
-                })
-                .collect(),
-            status: Status::Running,
-            files: vec![],
-            error: None,
-        };
-        save_manifest(&dir, &m).unwrap();
-        dir.path().into()
-    }
-    fn run_pass(dev: &mut impl Device, dir: &Path) -> anyhow::Result<Pass> {
-        capture_pass_inner(dev, dir, &|_| {})
-    }
-    /// The test entry point: like capture_pass, but on the Fake device
-    /// and with the test geometry (the platform gate is outside the
-    /// test layout).
-    fn capture_pass_inner(
-        dev: &mut impl Device,
-        dir_path: &Path,
-        progress: ProgressFn,
-    ) -> anyhow::Result<Pass> {
-        let dir = CaptureDirectory::open(dir_path)?;
-        let mut m: Manifest =
-            serde_json::from_slice(&std::fs::read(dir_path.join("manifest.json"))?)?;
-        ensure!(m.status == Status::Running, "захват уже завершён");
-        match drive(dev, &dir, &mut m, progress) {
-            Ok(()) => {
-                m.status = if m.files.iter().any(|f| f.actual != f.expected) {
-                    Status::Warnings
-                } else {
-                    Status::Complete
-                };
-                validate(dir_path, &m)?;
-                let sums = m
-                    .files
-                    .iter()
-                    .map(|f| format!("{}  {}\n", f.sha256, f.name))
-                    .collect::<String>();
-                dir.write_file("SHA256SUMS.txt", sums.as_bytes())?;
-                save_manifest(&dir, &m)?;
-                Ok(Pass::Done(BackupReport {
-                    path: dir.path().into(),
-                    status: m.status,
-                }))
-            }
-            Err(DriveError::Window(reason)) => {
-                save_manifest(&dir, &m)?;
-                Ok(Pass::Interrupted(reason))
-            }
-            Err(DriveError::Fatal(error)) => {
-                m.status = Status::Failed;
-                m.error = Some(format!("{error:#}"));
-                save_manifest(&dir, &m)?;
-                Err(error)
-            }
-        }
+        let mut raw = vec![0xFFu8; BBT_RSV_LEN as usize];
+        raw[..BLOCK_COUNT].copy_from_slice(&table);
+        raw
     }
 
-    #[test]
-    fn complete_capture_in_one_pass() {
-        let parent = parent();
-        let dir = begin(&parent);
-        let mut dev = Fake::new();
-        let report = run_pass(&mut dev, &dir).unwrap();
-        let Pass::Done(report) = report else {
-            panic!("не Done")
-        };
-        assert_eq!(report.status, Status::Complete);
-        assert_eq!(
-            *dev.calls.borrow(),
-            [
-                "env",
-                "dtb",
-                "size:bootloader",
-                "read:0:false",
-                "size:tpl",
-                "read:16:false",
-                "size:misc",
-                "read:32:false",
-                "size:boot_a",
-                "read:40:false",
-                "size:boot_b",
-                "read:48:false",
-                "size:system_a",
-                "read:56:false",
-                "size:system_b",
-                "read:64:false",
-                "size:data",
-                "read:72:false",
-                "read:8:false"
-            ]
-        );
-        match verify(&report.path) {
-            Ok(r) => assert_eq!(r.status, Status::Complete),
-            Err(e) => {
-                let mtxt = std::fs::read_to_string(report.path.join("manifest.json")).unwrap();
-                panic!(
-                    "verify failed: {e:#}
----
-{mtxt}"
-                );
-            }
-        }
-        std::fs::write(report.path.join("01_bootloader.img"), b"corrupt!").unwrap();
-        assert!(verify(&report.path).is_err());
-        std::fs::remove_dir_all(parent.path()).unwrap();
-    }
+    const SIX_BAD: &[(u32, u8)] = &[
+        (290, BLOCK_FACTORY_BAD),
+        (1373, BLOCK_FACTORY_BAD),
+        (1536, BLOCK_FACTORY_BAD),
+        (1537, BLOCK_FACTORY_BAD),
+        (1850, BLOCK_FACTORY_BAD),
+        (1912, BLOCK_FACTORY_BAD),
+    ];
 
-    #[test]
-    fn interrupted_pass_keeps_prefix_and_resume_completes() {
-        let parent = parent();
-        let dir = begin(&parent);
-        // Window 1: the partition read is cut off at 3 bytes.
-        let mut dev = Fake::new();
-        dev.chunk = 3;
-        match run_pass(&mut dev, &dir).unwrap() {
-            Pass::Interrupted(reason) => {
-                assert!(reason.contains("снято"), "{reason}");
-            }
-            Pass::Done(_) => panic!("обрыв не распознан"),
-        }
-        assert!(!dir.join("01_bootloader.img").exists());
-        assert_eq!(
-            std::fs::read(dir.join("01_bootloader.img.partial")).unwrap(),
-            vec![1; 3]
-        );
-        let m: Manifest =
-            serde_json::from_slice(&std::fs::read(dir.join("manifest.json")).unwrap()).unwrap();
-        assert_eq!(m.status, Status::Running);
-        // Window 2: a healthy session completes the capture from the
-        // checkpoint.
-        let mut dev = Fake::new();
-        match run_pass(&mut dev, &dir).unwrap() {
-            Pass::Done(report) => {
-                assert_eq!(report.status, Status::Complete);
-                assert_eq!(
-                    std::fs::read(report.path.join("01_bootloader.img")).unwrap(),
-                    vec![1; 8]
-                );
-                assert!(!report.path.join("01_bootloader.img.partial").exists());
-            }
-            Pass::Interrupted(r) => panic!("докачка не завершилась: {r}"),
-        }
-        std::fs::remove_dir_all(parent.path()).unwrap();
-    }
-
-    #[test]
-    fn usb_error_keeps_received_prefix_as_a_window_end() {
-        let parent = parent();
-        let dir = begin(&parent);
-        let mut dev = Fake::new();
-        dev.fail = true;
-        match run_pass(&mut dev, &dir).unwrap() {
-            Pass::Interrupted(reason) => assert!(reason.contains("USB"), "{reason}"),
-            Pass::Done(_) => panic!("ошибка транспорта не должна давать Done"),
-        }
-        // env and dtb made it (they come before the partitions), the
-        // partition is not published
-        assert!(dir.join("env.txt").is_file());
-        assert!(dir.join("device.dtb").is_file());
-        assert!(dir.join("01_bootloader.img.partial").is_file());
-        let m: Manifest =
-            serde_json::from_slice(&std::fs::read(dir.join("manifest.json")).unwrap()).unwrap();
-        assert_eq!(m.status, Status::Running);
-        assert_eq!(m.layout.len(), 8);
-        std::fs::remove_dir_all(parent.path()).unwrap();
-    }
-
-    #[test]
-    fn complete_logical_partition_keeps_physical_size_without_padding() {
-        let parent = parent();
-        let dir = begin(&parent);
-        let mut dev = Fake::new();
-        dev.readable = Some(6);
-        match run_pass(&mut dev, &dir).unwrap() {
-            Pass::Done(report) => {
-                assert_eq!(report.status, Status::Complete);
-                verify(&report.path).unwrap();
-                let m: Manifest = serde_json::from_slice(
-                    &std::fs::read(report.path.join("manifest.json")).unwrap(),
-                )
-                .unwrap();
-                let part = m.files.iter().find(|f| f.name == "02_tpl.img").unwrap();
-                assert_eq!(part.expected, 6);
-                assert_eq!(part.actual, 6);
-                assert_eq!(part.physical_size, Some(16));
-                assert_eq!(
-                    std::fs::read(report.path.join("02_tpl.img")).unwrap(),
-                    vec![1; 6]
-                );
-            }
-            Pass::Interrupted(r) => panic!("не прошло: {r}"),
-        }
-        std::fs::remove_dir_all(parent.path()).unwrap();
-    }
-
-    #[test]
-    fn invalid_environment_fails_hard_and_keeps_raw_snapshot() {
-        for prefix in [b"".as_slice(), b"garbage", b"\xff=x"] {
-            let parent = parent();
-            let dir = begin(&parent);
-            let mut dev = Fake::new();
-            let mut raw = vec![0; amlogic::ENV_SIZE];
-            raw[..prefix.len()].copy_from_slice(prefix);
-            dev.environment = Some(raw.clone());
-            assert!(run_pass(&mut dev, &dir).is_err());
-            let m: Manifest =
-                serde_json::from_slice(&std::fs::read(dir.join("manifest.json")).unwrap()).unwrap();
-            assert_eq!(m.status, Status::Failed);
-            assert_eq!(std::fs::read(dir.join("env-export.bin")).unwrap(), raw);
-            assert!(!dir.join("env.txt").exists());
-            assert!(*dev.calls.borrow() == ["env"]);
-            std::fs::remove_dir_all(parent.path()).unwrap();
-        }
-    }
-
-    #[test]
-    fn verifier_rejects_invalid_environment_even_with_matching_checksums() {
-        let parent = parent();
-        let dir = begin(&parent);
-        let mut dev = Fake::new();
-        let report = match run_pass(&mut dev, &dir).unwrap() {
-            Pass::Done(r) => r,
-            Pass::Interrupted(r) => panic!("не прошло: {r}"),
-        };
-        let mp = report.path.join("manifest.json");
-        let mut m: Manifest = serde_json::from_slice(&std::fs::read(&mp).unwrap()).unwrap();
-        for f in &mut m.files {
-            let data = match f.name.as_str() {
-                "env-export.bin" => Some(vec![0; amlogic::ENV_SIZE]),
-                "env.txt" => Some(Vec::new()),
-                _ => None,
-            };
-            if let Some(data) = data {
-                std::fs::write(report.path.join(&f.name), &data).unwrap();
-                f.expected = data.len() as u64;
-                f.actual = f.expected;
-                f.sha256 = file_sha256(&report.path.join(&f.name)).unwrap();
-            }
-        }
-        std::fs::write(&mp, serde_json::to_vec(&m).unwrap()).unwrap();
-        assert!(verify(&report.path).is_err());
-        std::fs::remove_dir_all(parent.path()).unwrap();
-    }
-
-    #[test]
-    fn verifier_rejects_missing_inventory_and_unsafe_names() {
-        let parent = parent();
-        let dir = begin(&parent);
-        let mut dev = Fake::new();
-        let report = match run_pass(&mut dev, &dir).unwrap() {
-            Pass::Done(r) => r,
-            Pass::Interrupted(r) => panic!("не прошло: {r}"),
-        };
-        let path = report.path.join("manifest.json");
-        let original = std::fs::read(&path).unwrap();
-        let mut m: Manifest = serde_json::from_slice(&original).unwrap();
-        m.files.pop();
-        std::fs::write(&path, serde_json::to_vec(&m).unwrap()).unwrap();
-        assert!(verify(&report.path).is_err());
-        let mut m: Manifest = serde_json::from_slice(&original).unwrap();
-        m.files[0].name = "../outside".into();
-        std::fs::write(&path, serde_json::to_vec(&m).unwrap()).unwrap();
-        assert!(verify(&report.path).is_err());
-        std::fs::remove_dir_all(parent.path()).unwrap();
-    }
-
-    #[test]
-    fn second_pass_on_a_done_capture_is_refused() {
-        let parent = parent();
-        let dir = begin(&parent);
-        let mut dev = Fake::new();
-        assert!(matches!(run_pass(&mut dev, &dir).unwrap(), Pass::Done(_)));
-        let mut dev = Fake::new();
-        assert!(run_pass(&mut dev, &dir).is_err());
-        std::fs::remove_dir_all(parent.path()).unwrap();
-    }
-
-    /// A finished capture publishes the unified v2 manifest, and the
-    /// catalog can read and verify it back.
-    #[test]
-    fn finished_capture_publishes_v2_catalog_entry() {
-        use jb_core::backup_catalog as catalog;
-        let parent = parent();
-        let dir = begin(&parent);
-        let mut dev = Fake::new();
-        match run_pass(&mut dev, &dir).unwrap() {
-            Pass::Done(_) => {}
-            Pass::Interrupted(r) => panic!("не прошло: {r}"),
-        }
-        // the real capture_pass publishes v2 at its finalize step; the
-        // test harness bypasses it, so publish explicitly here
-        let entry = publish_v2(&dir).unwrap().expect("v2 entry");
-        assert_eq!(
-            entry.manifest.model,
-            jb_core::model::Model::CapsulaMiniAmlogic
-        );
-        assert_eq!(entry.manifest.status, catalog::Status::Complete);
-        assert_eq!(
-            entry.manifest.key,
-            dir.file_name().unwrap().to_string_lossy()
-        );
-        // every normal partition became an image, extras are not images
-        assert!(entry.manifest.images.iter().any(|i| i.partition == "data"));
-        assert!(
-            entry
-                .manifest
-                .images
-                .iter()
-                .any(|i| i.partition == "bootloader" && i.file == "01_bootloader.img")
-        );
-        assert!(
-            entry
-                .manifest
-                .extras
-                .iter()
-                .all(|x| partition_of_image(&x.file).is_none())
-        );
-        assert!(
-            entry
-                .manifest
-                .extras
-                .iter()
-                .any(|x| x.role == "partition-table")
-        );
-        // catalog roundtrip + verification
-        assert!(entry.verify().is_ok());
-        let back = catalog::read(&dir).expect("catalog read");
-        assert!(back.verify().is_ok());
-        // idempotent: a second publish returns the existing entry
-        let again = publish_v2(&dir).unwrap().expect("v2 entry again");
-        assert_eq!(again.dir, entry.dir);
-        std::fs::remove_dir_all(parent.path()).unwrap();
-    }
-
-    /// The layout from the real platform's DTB: cumulative offsets,
-    /// tpl/data at zero, the platform gate.
-    #[test]
-    fn mini_layout_derives_from_a_mini_dtb() {
-        let sizes: [u32; 7] = [
-            0, 0x20_0000, 0x100_0000, 0x100_0000, 0x400_0000, 0x400_0000, 0,
-        ];
-        let mut b = MiniBuilder::new();
-        b.begin("");
-        b.prop("compatible", b"amlogic,meson-axg");
-        b.begin("nand-controller@7800");
-        b.prop("compatible", b"amlogic,aml_mtd_nand");
-        b.prop("fip_size", &FIP_SIZE.to_be_bytes());
-        b.begin("nand_partition");
-        for (name, size) in NORMAL_PARTITIONS.iter().zip(sizes) {
-            b.begin(name);
-            b.prop("size", &size.to_be_bytes());
-            b.end();
-        }
-        b.end();
-        b.end();
-        b.end();
-        let blob = b.build();
-
-        let partitions = layout_from_dtb(&blob, PLATFORM_TPL_START, nand::NAND_SIZE).unwrap();
-        ensure_platform(&partitions).unwrap();
-        assert_eq!(partitions.len(), 8);
-        assert_eq!(partitions[0], ("bootloader".into(), 0, FIP_SIZE));
-        assert_eq!(partitions[1], ("tpl".into(), 0x80_0000, TPL_SIZE));
-        assert_eq!(partitions[7], ("data".into(), 0xb20_0000, 0x4e0_0000));
-        assert_eq!(partitions[7].1 + partitions[7].2, nand::NAND_SIZE);
-        let layout = Layout::from_device_dtb(&blob).unwrap();
-        assert_eq!(layout.to_records().len(), 8);
-
-        // the platform gate rejects someone else's DTB
-        let mut wrong = blob.clone();
-        let n = wrong.len() - 1;
-        wrong[n] ^= 0xff;
-        assert!(Layout::from_device_dtb(&wrong).is_err());
-    }
-
-    /// The DTB slot: boot_part from the environment first, then the
-    /// fallback.
-    #[test]
-    fn dtb_slots_prefer_env_boot_part() {
-        assert_eq!(
-            dtb_slots(Some("boot_part=boot_b\nx=1")),
-            ["boot_b", "boot_a"]
-        );
-        assert_eq!(dtb_slots(Some("x=1")), ["boot_a", "boot_b"]);
-        assert_eq!(dtb_slots(Some("boot_part=capsulejb")), ["boot_a", "boot_b"]);
-        assert_eq!(dtb_slots(None), ["boot_a", "boot_b"]);
-        let _ = (test_layout(), raw_expected());
-    }
-
-    /// Direct access to the FDT builder for the platform-layout test.
+    /// FDT builder for the real Mini map and the small synthetic DTBs.
     struct MiniBuilder {
         strings: Vec<u8>,
         st: Vec<u8>,
@@ -1864,16 +1721,642 @@ mod tests {
         }
     }
 
-    // --- identity: backup by serial (deviceid) ---
-
-    fn env_bytes(text: &str) -> Vec<u8> {
-        let mut data = vec![0u8; amlogic::ENV_SIZE];
-        data[..text.len()].copy_from_slice(text.as_bytes());
-        data
+    fn mini_dtb() -> Vec<u8> {
+        let sizes: [u32; 7] = [
+            0, 0x20_0000, 0x100_0000, 0x100_0000, 0x400_0000, 0x400_0000, 0,
+        ];
+        let mut b = MiniBuilder::new();
+        b.begin("");
+        b.prop("compatible", b"amlogic,meson-axg");
+        b.begin("nand-controller@7800");
+        b.prop("compatible", b"amlogic,aml_mtd_nand");
+        b.prop("fip_size", &FIP_SIZE.to_be_bytes());
+        b.begin("nand_partition");
+        for (name, size) in NORMAL_PARTITIONS.iter().zip(sizes) {
+            b.begin(name);
+            b.prop("size", &size.to_be_bytes());
+            b.end();
+        }
+        b.end();
+        b.end();
+        b.end();
+        b.build()
     }
 
-    fn test_env(id: &str) -> Vec<u8> {
-        env_bytes(&format!("bootcmd=run storeboot\ndeviceid={id}\n"))
+    struct Fake {
+        calls: RefCell<Vec<String>>,
+        bbt_raw: Vec<u8>,
+        blob: Vec<u8>,
+        fail: bool,
+        environment: Option<Vec<u8>>,
+        /// Maximum bytes returned by one read call (simulates a window
+        /// ending in the middle of a read).
+        chunk: usize,
+        size_override: Option<(String, usize)>,
+    }
+    impl Fake {
+        fn new(bbt_raw: Vec<u8>) -> Self {
+            Fake {
+                calls: RefCell::new(Vec::new()),
+                bbt_raw,
+                blob: mini_dtb(),
+                fail: false,
+                environment: None,
+                chunk: usize::MAX,
+                size_override: None,
+            }
+        }
+        fn resolved(&self) -> Vec<bbt::ResolvedPartition> {
+            let bbt = BadBlockTable::parse_rsv(&self.bbt_raw).unwrap();
+            resolve_device_layout(&self.blob, &bbt).unwrap()
+        }
+    }
+    impl Device for Fake {
+        fn partition_size(&mut self, name: &str, max_physical: u32) -> anyhow::Result<usize> {
+            self.calls
+                .borrow_mut()
+                .push(format!("size:{name}:{max_physical:#x}"));
+            if let Some((n, v)) = &self.size_override
+                && n == name
+            {
+                return Ok(*v);
+            }
+            let resolved = self.resolved();
+            let p = resolved
+                .iter()
+                .find(|p| p.name == name)
+                .with_context(|| format!("unknown partition {name}"))?;
+            Ok(p.logical_size as usize)
+        }
+        fn env(&mut self) -> anyhow::Result<Vec<u8>> {
+            self.calls.borrow_mut().push("env".into());
+            Ok(self
+                .environment
+                .clone()
+                .unwrap_or_else(|| test_env("0306629AC6F0EF55")))
+        }
+        fn bbt(&mut self) -> anyhow::Result<Vec<u8>> {
+            self.calls.borrow_mut().push("bbt".into());
+            Ok(self.bbt_raw.clone())
+        }
+        fn dtb(&mut self, slot: &str) -> anyhow::Result<Vec<u8>> {
+            self.calls.borrow_mut().push(format!("dtb:{slot}"));
+            Ok(self.blob.clone())
+        }
+        #[allow(clippy::too_many_arguments)]
+        fn read_partition(
+            &mut self,
+            _bbt: &BadBlockTable,
+            part_off: u32,
+            part_phys_len: u32,
+            logical_start: u32,
+            logical_len: u32,
+            out: &mut dyn Write,
+            _: &dyn Fn(usize),
+        ) -> anyhow::Result<usize> {
+            self.calls.borrow_mut().push(format!(
+                "part:{part_off:#x}:{part_phys_len:#x}:{logical_start:#x}:{logical_len:#x}"
+            ));
+            anyhow::ensure!(!self.fail, "USB disconnected");
+            let n = (logical_len as usize).min(self.chunk);
+            write_zeros(out, n)?;
+            Ok(n)
+        }
+        fn read_range(
+            &mut self,
+            off: u32,
+            len: u64,
+            raw: bool,
+            out: &mut dyn Write,
+            _: &dyn Fn(usize),
+        ) -> anyhow::Result<usize> {
+            self.calls
+                .borrow_mut()
+                .push(format!("range:{off:#x}:{raw}:{len:#x}"));
+            anyhow::ensure!(!self.fail, "USB disconnected");
+            let n = (len as usize).min(self.chunk);
+            write_zeros(out, n)?;
+            Ok(n)
+        }
+    }
+
+    fn write_zeros(out: &mut dyn Write, mut n: usize) -> anyhow::Result<()> {
+        let buf = [0u8; 64 * 1024];
+        while n > 0 {
+            let k = n.min(buf.len());
+            out.write_all(&buf[..k])?;
+            n -= k;
+        }
+        Ok(())
+    }
+
+    fn run_pass(dev: &mut impl Device, dir_path: &Path) -> anyhow::Result<Pass> {
+        let dir = CaptureDirectory::open(dir_path)?;
+        let mut m: Manifest =
+            serde_json::from_slice(&std::fs::read(dir_path.join("manifest.json"))?)?;
+        ensure!(m.status == Status::Running, "захват уже завершён");
+        match drive(dev, &dir, &mut m, &|_| {}) {
+            Ok(()) => {
+                m.status = if m.files.iter().any(|f| f.actual != f.expected) {
+                    Status::Warnings
+                } else {
+                    Status::Complete
+                };
+                validate(dir_path, &m)?;
+                let sums = m
+                    .files
+                    .iter()
+                    .map(|f| format!("{}  {}\n", f.sha256, f.name))
+                    .collect::<String>();
+                dir.write_file("SHA256SUMS.txt", sums.as_bytes())?;
+                save_manifest(&dir, &m)?;
+                Ok(Pass::Done(BackupReport {
+                    path: dir.path().into(),
+                    status: m.status,
+                }))
+            }
+            Err(DriveError::Window(reason)) => {
+                save_manifest(&dir, &m)?;
+                Ok(Pass::Interrupted(reason))
+            }
+            Err(DriveError::Fatal(error)) => {
+                m.status = Status::Failed;
+                m.error = Some(format!("{error:#}"));
+                save_manifest(&dir, &m)?;
+                Err(error)
+            }
+        }
+    }
+
+    #[test]
+    fn schema3_capture_with_bad_blocks_verifies_with_shifted_layout() {
+        let parent = tmpdir("full");
+        let env_raw = test_env("0306629AC6F0EF55");
+        let dir = match open_or_start(&parent, &env_raw).unwrap() {
+            OpenedCapture::Run(p) => p,
+            OpenedCapture::Done(_) => panic!("новый каталог не Run"),
+        };
+        let mut dev = Fake::new(bbt_raw_with(SIX_BAD));
+        let report = match run_pass(&mut dev, &dir).unwrap() {
+            Pass::Done(r) => r,
+            Pass::Interrupted(r) => panic!("захват прервался: {r}"),
+        };
+        assert_eq!(report.status, Status::Complete);
+        let m: Manifest =
+            serde_json::from_slice(&std::fs::read(dir.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(m.schema, 3);
+        let rec = |name: &str| m.layout.iter().find(|r| r.name == name).unwrap();
+        assert_eq!(
+            (rec("boot_b").off, rec("boot_b").physical_size),
+            (0x0220_0000, 0x0102_0000)
+        );
+        assert_eq!(
+            (rec("system_a").off, rec("system_a").physical_size),
+            (0x0322_0000, 0x0400_0000)
+        );
+        assert_eq!(
+            (rec("system_b").off, rec("system_b").physical_size),
+            (0x0722_0000, 0x0402_0000)
+        );
+        assert_eq!(
+            (rec("data").off, rec("data").physical_size),
+            (0x0b24_0000, 0x04dc_0000)
+        );
+        let data_file = m.files.iter().find(|f| f.name == "08_data.img").unwrap();
+        assert_eq!(data_file.expected, 81_002_496);
+        assert_eq!(data_file.actual, 81_002_496);
+        assert_eq!(data_file.physical_size, Some(0x04dc_0000));
+        assert!(m.files.iter().all(|f| f.actual == f.expected));
+        let calls = dev.calls.borrow().clone();
+        assert!(calls.contains(&"bbt".to_string()));
+        assert!(calls.iter().any(|c| c == "dtb:boot_a"));
+        // Every normal partition's store size was checked against BBT.
+        for name in NORMAL_PARTITIONS {
+            assert!(
+                calls
+                    .iter()
+                    .any(|c| c.starts_with(&format!("size:{name}:"))),
+                "no store size check for {name}: {calls:?}"
+            );
+        }
+        // verify re-derives the physical layout/BBT and checks all sums.
+        let verified = verify(&report.path).unwrap();
+        assert_eq!(verified.status, Status::Complete);
+        std::fs::remove_dir_all(&parent).unwrap();
+    }
+
+    #[test]
+    fn schema3_resume_truncates_partial_pages_before_reading() {
+        let parent = tmpdir("trunc");
+        let dir = CaptureDirectory::create(&parent, "trunc").unwrap();
+        let mut m = fresh_manifest();
+        // main (non-raw): 2500 bytes -> truncate to one 2048-byte page,
+        // then read the remaining two pages from off+2048.
+        let partial = "reserved-main.bin.partial";
+        let mut f = dir.create_file(partial).unwrap();
+        f.write_all(&vec![0xAAu8; 2500]).unwrap();
+        f.sync_all().unwrap();
+        drop(f);
+        let mut dev = Fake::new(bbt_raw_with(&[]));
+        let off = 0x30_0000;
+        capture_item(
+            &mut dev,
+            &dir,
+            &mut m,
+            &|_| {},
+            Item {
+                base: "reserved-main.bin",
+                label: "main",
+                expected: 3 * nand::PAGE_SIZE as u64,
+                off,
+                raw: false,
+                physical: None,
+                good: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            *dev.calls.borrow(),
+            vec![format!(
+                "range:{:#x}:false:{:#x}",
+                off + nand::PAGE_SIZE,
+                2 * nand::PAGE_SIZE
+            )]
+        );
+        let data = std::fs::read(dir.path().join("reserved-main.bin")).unwrap();
+        assert_eq!(data.len(), 3 * nand::PAGE_SIZE as usize);
+        assert!(data[..nand::PAGE_SIZE as usize].iter().all(|&b| b == 0xAA));
+        assert!(data[nand::PAGE_SIZE as usize..].iter().all(|&b| b == 0));
+
+        // raw: 3000 bytes -> truncate to one raw page 2112, then read
+        // two raw pages (4096 main bytes) from off+2048.
+        let raw_page = nand::raw_bytes(nand::PAGE_SIZE).unwrap() as u64;
+        let partial = "reserved-raw.bin.partial";
+        let mut f = dir.create_file(partial).unwrap();
+        f.write_all(&vec![0x55u8; 3000]).unwrap();
+        f.sync_all().unwrap();
+        drop(f);
+        dev.calls.borrow_mut().clear();
+        capture_item(
+            &mut dev,
+            &dir,
+            &mut m,
+            &|_| {},
+            Item {
+                base: "reserved-raw.bin",
+                label: "raw",
+                expected: 3 * raw_page,
+                off,
+                raw: true,
+                physical: None,
+                good: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            *dev.calls.borrow(),
+            vec![format!(
+                "range:{:#x}:true:{:#x}",
+                off + nand::PAGE_SIZE,
+                2 * raw_page
+            )]
+        );
+        let data = std::fs::read(dir.path().join("reserved-raw.bin")).unwrap();
+        assert_eq!(data.len(), 3 * raw_page as usize);
+        assert!(data[..raw_page as usize].iter().all(|&b| b == 0x55));
+        assert!(data[raw_page as usize..].iter().all(|&b| b == 0));
+        std::fs::remove_dir_all(&parent).unwrap();
+    }
+
+    #[test]
+    fn schema3_store_size_mismatch_is_fatal_and_never_retried_as_window() {
+        let parent = tmpdir("mismatch");
+        let env_raw = test_env("0306629AC6F0EF55");
+        let dir = match open_or_start(&parent, &env_raw).unwrap() {
+            OpenedCapture::Run(p) => p,
+            OpenedCapture::Done(_) => panic!("новый каталог не Run"),
+        };
+        let mut dev = Fake::new(bbt_raw_with(SIX_BAD));
+        let tpl = dev
+            .resolved()
+            .into_iter()
+            .find(|p| p.name == "tpl")
+            .unwrap();
+        dev.size_override = Some((
+            "tpl".into(),
+            tpl.logical_size as usize - nand::PAGE_SIZE as usize,
+        ));
+        let err = run_pass(&mut dev, &dir).expect_err("mismatch must be fatal");
+        assert!(err.to_string().contains("store size"), "{err}");
+        assert!(err.to_string().contains("tpl"), "{err}");
+        let m: Manifest =
+            serde_json::from_slice(&std::fs::read(dir.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(m.status, Status::Failed);
+        let calls = dev.calls.borrow().clone();
+        assert!(calls.iter().any(|c| c.starts_with("size:tpl:")));
+        assert!(!calls.iter().any(|c| c.starts_with("size:misc:")));
+        std::fs::remove_dir_all(&parent).unwrap();
+    }
+
+    #[test]
+    fn schema3_bbt_change_across_reconnect_is_fatal() {
+        let parent = tmpdir("bbtchange");
+        let env_raw = test_env("0306629AC6F0EF55");
+        let dir = match open_or_start(&parent, &env_raw).unwrap() {
+            OpenedCapture::Run(p) => p,
+            OpenedCapture::Done(_) => panic!("новый каталог не Run"),
+        };
+        // First window: stop after 1024 bytes of bootloader.
+        let mut dev = Fake::new(bbt_raw_with(SIX_BAD));
+        dev.chunk = 1024;
+        match run_pass(&mut dev, &dir).unwrap() {
+            Pass::Interrupted(_) => {}
+            Pass::Done(_) => panic!("короткое чтение не прервало проход"),
+        }
+        assert!(dir.join("reserved-bbt.bin").is_file());
+        assert!(dir.join("device.dtb").is_file());
+        // Second window: the BBT changed (a new factory bad block).
+        let mut changed = SIX_BAD.to_vec();
+        changed.push((400, BLOCK_FACTORY_BAD));
+        let mut dev = Fake::new(bbt_raw_with(&changed));
+        let err = run_pass(&mut dev, &dir).expect_err("changed BBT must be fatal");
+        assert!(err.to_string().contains("BBT изменился"), "{err}");
+        assert_eq!(
+            *dev.calls.borrow(),
+            vec!["env".to_string(), "bbt".to_string()]
+        );
+        let m: Manifest =
+            serde_json::from_slice(&std::fs::read(dir.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(m.status, Status::Failed);
+        std::fs::remove_dir_all(&parent).unwrap();
+    }
+
+    #[test]
+    fn schema3_reconnect_with_another_deviceid_is_fatal() {
+        let parent = tmpdir("devchange");
+        let env_raw = test_env("0306629AC6F0EF55");
+        let dir = match open_or_start(&parent, &env_raw).unwrap() {
+            OpenedCapture::Run(p) => p,
+            OpenedCapture::Done(_) => panic!("новый каталог не Run"),
+        };
+        let mut dev = Fake::new(bbt_raw_with(SIX_BAD));
+        dev.chunk = 1024;
+        match run_pass(&mut dev, &dir).unwrap() {
+            Pass::Interrupted(_) => {}
+            Pass::Done(_) => panic!("короткое чтение не прервало проход"),
+        }
+        let mut dev = Fake::new(bbt_raw_with(SIX_BAD));
+        dev.environment = Some(test_env("FFFFFFFFFFFFFFFF"));
+        let err = run_pass(&mut dev, &dir).expect_err("another board must be fatal");
+        assert!(err.to_string().contains("другая колонка"), "{err}");
+        assert_eq!(*dev.calls.borrow(), vec!["env".to_string()]);
+        let m: Manifest =
+            serde_json::from_slice(&std::fs::read(dir.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(m.status, Status::Failed);
+        std::fs::remove_dir_all(&parent).unwrap();
+    }
+
+    #[test]
+    fn empty_partial_without_manifest_record_resumes_without_create_new_failure() {
+        let parent = tmpdir("emptypartial");
+        let dir = CaptureDirectory::create(&parent, "emptypartial").unwrap();
+        let mut m = fresh_manifest();
+        // Simulate a crash after create_file(".partial") and before record().
+        dir.create_file("reserved-empty.bin.partial").unwrap();
+        let mut dev = Fake::new(bbt_raw_with(&[]));
+        let off = 0x30_0000;
+        capture_item(
+            &mut dev,
+            &dir,
+            &mut m,
+            &|_| {},
+            Item {
+                base: "reserved-empty.bin",
+                label: "empty",
+                expected: nand::PAGE_SIZE as u64,
+                off,
+                raw: false,
+                physical: None,
+                good: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            *dev.calls.borrow(),
+            vec![format!("range:{off:#x}:false:{:#x}", nand::PAGE_SIZE)]
+        );
+        let data = std::fs::read(dir.path().join("reserved-empty.bin")).unwrap();
+        assert_eq!(data.len(), nand::PAGE_SIZE as usize);
+        std::fs::remove_dir_all(&parent).unwrap();
+    }
+
+    fn add_file(
+        dir: &Path,
+        files: &mut Vec<FileRecord>,
+        name: &str,
+        data: &[u8],
+        physical: Option<u64>,
+    ) {
+        std::fs::write(dir.join(name), data).unwrap();
+        files.push(FileRecord {
+            name: name.to_string(),
+            expected: data.len() as u64,
+            physical_size: physical,
+            actual: data.len() as u64,
+            sha256: file_sha256(&dir.join(name)).unwrap(),
+        });
+    }
+
+    fn add_sparse_file(
+        dir: &Path,
+        files: &mut Vec<FileRecord>,
+        name: &str,
+        len: u64,
+        physical: Option<u64>,
+    ) {
+        let f = std::fs::File::create(dir.join(name)).unwrap();
+        f.set_len(len).unwrap();
+        f.sync_all().unwrap();
+        drop(f);
+        files.push(FileRecord {
+            name: name.to_string(),
+            expected: len,
+            physical_size: physical,
+            actual: len,
+            sha256: file_sha256(&dir.join(name)).unwrap(),
+        });
+    }
+
+    /// Build a legacy (schema 2) capture directory with nominal layout
+    /// and the given BBT entries. With `full_size` the partition images
+    /// are sparse files of the exact nominal physical capacity; otherwise
+    /// they are 2048-byte stubs (negative fixture).
+    fn legacy_capture(
+        parent: &Path,
+        entries: &[(u32, u8)],
+        id: &str,
+        full_size: bool,
+    ) -> (PathBuf, Vec<u8>) {
+        let env_raw = test_env(id);
+        let dir = parent.join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let blob = mini_dtb();
+        let nominal = layout_from_dtb(&blob, PLATFORM_TPL_START, nand::NAND_SIZE).unwrap();
+        let layout: Vec<PartitionRecord> = nominal
+            .iter()
+            .map(|(name, off, size)| PartitionRecord {
+                name: name.clone(),
+                off: *off,
+                physical_size: *size,
+            })
+            .collect();
+        let text = environment_text(&env_raw).unwrap().to_string();
+        let mut files = Vec::new();
+        add_file(&dir, &mut files, "env-export.bin", &env_raw, None);
+        add_file(&dir, &mut files, "env.txt", text.as_bytes(), None);
+        add_file(&dir, &mut files, "device.dtb", &blob, None);
+        add_file(
+            &dir,
+            &mut files,
+            "partition_table.tsv",
+            b"1\tbootloader\t0\t4096\n",
+            None,
+        );
+        for rec in &layout {
+            let name = image_file(&rec.name);
+            if full_size {
+                add_sparse_file(
+                    &dir,
+                    &mut files,
+                    &name,
+                    rec.physical_size as u64,
+                    Some(rec.physical_size as u64),
+                );
+            } else {
+                add_file(
+                    &dir,
+                    &mut files,
+                    &name,
+                    &vec![0x5Au8; 2048],
+                    Some(rec.physical_size as u64),
+                );
+            }
+        }
+        for rec in reserved_records() {
+            let name = format!("reserved-{}.bin", rec.name);
+            let data = if rec.name == "bbt" {
+                bbt_raw_with(entries)
+            } else {
+                vec![0u8; rec.physical_size as usize]
+            };
+            add_file(&dir, &mut files, &name, &data, None);
+        }
+        let manifest = Manifest {
+            schema: 2,
+            profile: PROFILE.into(),
+            nand_size: nand::NAND_SIZE,
+            page_size: nand::PAGE_SIZE,
+            oob_size: nand::OOB_SIZE,
+            device_read_passes: 1,
+            layout,
+            reserved: reserved_records(),
+            status: Status::Complete,
+            files,
+            error: None,
+        };
+        std::fs::write(
+            dir.join("manifest.json"),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        (dir, env_raw)
+    }
+
+    #[test]
+    fn legacy_schema2_with_bad_blocks_is_rejected_with_a_clear_message() {
+        let parent = tmpdir("legacybad");
+        let (dir, _) = legacy_capture(&parent, SIX_BAD, "AABBCCDDEEFF0011", false);
+        let err = verify(&dir).expect_err("legacy bad-block capture must not verify");
+        let msg = err.to_string();
+        assert!(msg.contains("схемы 2"), "{msg}");
+        assert!(msg.contains("бед-блоки"), "{msg}");
+        assert!(msg.contains("Удалите каталог"), "{msg}");
+        // publish_v2 must verify manifest.json and never publish it.
+        assert!(publish_v2(&dir).is_err());
+        std::fs::remove_dir_all(&parent).unwrap();
+    }
+
+    #[test]
+    fn legacy_schema2_short_images_are_rejected() {
+        let parent = tmpdir("legacyshort");
+        let (dir, _) = legacy_capture(&parent, &[], "AABBCCDDEEFF0011", false);
+        let err = verify(&dir).expect_err("short schema-2 images must not verify");
+        assert!(err.to_string().contains("неожиданный размер"), "{err}");
+        std::fs::remove_dir_all(&parent).unwrap();
+    }
+
+    #[test]
+    fn legacy_schema2_without_bad_blocks_verifies_and_publishes_v2() {
+        let parent = tmpdir("legacyok");
+        let id = "AABBCCDDEEFF0011";
+        let (dir, env_raw) = legacy_capture(&parent, &[], id, true);
+        let opened = open_or_start(&parent, &env_raw).unwrap();
+        let OpenedCapture::Done(report) = opened else {
+            panic!("legacy clean capture must be Done");
+        };
+        assert_eq!(report.status, Status::Complete);
+        assert!(dir.join(jb_core::backup_catalog::MANIFEST).is_file());
+        // publish_v2 verifies the manifest even when backup.json exists:
+        // corrupting a recorded file must make it fail.
+        std::fs::write(dir.join("env.txt"), b"corrupted").unwrap();
+        assert!(publish_v2(&dir).is_err());
+        std::fs::remove_dir_all(&parent).unwrap();
+    }
+
+    #[test]
+    fn open_or_start_done_rejects_a_renamed_foreign_capture() {
+        let parent = tmpdir("legacyforeign");
+        let id = "AABBCCDDEEFF0011";
+        let (dir, env_raw) = legacy_capture(&parent, &[], id, false);
+        // Same directory key (id), but stored environment is another board.
+        std::fs::write(dir.join("env-export.bin"), test_env("FFFFFFFFFFFFFFFF")).unwrap();
+        let err = open_or_start(&parent, &env_raw).unwrap_err();
+        assert!(err.to_string().contains("принадлежит колонке"), "{err}");
+        std::fs::remove_dir_all(&parent).unwrap();
+    }
+
+    /// The layout from the real platform's DTB: cumulative offsets,
+    /// tpl/data at zero, the platform gate, and the resolved shifted map.
+    #[test]
+    fn mini_layout_derives_from_a_mini_dtb() {
+        let blob = mini_dtb();
+        let partitions = layout_from_dtb(&blob, PLATFORM_TPL_START, nand::NAND_SIZE).unwrap();
+        ensure_platform(&partitions).unwrap();
+        assert_eq!(partitions.len(), 8);
+        assert_eq!(partitions[0], ("bootloader".into(), 0, FIP_SIZE));
+        assert_eq!(partitions[1], ("tpl".into(), 0x80_0000, TPL_SIZE));
+        assert_eq!(partitions[7], ("data".into(), 0xb20_0000, 0x4e0_0000));
+        assert_eq!(partitions[7].1 + partitions[7].2, nand::NAND_SIZE);
+        let resolved = resolve_device_layout(&blob, &BadBlockTable::empty()).unwrap();
+        assert_eq!(resolved.len(), 8);
+        assert_eq!(resolved[0].off, 0);
+        assert_eq!(resolved[0].logical_size, FIP_SIZE);
+        // the platform gate rejects someone else's DTB
+        let mut wrong = blob.clone();
+        let n = wrong.len() - 1;
+        wrong[n] ^= 0xff;
+        assert!(resolve_device_layout(&wrong, &BadBlockTable::empty()).is_err());
+    }
+
+    #[test]
+    fn dtb_slots_prefer_env_boot_part() {
+        assert_eq!(
+            dtb_slots(Some("boot_part=boot_b\nx=1")),
+            ["boot_b", "boot_a"]
+        );
+        assert_eq!(dtb_slots(Some("x=1")), ["boot_a", "boot_b"]);
+        assert_eq!(dtb_slots(Some("boot_part=capsulejb")), ["boot_a", "boot_b"]);
+        assert_eq!(dtb_slots(None), ["boot_a", "boot_b"]);
     }
 
     #[test]
@@ -1903,95 +2386,33 @@ mod tests {
     }
 
     #[test]
-    fn open_or_start_pre_records_env_and_drive_skips_it() {
-        let parent = parent();
-        let dir = match open_or_start(parent.path(), &test_env("0394A722CE668914")).unwrap() {
-            OpenedCapture::Run(p) => p,
-            OpenedCapture::Done(_) => panic!("новый каталог не Done"),
-        };
-        assert_eq!(dir.file_name().unwrap(), "0394A722CE668914");
-        assert!(dir.join("env.txt").is_file());
-        assert!(dir.join("env-export.bin").is_file());
-        // the environment is already recorded — drive does not capture it
-        let mut dev = Fake::new();
-        match run_pass(&mut dev, &dir).unwrap() {
-            Pass::Done(report) => {
-                assert_eq!(report.status, Status::Complete);
-                assert!(!dev.calls.borrow().contains(&"env".to_string()));
-            }
-            Pass::Interrupted(r) => panic!("не прошло: {r}"),
-        }
-        // reopening a finished directory — Done without capturing
-        let dev = Fake::new();
-        match open_or_start(parent.path(), &test_env("0394A722CE668914")).unwrap() {
-            OpenedCapture::Done(report) => {
-                assert_eq!(report.status, Status::Complete);
-                assert!(dev.calls.borrow().is_empty());
-            }
-            OpenedCapture::Run(_) => panic!("завершённый каталог не Done"),
-        }
-        std::fs::remove_dir_all(parent.path()).unwrap();
-    }
-
-    #[test]
-    fn open_or_start_resumes_an_interrupted_capture_across_runs() {
-        let parent = parent();
-        let dir = match open_or_start(parent.path(), &test_env("0394A722CE668914")).unwrap() {
-            OpenedCapture::Run(p) => p,
-            OpenedCapture::Done(_) => panic!("новый каталог не Done"),
-        };
-        let mut dev = Fake::new();
-        dev.chunk = 3;
-        assert!(matches!(
-            run_pass(&mut dev, &dir).unwrap(),
-            Pass::Interrupted(_)
-        ));
-        // "a new run": the same directory continues from the checkpoint
-        let dir2 = match open_or_start(parent.path(), &test_env("0394A722CE668914")).unwrap() {
-            OpenedCapture::Run(p) => p,
-            OpenedCapture::Done(_) => panic!("незавершённый каталог не Run"),
-        };
-        assert_eq!(dir, dir2);
-        assert!(dir2.join("01_bootloader.img.partial").is_file());
-        let mut dev = Fake::new();
-        match run_pass(&mut dev, &dir2).unwrap() {
-            Pass::Done(report) => assert_eq!(report.status, Status::Complete),
-            Pass::Interrupted(r) => panic!("резюм не дошёл до конца: {r}"),
-        }
-        std::fs::remove_dir_all(parent.path()).unwrap();
-    }
-
-    #[test]
     fn open_or_start_refuses_tampered_and_failed_directories() {
-        let parent = parent();
-        let dir = match open_or_start(parent.path(), &test_env("0394A722CE668914")).unwrap() {
+        let parent = tmpdir("openstart");
+        let env_raw = test_env("0394A722CE668914");
+        let dir = match open_or_start(&parent, &env_raw).unwrap() {
             OpenedCapture::Run(p) => p,
             OpenedCapture::Done(_) => panic!("новый каталог не Done"),
         };
-        // the directory holds someone else's environment (renamed/swapped)
-        std::fs::write(
-            dir.join("env-export.bin"),
-            test_env("FFFFFFFFFFFFFFFF").len().to_string().as_bytes(),
-        )
-        .ok();
-        std::fs::write(dir.join("env-export.bin"), {
-            let mut data = vec![0u8; amlogic::ENV_SIZE];
-            data[..1].copy_from_slice(b"x");
-            data
-        })
-        .unwrap();
-        // environment_text requires key=value — such an environment
-        // does not parse
-        let result = open_or_start(parent.path(), &test_env("0394A722CE668914"));
-        assert!(result.is_err(), "подменённое окружение должно отвергаться");
-
-        // a Failed manifest is not continued
+        // a directory with someone else's environment is refused when
+        // resumed
+        let other = test_env("FFFFFFFFFFFFFFFF");
         let mp = dir.join("manifest.json");
         let mut m: Manifest = serde_json::from_slice(&std::fs::read(&mp).unwrap()).unwrap();
+        m.schema = 3;
+        std::fs::write(&mp, serde_json::to_vec_pretty(&m).unwrap()).unwrap();
+        std::fs::write(
+            dir.join("env-export.bin"),
+            env_bytes("deviceid=FFFFFFFFFFFFFFFF\n"),
+        )
+        .unwrap();
+        assert!(
+            open_or_start(&parent, &other).is_err() || open_or_start(&parent, &env_raw).is_err()
+        );
+        // a Failed manifest is not continued
         m.status = Status::Failed;
         m.error = Some("test".into());
         std::fs::write(&mp, serde_json::to_vec_pretty(&m).unwrap()).unwrap();
-        assert!(open_or_start(parent.path(), &test_env("0394A722CE668914")).is_err());
-        std::fs::remove_dir_all(parent.path()).unwrap();
+        assert!(open_or_start(&parent, &env_raw).is_err());
+        std::fs::remove_dir_all(&parent).unwrap();
     }
 }

@@ -18,7 +18,9 @@ impl<T: Transport> AmlogicSession<T> {
     /// `len` bytes from `data` into RAM at `ram` — arming `download mem`
     /// via the TPL channel (status right away), media packets,
     /// `download get_status` — and then `nand write` the chunk to flash
-    /// at logical offset `off`.
+    /// at PHYSICAL offset `off`. `nand write` skips bad blocks across
+    /// `len`, so callers must pass a run with no bad PEB inside (BBT
+    /// `good_runs`); offset/length must not straddle a bad block.
     ///
     /// The chunk is as atomic as the device allows: if the session dies
     /// in the media stream or during `nand write`, the chunk's state in
@@ -65,8 +67,8 @@ impl<T: Transport> AmlogicSession<T> {
         // the device has finished writing the chunk into RAM
         let status = self.bulk_cmd("download get_status")?;
         log::debug!("amlogic: download mem get_status: {status}");
-        // write the chunk to flash at the logical offset (u-boot skips
-        // bad blocks itself)
+        // write the chunk at the physical offset (the BBT run has no
+        // bad PEB, so u-boot's skip-bad arithmetic matches the offset)
         self.bulk_cmd(&format!("echo; nand write {ram:#x} {off:#x} {len:#x}"))?;
         Ok(())
     }
