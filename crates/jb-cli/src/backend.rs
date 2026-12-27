@@ -1,6 +1,6 @@
 //! Platform dispatch: the backend of the chosen model, handed to the
 //! session worker (jb-core `session`). The model is picked up front —
-//! the CLI `--model` flag, the TUI menu — and the worker polls only
+//! the CLI `--model` flag, the GUI menu — and the worker polls only
 //! that platform's bus presence. A future platform = a new crate
 //! implementing the `jb_core::backend::Backend` contract + an arm in
 //! [`for_model`].

@@ -72,7 +72,7 @@ pub const PACKAGES: &[&Package] = &[&PACKAGE_330D, &PACKAGE_330E];
 mod sys;
 
 #[cfg(windows)]
-pub use sys::{Session, fix_cwd_if_system32, pause_if_own_console};
+pub use sys::{Session, detach_own_console, fix_cwd_if_system32, pause_if_own_console};
 
 #[cfg(not(windows))]
 mod stub;

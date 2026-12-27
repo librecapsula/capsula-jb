@@ -1,6 +1,6 @@
 //! The platform contract. The session worker (jb-core `session`, used
-//! by both the CLI and the TUI) connects the backend of the model the
-//! user chose up front (the CLI `--model` flag, the TUI menu) and runs
+//! by both the CLI and the GUI) connects the backend of the model the
+//! user chose up front (the CLI `--model` flag, the GUI menu) and runs
 //! the scenario through the [`Platform`] hooks of the same object.
 //! A new platform = a new `jb-<name>` crate implementing both traits
 //! plus an arm in the binary's platform dispatch (`for_model`).

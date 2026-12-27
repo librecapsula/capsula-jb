@@ -25,6 +25,11 @@ jobs:
         run: rustup component add clippy
       - name: Build
         run: cargo build --workspace --all-targets
+      - name: Run the desktop binary in CLI mode without a display
+        if: runner.os == 'Linux'
+        run: env -u DISPLAY -u WAYLAND_DISPLAY ./target/debug/capsula-jb --cli backups
+      - name: Build standalone CLI without Iced
+        run: cargo build --locked -p jb-cli --no-default-features
       - name: Test
         run: cargo test --workspace
       - name: Clippy

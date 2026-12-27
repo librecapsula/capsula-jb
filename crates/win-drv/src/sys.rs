@@ -440,6 +440,21 @@ impl Drop for Session {
     }
 }
 
+fn owns_console() -> bool {
+    let mut procs = [0u32; 2];
+    unsafe { !GetConsoleWindow().is_null() && GetConsoleProcessList(procs.as_mut_ptr(), 2) == 1 }
+}
+
+/// A GUI launch from Explorer needs no extra console window. Leave
+/// a shared terminal (and its redirected output) alone.
+pub fn detach_own_console() {
+    if owns_console() {
+        unsafe {
+            windows_sys::Win32::System::Console::FreeConsole();
+        }
+    }
+}
+
 /// Pause before exit when this console window was created for the
 /// process alone — what happens when an unelevated console (or
 /// Explorer) launches the tool and Windows elevates it into a NEW
@@ -448,15 +463,8 @@ impl Drop for Session {
 /// processes) or no console at all gets no pause.
 pub fn pause_if_own_console() {
     use std::io::{BufRead, Write};
-    unsafe {
-        if GetConsoleWindow().is_null() {
-            return;
-        }
-        let mut procs = [0u32; 16];
-        let n = GetConsoleProcessList(procs.as_mut_ptr(), 16);
-        if n != 1 {
-            return;
-        }
+    if !owns_console() {
+        return;
     }
     let mut out = std::io::stdout();
     let _ = writeln!(out, "\nнажмите Enter, чтобы закрыть окно...");

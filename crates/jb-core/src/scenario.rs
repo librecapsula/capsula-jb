@@ -16,7 +16,7 @@ use crate::progress::ProgressFn;
 use anyhow::{Result, bail};
 use std::path::PathBuf;
 
-/// Run modifiers, straight from the CLI flags / the TUI settings.
+/// Run modifiers, straight from the CLI flags / the GUI settings.
 #[derive(Debug, Clone, Copy)]
 pub struct Params {
     /// Build the image from scratch even when a verified base exists

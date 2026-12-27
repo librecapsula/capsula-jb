@@ -1,6 +1,6 @@
 //! The event-driven session: a worker thread that owns the backends
 //! and drives the blocking scenario, plus the command/event channels
-//! every UI (the CLI loop, the TUI) talks over. Logs keep flowing
+//! every UI (the CLI loop, the GUI) talks over. Logs keep flowing
 //! through the `log` facade — each UI installs its own sink.
 //!
 //! The worker waits for a device of any known platform, connects it

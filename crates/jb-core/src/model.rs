@@ -1,7 +1,7 @@
 //! The speaker model registry — the single definition both platform
-//! crates (rockchip/amlogic) and both UIs (CLI/TUI) share. Adding a
+//! crates (rockchip/amlogic) and both UIs (CLI/GUI) share. Adding a
 //! model = a new variant in [`Model`] + an arm in `ALL`; everything
-//! derived from the registry (the TUI menu, the backup layout scan,
+//! derived from the registry (the GUI menu, the backup layout scan,
 //! the CLI `--model` vocabulary, the config hints) follows by itself.
 
 use serde::{Deserialize, Serialize};
@@ -21,7 +21,7 @@ impl Model {
     /// catalog scans, error vocabularies.
     pub const ALL: &'static [Model] = &[Model::Capsula, Model::CapsulaMiniAmlogic];
 
-    /// The human label (the TUI menu, logs).
+    /// The human label (the GUI menu, logs).
     pub fn label(&self) -> &'static str {
         match self {
             Model::Capsula => "Капсула (Большая)",

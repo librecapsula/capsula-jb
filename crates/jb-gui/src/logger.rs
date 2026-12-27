@@ -1,4 +1,4 @@
-//! The TUI log bridge: domain crates keep logging through the `log`
+//! The GUI log bridge: domain crates keep logging through the `log`
 //! facade (the repo rule — no println), and here the records are
 //! formatted CLI-style (`HH:MM:SS.mmm LEVEL  message`, UTC) and
 //! shipped into the UI's log pane over a channel. After teardown the
@@ -16,9 +16,18 @@ static FILTER: OnceLock<Filter> = OnceLock::new();
 /// repeated installs only re-attach the sink — the global logger
 /// itself can be set once per process).
 pub fn install(tx: Sender<String>) {
-    let _ = FILTER.set(Filter::from_env());
+    install_with_filter(tx, Filter::from_env());
+}
+
+#[cfg(test)]
+pub fn install_for_test(tx: Sender<String>) {
+    install_with_filter(tx, Filter::parse("off,jb_gui=info"));
+}
+
+fn install_with_filter(tx: Sender<String>, filter: Filter) {
+    let _ = FILTER.set(filter);
     *SINK.lock().unwrap() = Some(tx);
-    let _ = log::set_boxed_logger(Box::new(TuiLog));
+    let _ = log::set_boxed_logger(Box::new(GuiLog));
     log::set_max_level(log::LevelFilter::Trace);
 }
 
@@ -28,9 +37,9 @@ pub fn detach() {
     *SINK.lock().unwrap() = None;
 }
 
-struct TuiLog;
+struct GuiLog;
 
-impl log::Log for TuiLog {
+impl log::Log for GuiLog {
     fn enabled(&self, metadata: &log::Metadata) -> bool {
         FILTER.get().is_none_or(|f| f.enabled(metadata))
     }

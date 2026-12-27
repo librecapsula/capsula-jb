@@ -1,12 +1,12 @@
 //! State-machine tests over a fake backend — no terminal, no hardware.
 
 use super::*;
+use iced::keyboard::{Key, Modifiers, key::Named};
 use jb_core::backend::{Backend, ConnectError};
 use jb_core::model::Model;
 use jb_core::progress::Progress;
 use jb_core::scenario::Prepared;
 use jb_core::session::{Event, Identity};
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::time::Duration;
 
 /// The same fake as jb-core's session tests, reused through a
@@ -69,7 +69,14 @@ impl jb_core::scenario::Platform for FakeBackend {
     fn restore_set(
         &mut self,
     ) -> anyhow::Result<(Vec<jb_core::scenario::RestoreItem>, Vec<String>)> {
-        Ok((vec![], vec![]))
+        Ok((
+            vec![jb_core::scenario::RestoreItem {
+                partition: "testpart".into(),
+                image: "mock.img".into(),
+                size: 4096,
+            }],
+            vec!["skipped-partition".into()],
+        ))
     }
     fn write_restore(
         &mut self,
@@ -156,8 +163,8 @@ fn app() -> App {
     App::new(fake_for_model)
 }
 
-fn key(code: KeyCode) -> KeyEvent {
-    KeyEvent::new(code, KeyModifiers::NONE)
+fn key(app: &mut App, key: Named) {
+    app.on_key(Key::Named(key), Modifiers::default());
 }
 
 /// Drains worker events into the app until the predicate holds.
@@ -207,7 +214,7 @@ fn firstgen_attention_modal_continues_to_main() {
     // the modal sits over the waiting screen (the loader-mode hints)
     assert_eq!(a.screen, Screen::Waiting);
     assert_eq!(a.focus, Focus::ModalOk);
-    a.on_key(key(KeyCode::Enter)); // ModalOk -> Proceed
+    key(&mut a, Named::Enter); // ModalOk -> Proceed
     assert!(a.confirm.is_none());
     pump(&mut a, |a| a.screen == Screen::Main);
     assert_eq!(a.identity.as_ref().unwrap().key, "KEY");
@@ -222,7 +229,7 @@ fn firstgen_attention_esc_aborts() {
     pump(&mut a, |a| {
         matches!(a.confirm, Some(Confirm::Firstgen { .. }))
     });
-    a.on_key(key(KeyCode::Esc));
+    key(&mut a, Named::Escape);
     assert!(a.confirm.is_none());
     pump(&mut a, |a| a.error.is_some());
     assert!(a.error.as_deref().unwrap().contains("прервано"));
@@ -245,7 +252,7 @@ fn connect_fatal_modal_continues_to_main() {
         unreachable!();
     };
     assert!(why.contains("wrong device mode"));
-    a.on_key(key(KeyCode::Enter)); // ModalOk -> Proceed
+    key(&mut a, Named::Enter); // ModalOk -> Proceed
     assert!(a.confirm.is_none());
     pump(&mut a, |a| a.screen == Screen::Main);
     assert_eq!(a.identity.as_ref().unwrap().key, "KEY");
@@ -259,7 +266,7 @@ fn connect_fatal_esc_aborts() {
     pump(&mut a, |a| {
         matches!(a.confirm, Some(Confirm::Reconnect { .. }))
     });
-    a.on_key(key(KeyCode::Esc));
+    key(&mut a, Named::Escape);
     assert!(a.confirm.is_none());
     pump(&mut a, |a| a.error.is_some());
     assert!(a.error.as_deref().unwrap().contains("прервано"));
@@ -268,8 +275,8 @@ fn connect_fatal_esc_aborts() {
 #[test]
 fn arrows_then_enter_choose_the_model_and_seed_the_hints() {
     let mut a = app();
-    a.on_key(key(KeyCode::Down)); // cursor to the second row
-    a.on_key(key(KeyCode::Enter)); // choose -> spawn + Waiting
+    key(&mut a, Named::ArrowDown); // cursor to the second row
+    key(&mut a, Named::Enter); // choose -> spawn + Waiting
     assert_eq!(a.selected_model, Model::CapsulaMiniAmlogic);
     assert_eq!(a.screen, Screen::Waiting);
     assert!(a.session.is_some());
@@ -280,7 +287,7 @@ fn arrows_then_enter_choose_the_model_and_seed_the_hints() {
 fn esc_on_waiting_quits_the_tool() {
     let mut a = app();
     a.activate(Focus::Model(0));
-    a.on_key(key(KeyCode::Esc));
+    key(&mut a, Named::Escape);
     assert!(a.quit);
 }
 
@@ -289,21 +296,24 @@ fn flash_sends_jailbreak_and_confirm_modal_proceeds() {
     let mut a = app();
     a.activate(Focus::Model(0)); // commit -> the worker starts
     pump(&mut a, |a| a.screen == Screen::Main);
-    // focus starts on TakeBackup; walk to Flash
-    for _ in 0..6 {
-        a.on_key(key(KeyCode::Tab));
+    pump(&mut a, |a| a.backup == BackupSnapshot::None);
+    // Disabled Restore and Delete are skipped.
+    for _ in 0..4 {
+        key(&mut a, Named::Tab);
     }
     assert_eq!(a.focus, Focus::Flash);
     a.settings.adbd = false;
-    a.on_key(key(KeyCode::Enter));
+    key(&mut a, Named::Enter);
     assert_eq!(a.busy, Busy::Jailbreak);
     pump(&mut a, |a| a.confirm.is_some());
     let Confirm::Write { plan, .. } = a.confirm.as_ref().unwrap() else {
         panic!("не write-модалка")
     };
     assert_eq!(plan.partition, "testpart");
-    assert!(!plan.fresh || plan.mode == "test"); // just shape smoke
-    a.on_key(key(KeyCode::Enter)); // ModalOk -> Proceed
+    assert!(!plan.fresh);
+    assert_eq!(a.focus, Focus::ModalCancel);
+    key(&mut a, Named::Tab);
+    key(&mut a, Named::Enter); // ModalOk -> Proceed
     assert!(a.confirm.is_none());
     pump(&mut a, |a| a.busy == Busy::None);
     assert!(a.error.is_none());
@@ -317,7 +327,7 @@ fn confirm_abort_reaches_the_worker() {
     pump(&mut a, |a| a.screen == Screen::Main);
     a.activate(Focus::Flash);
     pump(&mut a, |a| a.confirm.is_some());
-    a.on_key(key(KeyCode::Esc)); // cancel -> Abort
+    key(&mut a, Named::Escape); // cancel -> Abort
     assert!(a.confirm.is_none());
     pump(&mut a, |a| a.busy == Busy::None);
     assert!(a.error.is_some());
@@ -330,7 +340,7 @@ fn quit_is_blocked_while_busy() {
     pump(&mut a, |a| a.screen == Screen::Main);
     a.activate(Focus::Flash);
     assert_ne!(a.busy, Busy::None);
-    a.on_key(key(KeyCode::Char('q')));
+    a.on_key(Key::Character("q".into()), Modifiers::default());
     assert!(!a.quit);
     assert!(a.notice.is_some());
 }
@@ -338,26 +348,35 @@ fn quit_is_blocked_while_busy() {
 #[test]
 fn ctrl_c_quits_when_idle_and_is_gated_while_busy() {
     let mut a = app();
-    a.on_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+    a.on_key(Key::Character("c".into()), Modifiers::CTRL);
     assert!(a.quit);
 
     let mut a = app();
     a.activate(Focus::Model(0)); // commit -> the worker starts
     pump(&mut a, |a| a.screen == Screen::Main);
     a.activate(Focus::Flash);
-    a.on_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+    a.on_key(Key::Character("c".into()), Modifiers::CTRL);
     assert!(!a.quit);
     assert!(a.notice.is_some());
 }
 
 #[test]
 fn settings_toggle_and_params() {
-    let mut s = Settings::default();
-    assert!(s.params().adbd);
-    s.adbd = false;
-    s.format_userdata = true;
-    let p = s.params();
-    assert!(!p.adbd && p.format_userdata && !p.no_backup);
+    let mut a = app();
+    a.activate(Focus::Model(0));
+    pump(&mut a, |a| a.screen == Screen::Main);
+    assert!(a.settings.adbd);
+    a.activate(Focus::SetAdbd);
+    a.activate(Focus::SetFormat);
+    assert!(!a.settings.adbd && a.settings.format_userdata && !a.settings.no_backup);
+    a.activate(Focus::Flash);
+    a.activate(Focus::SetNoBackup);
+    pump(&mut a, |a| a.confirm.is_some());
+    let Some(Confirm::Write { plan, .. }) = &a.confirm else {
+        panic!()
+    };
+    assert!(plan.fresh && !plan.no_backup);
+    assert!(!a.settings.no_backup);
 }
 
 #[test]
@@ -377,13 +396,15 @@ fn progress_events_map_to_the_line_and_log() {
     // A step is a log record: it goes through the bridge (timestamp +
     // level prefix), never a raw pane push.
     let (tx, rx) = std::sync::mpsc::channel::<String>();
-    crate::logger::install(tx);
+    crate::logger::install_for_test(tx);
     a.on_session_event(Event::Progress(Progress::Step("шаг".into())));
     assert!(a.progress.is_none());
+    // The global logger also receives other tests' worker messages.
+    // The call above logs synchronously, so our line is already queued.
     let line = rx
-        .recv_timeout(Duration::from_secs(2))
+        .try_iter()
+        .find(|line| line.ends_with("шаг"))
         .expect("шаг не ушёл в лог");
-    assert!(line.ends_with("шаг"), "{line}");
     assert!(line.contains("INFO"), "{line}");
     assert!(a.logs.is_empty(), "панель наполняет только канал моста");
 }
@@ -392,14 +413,124 @@ fn progress_events_map_to_the_line_and_log() {
 fn focus_ring_cycles_and_modal_captures() {
     let mut a = app();
     assert_eq!(a.focus, Focus::Model(0));
-    a.on_key(key(KeyCode::Tab));
+    key(&mut a, Named::Tab);
     assert_eq!(a.focus, Focus::Model(1));
-    a.on_key(key(KeyCode::BackTab));
+    a.on_key(Key::Named(Named::Tab), Modifiers::SHIFT);
     assert_eq!(a.focus, Focus::Model(0));
     // a modal captures the ring
     a.confirm = Some(Confirm::DeleteBackup {
         dir: "/tmp/x".into(),
     });
-    a.on_key(key(KeyCode::Tab));
+    a.focus = Focus::ModalOk;
+    key(&mut a, Named::Tab);
     assert_eq!(a.focus, Focus::ModalCancel);
+}
+
+fn simulator(a: &App) -> iced_test::Simulator<'_, Message> {
+    iced_test::Simulator::with_size(
+        iced::Settings::default(),
+        (760.0, 560.0),
+        crate::ui::view(a),
+    )
+}
+
+#[test]
+fn mouse_picks_model_and_waiting_screen_has_no_actions() {
+    let mut a = app();
+    let mut ui = simulator(&a);
+    ui.click(Model::CapsulaMiniAmlogic.label()).unwrap();
+    let Some(Message::Activate(focus)) = ui.into_messages().next() else {
+        panic!()
+    };
+    a.activate(focus);
+    assert_eq!(a.selected_model, Model::CapsulaMiniAmlogic);
+    let mut ui = simulator(&a);
+    ui.find("Ждём подключения по USB").unwrap();
+    assert!(ui.find("Прошить").is_err());
+    drop(ui);
+    a.activate(Focus::Flash);
+    assert_eq!(a.busy, Busy::None);
+}
+
+#[test]
+fn modal_blocks_clicks_and_close_cannot_interrupt_the_worker() {
+    let mut a = app();
+    a.activate(Focus::Model(0));
+    pump(&mut a, |a| a.backup == BackupSnapshot::None);
+    let mut ui = simulator(&a);
+    ui.click("Прошить").unwrap();
+    let Some(Message::Activate(focus)) = ui.into_messages().next() else {
+        panic!()
+    };
+    a.activate(focus);
+    pump(&mut a, |a| a.confirm.is_some());
+    a.request_quit();
+    assert!(!a.quit);
+    assert!(a.confirm.is_some());
+    let mut ui = simulator(&a);
+    ui.click("Снять бэкап").unwrap();
+    assert!(ui.into_messages().next().is_none());
+    let mut ui = simulator(&a);
+    ui.click("Отмена").unwrap();
+    let Some(Message::Activate(focus)) = ui.into_messages().next() else {
+        panic!()
+    };
+    assert_eq!(focus, Focus::ModalCancel);
+    a.activate(focus);
+    pump(&mut a, |a| a.busy == Busy::None);
+    assert!(!a.done);
+}
+
+#[test]
+fn delete_is_confirmed_and_cannot_be_triggered_by_enter_twice() {
+    let mut a = app();
+    a.activate(Focus::Model(0));
+    pump(&mut a, |a| a.backup == BackupSnapshot::None);
+    let dir = std::env::temp_dir().join(format!("jb-gui-delete-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    a.backup = BackupSnapshot::Verified { dir: dir.clone() };
+    a.activate(Focus::DeleteBackup);
+    key(&mut a, Named::Enter);
+    assert!(dir.exists());
+    a.activate(Focus::DeleteBackup);
+    a.activate(Focus::ModalOk);
+    assert!(!dir.exists());
+    assert_eq!(a.backup, BackupSnapshot::None);
+}
+
+#[test]
+fn restore_shows_skipped_partitions_and_disables_actions_after_reboot() {
+    let mut a = app();
+    a.activate(Focus::Model(0));
+    pump(&mut a, |a| a.backup == BackupSnapshot::None);
+    a.on_session_event(Event::BackupState(
+        jb_core::scenario::BackupState::Unusable {
+            dir: "mock".into(),
+            why: vec!["partial".into()],
+        },
+    ));
+    assert!(!a.enabled(Focus::TakeBackup));
+    a.activate(Focus::Restore);
+    pump(&mut a, |a| a.confirm.is_some());
+    let Some(Confirm::Write { plan, .. }) = &a.confirm else {
+        panic!()
+    };
+    assert!(plan.restore && plan.mode.contains("skipped-partition"));
+    assert_eq!(a.focus, Focus::ModalCancel);
+    a.activate(Focus::ModalOk);
+    pump(&mut a, |a| a.busy == Busy::None);
+    assert!(a.done);
+    assert!(!a.enabled(Focus::Flash));
+    assert!(!a.enabled(Focus::DeleteBackup));
+}
+
+#[test]
+fn log_keeps_the_last_records_including_multiline_messages() {
+    let mut a = app();
+    a.extend_logs((0..LOG_CAP + 1).map(|id| format!("строка {id}\nпродолжение")));
+    assert!(a.logs.starts_with("строка 1\n"));
+    assert!(
+        a.logs
+            .ends_with(&format!("строка {LOG_CAP}\nпродолжение\n"))
+    );
 }

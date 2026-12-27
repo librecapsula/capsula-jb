@@ -1,24 +1,18 @@
-//! The TUI application state: the screen machine (model select →
-//! waiting → preparing → main, with a first-generation modal on the
-//! way) and the session-event handling. The session worker starts only
-//! when the model is committed — it polls exactly that model's
-//! backend. Plain data + methods, testable without a terminal; the
-//! input routing lives in [`input`], the tests in [`tests`].
-
-pub mod input;
+//! Screen transitions and the UI side of the session protocol.
+mod input;
 #[cfg(test)]
 mod tests;
 
-pub use input::Focus;
+pub use input::{Focus, Message};
 
 use jb_core::backend::Backend;
 use jb_core::model::Model;
 use jb_core::progress::Progress;
-use jb_core::scenario::WritePlan;
+use jb_core::scenario::{Params, WritePlan};
 use jb_core::session::{Event, Identity, Session};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{Sender, TryRecvError};
 
 /// Log lines kept in the pane.
 const LOG_CAP: usize = 2000;
@@ -34,35 +28,6 @@ pub enum Screen {
     /// [`Screen::Waiting`] after a declined attention.
     Preparing,
     Main,
-}
-
-/// The jailbreak settings; maps 1:1 onto
-/// [`jb_core::scenario::Params`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Settings {
-    pub adbd: bool,
-    pub format_userdata: bool,
-    pub no_backup: bool,
-}
-
-impl Default for Settings {
-    fn default() -> Self {
-        Settings {
-            adbd: true,
-            format_userdata: false,
-            no_backup: false,
-        }
-    }
-}
-
-impl Settings {
-    fn params(&self) -> jb_core::scenario::Params {
-        jb_core::scenario::Params {
-            format_userdata: self.format_userdata,
-            no_backup: self.no_backup,
-            adbd: self.adbd,
-        }
-    }
 }
 
 /// The operation running on the session worker (buttons are disabled
@@ -109,7 +74,7 @@ pub enum Confirm {
     /// until the reply).
     Write {
         plan: WritePlan,
-        reply: Option<Sender<jb_core::session::Decision>>,
+        reply: Sender<jb_core::session::Decision>,
     },
     /// The connect hit the degraded flow (rockchip first generation /
     /// an incompatible batch): the user must consent to "no full
@@ -117,7 +82,7 @@ pub enum Confirm {
     /// wait for the stock loader persona only; Esc aborts the run.
     Firstgen {
         notice: Vec<String>,
-        reply: Option<Sender<jb_core::session::Decision>>,
+        reply: Sender<jb_core::session::Decision>,
     },
     /// The connect failed outright (a wedged loader persona, a refused
     /// reset): the user is asked to re-enter the column (the worker is
@@ -125,7 +90,7 @@ pub enum Confirm {
     /// and retry connect; Esc aborts the run.
     Reconnect {
         why: String,
-        reply: Option<Sender<jb_core::session::Decision>>,
+        reply: Sender<jb_core::session::Decision>,
     },
     /// Local: delete the backup directory.
     DeleteBackup { dir: PathBuf },
@@ -139,9 +104,7 @@ impl Confirm {
             Confirm::Write { reply, .. }
             | Confirm::Firstgen { reply, .. }
             | Confirm::Reconnect { reply, .. } => {
-                if let Some(tx) = reply {
-                    let _ = tx.send(decision);
-                }
+                let _ = reply.send(decision);
             }
             Confirm::DeleteBackup { .. } => {}
         }
@@ -163,7 +126,7 @@ pub struct App {
 
     pub identity: Option<Identity>,
     pub backup: BackupSnapshot,
-    pub settings: Settings,
+    pub settings: Params,
     pub busy: Busy,
     /// A jailbreak/restore finished OK — the column is rebooting, no
     /// further operations make sense until a reconnect.
@@ -174,15 +137,9 @@ pub struct App {
     pub error: Option<String>,
     pub notice: Option<String>,
 
-    pub logs: VecDeque<String>,
-    /// Lines scrolled up from the tail (0 = follow the output).
-    pub log_scroll: u16,
-
+    pub logs: String,
+    log_lengths: VecDeque<usize>,
     pub focus: Focus,
-    /// Rendered rects of the focusable controls, refreshed every frame;
-    /// the mouse hit-tests against them.
-    pub hit: std::collections::HashMap<Focus, ratatui::layout::Rect>,
-    pub log_rect: ratatui::layout::Rect,
 }
 
 impl App {
@@ -196,18 +153,16 @@ impl App {
             hints: Vec::new(),
             identity: None,
             backup: BackupSnapshot::Unknown,
-            settings: Settings::default(),
+            settings: Params::default(),
             busy: Busy::None,
             done: false,
             progress: None,
             confirm: None,
             error: None,
             notice: None,
-            logs: VecDeque::new(),
-            log_scroll: 0,
+            logs: String::new(),
+            log_lengths: VecDeque::new(),
             focus: Focus::Model(0),
-            hit: Default::default(),
-            log_rect: Default::default(),
         }
     }
 
@@ -222,29 +177,44 @@ impl App {
     /// Drain the pending worker events of this tick into the state
     /// machine.
     pub fn poll_events(&mut self) {
-        loop {
-            let ev = match self.session.as_ref() {
-                Some(s) => s.events().try_recv(),
-                None => return,
-            };
-            match ev {
+        while let Some(session) = &self.session {
+            match session.events().try_recv() {
                 Ok(ev) => self.on_session_event(ev),
-                Err(_) => return,
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    self.session = None;
+                    self.busy = Busy::None;
+                    self.progress = None;
+                    self.confirm = None;
+                    self.error.get_or_insert_with(|| {
+                        "Сессия завершилась. Перезапустите программу.".into()
+                    });
+                }
             }
         }
     }
 
-    pub fn push_log(&mut self, line: impl Into<String>) {
-        if self.logs.len() == LOG_CAP {
-            self.logs.pop_front();
+    /// Keep a ready-to-render string. With verbose logging a tick can
+    /// contain many records, so trim once and never rejoin on redraw.
+    pub fn extend_logs(&mut self, records: impl Iterator<Item = String>) {
+        let mut trim = 0;
+        for line in records {
+            self.logs.push_str(&line);
+            self.logs.push('\n');
+            self.log_lengths.push_back(line.len() + 1);
+            if self.log_lengths.len() > LOG_CAP {
+                trim += self.log_lengths.pop_front().unwrap();
+            }
         }
-        self.logs.push_back(line.into());
+        if trim > 0 {
+            self.logs.drain(..trim);
+        }
     }
 
     pub fn on_session_event(&mut self, ev: Event) {
         match ev {
             Event::WaitingForDevice { hints } => {
-                if self.screen == Screen::Waiting {
+                if self.screen == Screen::Waiting && !hints.is_empty() {
                     self.hints = hints;
                 }
             }
@@ -265,8 +235,6 @@ impl App {
                 self.focus = Focus::TakeBackup;
                 self.done = false;
                 self.progress = None;
-                // NOTE: `busy` is NOT cleared — a command queued while
-                // waiting is already running on the worker
             }
             Event::BackupState(state) => {
                 use jb_core::scenario::BackupState;
@@ -275,14 +243,19 @@ impl App {
                     BackupState::Verified { dir } => BackupSnapshot::Verified { dir },
                     BackupState::Unusable { dir, why } => BackupSnapshot::Unusable { dir, why },
                 };
+                if !self.enabled(self.focus) && !self.done {
+                    self.focus = if self.backup.dir().is_some() {
+                        Focus::Restore
+                    } else {
+                        Focus::TakeBackup
+                    };
+                }
             }
             Event::Progress(ev) => self.on_progress(ev),
             Event::ConfirmRequested { plan, reply } => {
-                self.confirm = Some(Confirm::Write {
-                    plan,
-                    reply: Some(reply),
-                });
-                self.focus = Focus::ModalOk;
+                self.confirm = Some(Confirm::Write { plan, reply });
+                // Enter must not approve a write by accident.
+                self.focus = Focus::ModalCancel;
             }
             Event::AttentionRequested { notice, reply } => {
                 // Degraded flow (first generation): the worker blocks
@@ -290,10 +263,7 @@ impl App {
                 // shows the loader-mode hints — after "continue" the
                 // column has to re-enter 330d.
                 self.screen = Screen::Waiting;
-                self.confirm = Some(Confirm::Firstgen {
-                    notice,
-                    reply: Some(reply),
-                });
+                self.confirm = Some(Confirm::Firstgen { notice, reply });
                 self.focus = Focus::ModalOk;
             }
             Event::ConnectFailed { why, reply } => {
@@ -302,37 +272,22 @@ impl App {
                 // waiting screen shows the hints — after "continue"
                 // the worker waits for the column again.
                 self.screen = Screen::Waiting;
-                self.confirm = Some(Confirm::Reconnect {
-                    why,
-                    reply: Some(reply),
-                });
+                self.confirm = Some(Confirm::Reconnect { why, reply });
                 self.focus = Focus::ModalOk;
             }
             Event::Finished(result) => {
-                let finished = self.last_busy_label();
-                self.busy = Busy::None;
+                let finished = std::mem::replace(&mut self.busy, Busy::None);
                 self.progress = None;
+                self.notice = None;
                 match result {
-                    Ok(()) => match finished {
-                        // the column rebooted: flashing again needs a
-                        // fresh connect, the session is stale
-                        "jailbreak" | "restore" => self.done = true,
-                        _ => {}
-                    },
+                    Ok(()) if matches!(finished, Busy::Jailbreak | Busy::Restore) => {
+                        // The speaker is rebooting. The session is stale.
+                        self.done = true;
+                    }
+                    Ok(()) => self.notice = Some("Бэкап готов.".into()),
                     Err(e) => self.error = Some(format!("{e:#}")),
                 }
             }
-        }
-    }
-
-    /// Label of the op that just finished (called before `busy` is
-    /// cleared — keep both in sync if Busy grows).
-    fn last_busy_label(&self) -> &'static str {
-        match self.busy {
-            Busy::Jailbreak => "jailbreak",
-            Busy::Backup => "backup",
-            Busy::Restore => "restore",
-            Busy::None => "",
         }
     }
 
@@ -341,42 +296,32 @@ impl App {
             // A step is a log record like any other: route it through
             // the `log` facade so the bridge formats it with the
             // timestamp/level prefix — the same single path as the
-            // domain crates' messages (a raw push_log here would show
+            // domain crates' messages (a raw log entry here would show
             // up in the pane without the prefix).
             Progress::Step(msg) => {
                 self.progress = None;
                 log::info!("{msg}");
             }
-            Progress::PartitionStart { name, sectors } => {
+            Progress::PartitionStart {
+                name,
+                sectors: total,
+            }
+            | Progress::TransferStart { name, bytes: total } => {
                 self.progress = Some(ActiveProgress {
                     label: name,
                     done: 0,
-                    total: sectors,
+                    total,
                 });
             }
-            Progress::PartitionProgress { name, done, total } => {
+            Progress::PartitionProgress { name, done, total }
+            | Progress::TransferProgress { name, done, total } => {
                 self.progress = Some(ActiveProgress {
                     label: name,
                     done,
                     total,
                 });
             }
-            Progress::PartitionDone { .. } => self.progress = None,
-            Progress::TransferStart { name, bytes } => {
-                self.progress = Some(ActiveProgress {
-                    label: name,
-                    done: 0,
-                    total: bytes,
-                });
-            }
-            Progress::TransferProgress { name, done, total } => {
-                self.progress = Some(ActiveProgress {
-                    label: name,
-                    done,
-                    total,
-                });
-            }
-            Progress::TransferDone { .. } => self.progress = None,
+            Progress::PartitionDone { .. } | Progress::TransferDone { .. } => self.progress = None,
         }
     }
 }

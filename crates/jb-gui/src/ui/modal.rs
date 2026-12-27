@@ -1,0 +1,71 @@
+use super::{BLUE, BOLD, DANGER, MUTED, View, action, panel};
+use crate::app::{App, Confirm, Focus};
+use iced::Fill;
+use iced::widget::{column, container, row, scrollable, text};
+use jb_core::format::humansize;
+
+pub(super) fn view<'a>(app: &App, prompt: &'a Confirm) -> View<'a> {
+    let (title, body, accept, accent) = match prompt {
+        Confirm::Write { plan, .. } => {
+            let mut body = column![
+                text(format!("{} · {}", plan.partition, humansize(plan.size))).font(BOLD),
+                text(&plan.mode),
+            ]
+            .spacing(12);
+            if plan.fresh && !plan.restore {
+                body =
+                    body.push(text("Текущие данные раздела будут удалены.").style(DANGER.text()));
+            }
+            if plan.no_backup {
+                body = body.push(text("Запись без бэкапа.").style(DANGER.text()));
+            }
+            body = body
+                .push(text("Запись ещё не началась. Можно отменить операцию.").style(MUTED.text()));
+            if plan.restore {
+                ("Восстановить из бэкапа?", body, "Восстановить", DANGER)
+            } else {
+                ("Записать образ на колонку?", body, "Записать", DANGER)
+            }
+        }
+        Confirm::DeleteBackup { dir } => (
+            "Удалить бэкап колонки?",
+            column![
+                text(dir.display().to_string()),
+                text("Все файлы из этой папки будут удалены.").style(DANGER.text()),
+            ]
+            .spacing(12),
+            "Удалить",
+            DANGER,
+        ),
+        Confirm::Firstgen { notice, .. } => (
+            "Полный бэкап невозможен",
+            column![text(notice.join("\n"))],
+            "Продолжить",
+            BLUE,
+        ),
+        Confirm::Reconnect { why, .. } => (
+            "Ошибка подключения",
+            column![
+                text(why).style(DANGER.text()),
+                text("Переподключите колонку и нажмите «Продолжить», чтобы попробовать снова."),
+            ]
+            .spacing(12),
+            "Продолжить",
+            BLUE,
+        ),
+    };
+    let dialog = column![
+        text(title).font(BOLD).size(23),
+        container(scrollable(body).spacing(6)).max_height(310),
+        row![
+            action(app, Focus::ModalCancel, "Отмена", MUTED),
+            action(app, Focus::ModalOk, accept, accent),
+        ]
+        .spacing(12),
+    ]
+    .spacing(20);
+    container(container(dialog).padding(26).max_width(530).style(panel))
+        .center(Fill)
+        .style(|_| container::background(iced::color!(0x090f21).scale_alpha(0.56)))
+        .into()
+}

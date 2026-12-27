@@ -10,7 +10,7 @@ mod util;
 
 use anyhow::bail;
 use clap::builder::{PossibleValuesParser, TypedValueParser};
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 
 use jb_core::format::humansize;
 use jb_core::model::Model;
@@ -32,6 +32,15 @@ fn model_parser() -> impl TypedValueParser<Value = Model> {
     about = "Джейлбрейк VK Capsula: дамп → оверлей adbd в userdata → ADB"
 )]
 struct Cli {
+    /// Run without a window or a pause on exit (for scripts and agents)
+    #[arg(long, global = true)]
+    cli: bool,
+
+    /// Open the desktop window (default with no arguments)
+    #[cfg(feature = "gui")]
+    #[arg(long, exclusive = true)]
+    gui: bool,
+
     /// The speaker model this run targets; required by the device
     /// commands (possible values come from the model registry)
     #[arg(long, value_name = "MODEL", global = true, value_parser = model_parser())]
@@ -72,14 +81,14 @@ enum Command {
     /// the idblock on rockchip)
     Restore,
     /// List the backups under backup/ — offline, no device needed
-    /// (what the TUI shows in its backup pane)
+    /// (what the GUI shows in its backup pane)
     Backups {
         /// Verify every listed backup (a full SHA256 pass over the files)
         #[arg(long)]
         verify: bool,
     },
     /// Delete one backup directory — offline, no device needed
-    /// (the TUI's "delete backup" button)
+    /// (the GUI's "delete backup" button)
     #[command(name = "backup-delete")]
     BackupDelete {
         /// The model the backup belongs to
@@ -93,34 +102,44 @@ enum Command {
 }
 
 fn main() -> anyhow::Result<()> {
-    // No arguments at all AND an interactive terminal — the TUI (every
-    // platform). Any argument, even a bare global flag, keeps the CLI
-    // path below; a piped/redirected stdio (agents, CI) also falls
-    // through — the CLI confirm flow is the agent-facing contract. The
-    // TUI installs its own log bridge, so the CLI logger must not be
-    // initialized on this branch.
-    if std::env::args_os().nth(1).is_none() && interactive_terminal() {
-        // An elevated relaunch (Windows UAC manifest) may start in
-        // C:\Windows\System32; the tool writes backup/work relative to
-        // the CWD, so move next to the executable in that case. (The
-        // log line is not shown: the bridge is installed inside
-        // jb_tui::run, after this point.)
+    let cli = Cli::parse();
+    let argc = std::env::args_os().len();
+    // A desktop launch may have no terminal at all. Never initialize
+    // the window system for CLI commands, including redirected runs.
+    #[cfg(feature = "gui")]
+    if cli.gui || argc == 1 {
+        // clap's exclusive only covers other arguments, not subcommands.
+        if cli.command.is_some() {
+            Cli::command()
+                .error(
+                    clap::error::ErrorKind::ArgumentConflict,
+                    "--gui нельзя совмещать с подкомандами",
+                )
+                .exit();
+        }
         let _ = win_drv::fix_cwd_if_system32();
-        if let Err(e) = jb_tui::run(backend::for_model) {
-            // the TUI is torn down; the detached log bridge prints
-            // this with a timestamp
+        #[cfg(windows)]
+        win_drv::detach_own_console();
+        #[cfg(target_os = "macos")]
+        fix_finder_cwd()?;
+        if let Err(e) = jb_gui::run(backend::for_model) {
             log::error!("{e:?}");
             std::process::exit(1);
         }
         return Ok(());
     }
+
+    // Give agents a discovery command that needs neither a model nor USB.
+    if argc == 1 || (cli.cli && argc == 2) {
+        return Ok(Cli::command().print_help()?);
+    }
+    let pause = !cli.cli;
     // The logger comes first: all output, including the final error,
     // goes through it.
     logging::init();
     if let Some(cwd) = win_drv::fix_cwd_if_system32() {
         log::info!("рабочий каталог: {}", cwd.display());
     }
-    let cli = Cli::parse();
     let wait = if cli.wait == 0 {
         None
     } else {
@@ -137,7 +156,9 @@ fn main() -> anyhow::Result<()> {
     // NEW console window (see the UAC manifest note in .cargo/config.toml);
     // keep that window open so the output is readable. A shared terminal
     // or a redirected/none console gets no pause.
-    win_drv::pause_if_own_console();
+    if pause {
+        win_drv::pause_if_own_console();
+    }
     match result {
         Ok(()) => Ok(()),
         // The error is already logged with a timestamp; exit silently
@@ -145,6 +166,23 @@ fn main() -> anyhow::Result<()> {
         // («Error: …»).
         Err(_) => std::process::exit(1),
     }
+}
+
+/// Finder launches an app with / as the working directory. Keep backup/
+/// and work/ next to the bundle, just like running from the archive folder.
+#[cfg(all(feature = "gui", target_os = "macos"))]
+fn fix_finder_cwd() -> std::io::Result<()> {
+    use std::path::Path;
+    if std::env::current_dir()? == Path::new("/") {
+        let exe = std::env::current_exe()?;
+        if let Some(app) = exe.ancestors().nth(3)
+            && app.extension().is_some_and(|ext| ext == "app")
+            && let Some(dir) = app.parent()
+        {
+            std::env::set_current_dir(dir)?;
+        }
+    }
+    Ok(())
 }
 
 /// Parse the subcommand and run the scenario; all errors go through
@@ -316,14 +354,6 @@ fn confirm_reconnect(yes: bool) -> anyhow::Result<()> {
     )
 }
 
-/// Both stdin and stdout are terminals — a human at a console (the
-/// TUI gate). Anything piped/redirected (an agent shell, CI) is NOT
-/// interactive, whatever the controlling terminal is.
-fn interactive_terminal() -> bool {
-    use std::io::IsTerminal;
-    std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
-}
-
 /// The [y/N] prompt. Non-interactive stdin (CI, LLM agent shells,
 /// redirected input): never hang on a prompt nobody can answer — fail
 /// with an actionable message instead. Nothing has been done at this
@@ -377,7 +407,7 @@ fn monitor_bus() -> anyhow::Result<()> {
 }
 
 /// `capsula-jb backups` — the offline backup listing: everything the
-/// TUI's backup pane shows, for agents and scripts. `--verify` adds
+/// GUI's backup pane shows, for agents and scripts. `--verify` adds
 /// the full SHA256 pass over every listed directory.
 fn list_backups(verify: bool) -> anyhow::Result<()> {
     let entries = jb_core::backup_catalog::scan(std::path::Path::new("backup"));
@@ -424,7 +454,7 @@ fn list_backups(verify: bool) -> anyhow::Result<()> {
 }
 
 /// `capsula-jb backup-delete <model> <key>` — the offline twin of the
-/// TUI's "delete backup" button. The confirmation follows the write
+/// GUI's "delete backup" button. The confirmation follows the write
 /// rules: interactive [y/N], non-interactive (agents) refuses and
 /// points at --yes.
 fn delete_backup(model: Model, key: &str, yes: bool) -> anyhow::Result<()> {
