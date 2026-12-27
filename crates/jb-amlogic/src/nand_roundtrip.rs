@@ -14,6 +14,7 @@ struct Flash {
     ranges: Vec<(&'static str, usize, usize)>,
     erases: usize,
     disconnect: Option<usize>,
+    bl2_headers: bool,
     corrupt: bool,
 }
 
@@ -81,6 +82,7 @@ impl Flash {
             ranges,
             erases: 0,
             disconnect: Some(1602 * P),
+            bl2_headers: true,
             corrupt: false,
         }
     }
@@ -144,12 +146,27 @@ impl Transport for Gadget {
                 }
                 f.erases += 1;
             }
+            ["nand", "read.raw", _, off, "0x1"] => {
+                let a = number(off);
+                assert!(a < 16 * P && a.is_multiple_of(2 * P));
+                assert!(!f.bad.contains(&(a / P)));
+                assert_eq!(self.ram.len(), 2112);
+                for i in 0..4 {
+                    let src = a + 512 * i;
+                    let dst = 528 * i;
+                    self.ram[dst..dst + 512].copy_from_slice(&f.nand[src..src + 512]);
+                    self.ram[dst + 512..dst + 528].fill(0xdd);
+                }
+            }
             ["nand", op, _, off, len] => {
                 let a = number(off);
                 let b = a + number(len);
                 assert!(!f.bad.iter().any(|i| (a..b).contains(&(i * P))));
                 assert_eq!(self.ram.len(), b - a);
                 if *op == "read" {
+                    if f.bl2_headers && (0..16 * P).step_by(2 * P).any(|h| (a..b).contains(&h)) {
+                        return Err(Error::CommandFailed("failed:".into()));
+                    }
                     if f.disconnect == Some(a) {
                         f.disconnect = None;
                         return Err(Error::Usb("injected disconnect".into()));
@@ -219,14 +236,14 @@ fn backup_modify_fresh_and_restore() -> Result<()> {
     let stock = std::env::var_os("CAPSULA_TEST_STOCK").map(PathBuf::from);
     let flash = Rc::new(RefCell::new(Flash::new(stock.as_deref(), tmp.path())));
     let original = Sha256::digest(&flash.borrow().nand);
-    let gadget = Gadget {
+    let gadget = || Gadget {
         flash: flash.clone(),
         ram: vec![],
         pos: 0,
         payload: false,
         ack: false,
     };
-    let mut s = AmlogicSession::new(gadget, 0x81, 2);
+    let mut s = AmlogicSession::new(gadget(), 0x81, 2);
     let env = tests::test_env(ID);
     let live = live_layout_once_with(&env, &mut s).map_err(|e| match e {
         PreflightError::Fatal(e) | PreflightError::Window(e) => e,
@@ -296,10 +313,30 @@ fn backup_modify_fresh_and_restore() -> Result<()> {
         )?;
     }
     assert_eq!(flash.borrow().erases, erases);
+    // A changed BL2 with special headers must still fail the original
+    // ordinary ECC check before erase, even if raw reads are stable.
+    let mut different = flash.borrow().logical("bootloader");
+    different[2048] ^= 1;
+    let err = Amlogic::program(
+        AmlogicSession::new(gadget(), 0x81, 2),
+        &live,
+        live.partition("bootloader").unwrap(),
+        &different,
+        &|_| {},
+        |_| panic!("unexpected reconnect"),
+    )
+    .err()
+    .unwrap();
+    assert!(matches!(
+        err.downcast_ref::<Error>(),
+        Some(Error::CommandFailed(_))
+    ));
+    assert_eq!(flash.borrow().erases, erases);
     // Destroy the modeled contents of every restorable partition first.
     // The final digest also covers reserved areas and all bad PEBs.
     {
         let mut f = flash.borrow_mut();
+        f.bl2_headers = false;
         for (_, start, end) in f.ranges.clone() {
             for i in start..end {
                 if !f.bad.contains(&i) {

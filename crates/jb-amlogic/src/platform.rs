@@ -903,8 +903,18 @@ impl Amlogic {
             image_len == rp.logical_size as usize,
             "{partition}: размер образа не совпал с ёмкостью раздела"
         );
-        // A normal restore after modifying data need not erase the boot
-        // stages. Only an actual mismatch warrants programming them.
+        // Compare with the same BL2 layout used for capture. Raw header
+        // reads can establish equality, but must never authorize an erase:
+        // on a mismatch the ordinary ECC read below still has to succeed.
+        if partition == "bootloader" {
+            let mut existing = Vec::with_capacity(image_len);
+            s.read_bootloader(&live.bbt, 0, rp.logical_size, &mut existing, &|_| {})
+                .context("проверка копий BL2 перед восстановлением")?;
+            if existing == image {
+                log::info!("bootloader уже совпадает с бэкапом, пропускаю стирание");
+                return Ok(s);
+            }
+        }
         if matches!(partition, "tpl" | "bootloader") {
             let mut existing = Vec::with_capacity(image_len);
             s.read_nand_good_runs(

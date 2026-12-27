@@ -215,6 +215,102 @@ fn read_nand_good_runs_treats_command_failed_as_error() {
     assert_eq!(s.transport().pos, s.transport().steps.len());
 }
 
+fn header_read(off: u32, marker: u8, raw: &[u8]) -> Vec<Step> {
+    let mut steps = id();
+    steps.extend(cmd(&format!(
+        "echo; mw.b {RAM_SCRATCH:#x} {marker:#x} 0x840"
+    )));
+    steps.extend(cmd(&format!(
+        "echo; nand read.raw {RAM_SCRATCH:#x} {off:#x} 0x1"
+    )));
+    steps.extend(uploaded_bytes(raw));
+    steps
+}
+
+#[test]
+fn bl2_resume_uses_physical_copy_boundaries_and_removes_interleaved_oob() {
+    // Resume one page before the first bad PEB. The next good page
+    // starts copy #2 at physical page 128, logical page 64.
+    let mut entries = vec![0; BLOCK_COUNT];
+    entries[1] = BLOCK_FACTORY_BAD;
+    let table = BadBlockTable::from_entries(entries).unwrap();
+    let mut raw = Vec::new();
+    let mut expected = vec![0xab; 2048];
+    for sector in 1..=4 {
+        raw.extend([sector; 512]);
+        raw.extend([0xcc; 16]);
+        expected.extend([sector; 512]);
+    }
+    expected.extend([0xcd; 2048]);
+    let mut steps = id();
+    steps.extend(cmd("echo; mw.b 0x1080000 0xa5 0x800"));
+    steps.extend(cmd("echo; nand read 0x1080000 0x1f800 0x800"));
+    steps.extend(uploaded_bytes(&[0xab; 2048]));
+    steps.extend(header_read(0x40000, 0xa5, &raw));
+    steps.extend(header_read(0x40000, 0x5a, &raw));
+    steps.extend(id());
+    steps.extend(cmd("echo; mw.b 0x1080000 0xa5 0x800"));
+    steps.extend(cmd("echo; nand read 0x1080000 0x40800 0x800"));
+    steps.extend(uploaded_bytes(&[0xcd; 2048]));
+    let mut s = session(steps);
+    let mut out = Vec::new();
+    let progress = std::cell::RefCell::new(Vec::new());
+    let n = s
+        .read_bootloader(&table, 0x1f800, 3 * nand::PAGE_SIZE, &mut out, &|n| {
+            progress.borrow_mut().push(n)
+        })
+        .unwrap();
+    assert_eq!(out, expected);
+    assert_eq!(n, expected.len());
+    assert_eq!(*progress.borrow(), [2048, 4096, 6144]);
+    assert_eq!(s.transport().pos, s.transport().steps.len());
+}
+
+#[test]
+fn bl2_does_not_checkpoint_unstable_or_rejected_headers() {
+    let mut rejected = id();
+    rejected.extend(cmd("echo; mw.b 0x1080000 0xa5 0x840"));
+    rejected.extend(failed_cmd("echo; nand read.raw 0x1080000 0x0 0x1"));
+    let mut unstable = header_read(0, 0xa5, &[0xab; 2112]);
+    let mut changed = [0xab; 2112];
+    changed[528] ^= 1;
+    unstable.extend(header_read(0, 0x5a, &changed));
+    for steps in [rejected, unstable] {
+        let mut s = session(steps);
+        let mut out = Vec::new();
+        let err = s
+            .read_bootloader(
+                &BadBlockTable::empty(),
+                0,
+                nand::PAGE_SIZE,
+                &mut out,
+                &|_| panic!("unexpected progress"),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            Error::CommandFailed(_) | Error::InvalidResponse(_)
+        ));
+        assert!(out.is_empty());
+        assert_eq!(s.transport().pos, s.transport().steps.len());
+    }
+}
+
+#[test]
+fn bl2_payload_rejection_never_falls_back_to_raw() {
+    let mut steps = id();
+    steps.extend(cmd("echo; mw.b 0x1080000 0xa5 0x3f800"));
+    steps.extend(failed_cmd("echo; nand read 0x1080000 0x800 0x3f800"));
+    let mut s = session(steps);
+    let mut out = Vec::new();
+    let err = s
+        .read_bootloader(&BadBlockTable::empty(), 0x800, 0x3f800, &mut out, &|_| {})
+        .unwrap_err();
+    assert!(matches!(err, Error::CommandFailed(_)));
+    assert!(out.is_empty());
+    assert_eq!(s.transport().pos, s.transport().steps.len());
+}
+
 #[test]
 fn good_runs_does_not_include_bad_blocks_and_validates_geometry() {
     let mut entries = vec![0u8; BLOCK_COUNT];

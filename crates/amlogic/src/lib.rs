@@ -80,7 +80,7 @@ pub const ENV_SIZE: usize = 0x1_0000;
 /// keys, dtb, ddr at 0x280000..0x5c0000) are deliberately not listed:
 /// they are device-unique and must not be reflashed from a dump.
 pub const PARTITIONS: &[(&str, u32, u32)] = &[
-    ("bootloader", 0x0000_0000, 0x0020_0000),
+    ("bootloader", 0x0000_0000, nand::BOOTLOADER_SIZE),
     ("tpl", 0x0080_0000, 0x0080_0000),
     ("misc", 0x0100_0000, 0x0020_0000),
     ("boot_a", 0x0120_0000, 0x0100_0000),

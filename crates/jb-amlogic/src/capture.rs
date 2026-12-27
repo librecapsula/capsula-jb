@@ -14,7 +14,9 @@
 //!
 //! Reads follow flasher.sh: `nand read <ram> <off> <n>` (shell) +
 //! `upload mem` (stream) at physical offsets derived from a logical
-//! checkpoint and the BBT. `upload store` cannot be resumed
+//! checkpoint and the BBT. The first page of each BL2 copy needs
+//! two matching `nand read.raw` reads with OOB stripped before saving.
+//! `upload store` cannot be resumed
 //! at an offset. The partition table comes from the device: `imgread
 //! dtb` reads the DTB of the active boot image (a double read with a
 //! comparison), and the parser (the `amlogic::fdt` crate) yields
@@ -84,7 +86,7 @@ fn layout_tsv(layout: &Layout) -> String {
 }
 
 /// Size of fip/bootloader on the known platform (the platform gate).
-pub const FIP_SIZE: u32 = 0x20_0000;
+pub const FIP_SIZE: u32 = nand::BOOTLOADER_SIZE;
 /// Start of tpl on the known platform: bootloader (2 MiB) + the
 /// AML-reserved ranges (6 MiB).
 pub const PLATFORM_TPL_START: u32 = 0x80_0000;
@@ -407,6 +409,9 @@ impl<T: Transport> Device for AmlogicSession<T> {
         out: &mut dyn Write,
         progress: &dyn Fn(usize),
     ) -> anyhow::Result<usize> {
+        if part_off == 0 && part_phys_len == nand::BOOTLOADER_SIZE {
+            return Ok(self.read_bootloader(bbt, logical_start, logical_len, out, progress)?);
+        }
         let n = self.read_nand_good_runs(
             bbt,
             part_off,

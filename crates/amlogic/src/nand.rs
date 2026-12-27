@@ -8,6 +8,9 @@ use std::io::Write;
 pub const NAND_SIZE: u32 = 0x1000_0000;
 pub const PAGE_SIZE: u32 = 2048;
 pub const OOB_SIZE: u32 = 64;
+/// The A113X discrete-boot area contains eight 128-page BL2 copies.
+pub const BOOTLOADER_SIZE: u32 = 0x20_0000;
+const BL2_COPY_SIZE: u32 = 128 * PAGE_SIZE;
 /// AML reserved areas between the bootloader and tpl (device-unique;
 /// never reflashed from a dump).
 pub const RESERVED: &[(&str, u32, u32)] = &[
@@ -98,14 +101,98 @@ impl<T: Transport> AmlogicSession<T> {
         BadBlockTable::parse_rsv(&raw)
     }
 
-    /// Never commit a prefix of a failed or short USB stage to a checkpoint.
-    fn read_stage(&mut self, off: u32, len: usize, sentinel: u8) -> Result<Vec<u8>> {
+    fn prepare_stage(&mut self, len: usize, sentinel: u8) -> Result<()> {
         self.identify()?;
         self.bulk_cmd(&format!(
             "echo; mw.b {RAM_SCRATCH:#x} {sentinel:#x} {len:#x}"
         ))?;
+        Ok(())
+    }
+
+    /// Never commit a prefix of a failed or short USB stage to a checkpoint.
+    fn read_stage(&mut self, off: u32, len: usize, sentinel: u8) -> Result<Vec<u8>> {
+        self.prepare_stage(len, sentinel)?;
         self.nand_read(RAM_SCRATCH, off, len)?;
         self.upload_read(RAM_SCRATCH, len)
+    }
+
+    fn read_good_stage(&mut self, off: u32, len: usize) -> Result<Vec<u8>> {
+        let buf = self.read_stage(off, len, 0xa5)?;
+        // A real region can consist entirely of the marker byte.
+        // Repeat with a different marker to distinguish untouched RAM.
+        if buf.iter().all(|&b| b == 0xa5) && self.read_stage(off, len, 0x5a)? != buf {
+            return Err(Error::InvalidResponse(format!(
+                "good run at {off:#x}: unstable read or untouched staging buffer"
+            )));
+        }
+        Ok(buf)
+    }
+
+    /// The first page in each BL2 copy uses a different ECC format.
+    /// Ordinary `nand read` reports -EBADMSG for these pages. Read just
+    /// that page twice with independent RAM fills and require both
+    /// commands and both full transfers to succeed.
+    fn read_bl2_header(&mut self, off: u32) -> Result<Vec<u8>> {
+        let len = (PAGE_SIZE + OOB_SIZE) as usize;
+        let mut read = |marker| {
+            self.prepare_stage(len, marker)?;
+            self.bulk_cmd(&format!(
+                "echo; nand read.raw {RAM_SCRATCH:#x} {off:#x} 0x1"
+            ))?;
+            self.upload_read(RAM_SCRATCH, len)
+        };
+        let raw = read(0xa5)?;
+        if read(0x5a)? != raw {
+            return Err(Error::InvalidResponse(format!(
+                "bootloader: unstable raw page at {off:#x}"
+            )));
+        }
+        // A113X interleaves 16 OOB bytes after each 512-byte sector.
+        let mut page = Vec::with_capacity(PAGE_SIZE as usize);
+        for sector in raw.as_chunks::<528>().0 {
+            page.extend_from_slice(&sector[..512]);
+        }
+        Ok(page)
+    }
+
+    /// Keep the physical BL2 copies in the image. `upload store bootloader`
+    /// instead composes one BL2 with FIP from the separate tpl partition.
+    pub fn read_bootloader(
+        &mut self,
+        bbt: &BadBlockTable,
+        logical_start: u32,
+        logical_len: u32,
+        out: &mut dyn Write,
+        progress: &dyn Fn(usize),
+    ) -> Result<usize> {
+        let runs = bbt.good_runs(
+            0,
+            BOOTLOADER_SIZE,
+            logical_start,
+            logical_len,
+            BOOTLOADER_SIZE,
+        )?;
+        let mut written = 0;
+        for run in runs {
+            let mut off = run.phys_off;
+            let end = off + run.len;
+            while off < end {
+                // Copy boundaries are physical, even after a skipped bad
+                // block or when resuming in the middle of a copy.
+                let pos = off % BL2_COPY_SIZE;
+                let data = if pos == 0 {
+                    self.read_bl2_header(off)?
+                } else {
+                    let len = (end - off).min(BL2_COPY_SIZE - pos);
+                    self.read_good_stage(off, len as usize)?
+                };
+                out.write_all(&data)?;
+                off += data.len() as u32;
+                written += data.len();
+                progress(written);
+            }
+        }
+        Ok(written)
     }
 
     /// Read a logical range of a partition through BBT-resolved good
@@ -133,15 +220,7 @@ impl<T: Transport> AmlogicSession<T> {
         let mut written = 0usize;
         for run in runs {
             let len = run.len as usize;
-            let buf = self.read_stage(run.phys_off, len, 0xa5)?;
-            // A real region can consist entirely of the marker byte.
-            // Repeat with a different marker to distinguish untouched RAM.
-            if buf.iter().all(|&b| b == 0xa5) && self.read_stage(run.phys_off, len, 0x5a)? != buf {
-                return Err(Error::InvalidResponse(format!(
-                    "good run at {:#x}: unstable read or untouched staging buffer",
-                    run.phys_off
-                )));
-            }
+            let buf = self.read_good_stage(run.phys_off, len)?;
             out.write_all(&buf)?;
             written += len;
             progress(written);
