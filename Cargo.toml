@@ -60,8 +60,10 @@ indicatif = "0.18"
 # Linux window systems available in the same release binary.
 iced = { version = "0.14", default-features = false, features = [
     "tiny-skia", "crisp", "x11", "wayland", "linux-theme-detection",
-    "tokio", "svg", "advanced-shaping", "fira-sans",
+    "tokio", "svg", "image-without-codecs", "advanced", "advanced-shaping", "fira-sans",
 ] }
+# Enable only the formats used by the embedded speaker photos.
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 
 [profile.release]
 lto = "thin"

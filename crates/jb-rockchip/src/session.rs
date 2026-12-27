@@ -19,11 +19,11 @@
 use crate::firstgen::is_first_generation;
 use jb_core::config::Config;
 use jb_core::model::Model;
-use jb_core::progress::{Progress, ProgressFn};
+use jb_core::progress::{DeviceWait, Progress, ProgressFn};
 use rockusb::loader::{LoaderSession, RESET_SUBCODE_MASKROM};
 use rockusb::monitor::wait_download_mode;
 use rockusb::{Error as UsbError, LoaderContainer, MaskRomSession, NusbTransport, Transport};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Bring-up error. `LoaderRejected`: the usbplug did not start — BootROM
 /// silently rejected the loader signature (an unsupported board).
@@ -39,6 +39,8 @@ use std::time::Duration;
 /// the only one that reports the identity.
 #[derive(Debug, thiserror::Error)]
 pub enum BringUpError {
+    #[error("прервано пользователем")]
+    Cancelled,
     #[error(transparent)]
     Usb(#[from] rockusb::Error),
     #[error("usbplug не запустился: BootROM отклонил лоадер")]
@@ -146,6 +148,29 @@ fn is_identifying(serial: &str) -> bool {
     !serial.is_empty() && serial.chars().any(|c| c != '0')
 }
 
+/// The device can disappear between the worker's USB poll and bring-up.
+/// Keep the existing debounced monitor and let the GUI cancel the wait.
+fn wait_for_download(
+    bus: &mut impl Bus,
+    timeout: Option<Duration>,
+    hint: &str,
+    progress: ProgressFn,
+) -> Result<(), BringUpError> {
+    let wait = DeviceWait::begin(hint, progress);
+    let start = Instant::now();
+    loop {
+        wait.check().map_err(|_| BringUpError::Cancelled)?;
+        let slice = Duration::from_millis(250);
+        let remaining = timeout.map(|limit| limit.saturating_sub(start.elapsed()));
+        let interval = remaining.unwrap_or(slice).min(slice);
+        match bus.wait_download_mode(Some(interval), "") {
+            Ok(_) => return wait.finish(progress).map_err(|_| BringUpError::Cancelled),
+            Err(UsbError::DeviceNotFound) if timeout.is_none_or(|t| start.elapsed() < t) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
 /// What the caller needs from bring-up. The session persona follows
 /// the goal. The first generation never runs our usbplug (its locked
 /// BootROM rejects it) — with [`Goal::UsbPlug`] that is an error for
@@ -203,7 +228,7 @@ pub fn bring_up<B: Bus>(
     loop {
         let mode = bus.poll()?;
         let Some(mode) = mode else {
-            bus.wait_download_mode(wait, hint)?;
+            wait_for_download(bus, wait, hint, progress)?;
             continue;
         };
         match mode {
@@ -287,7 +312,7 @@ pub fn bring_up<B: Bus>(
             }
             other => {
                 log::info!("режим {}, жду download-режим", other.label());
-                bus.wait_download_mode(wait, hint)?;
+                wait_for_download(bus, wait, hint, progress)?;
             }
         }
     }
@@ -312,7 +337,7 @@ pub fn reattach<B: Bus>(
     loop {
         let mode = bus.poll()?;
         let Some(mode) = mode else {
-            bus.wait_download_mode(None, hint)?;
+            wait_for_download(bus, None, hint, progress)?;
             continue;
         };
         match mode {
@@ -340,7 +365,7 @@ pub fn reattach<B: Bus>(
             }
             other => {
                 log::info!("режим {}, жду download-режим", other.label());
-                bus.wait_download_mode(None, hint)?;
+                wait_for_download(bus, None, hint, progress)?;
                 continue;
             }
         }

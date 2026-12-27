@@ -2,12 +2,16 @@
 mod colors;
 mod dashboard;
 mod modal;
+mod speaker;
 
 use crate::app::{App, Busy, Focus, Message, Screen};
 use colors::*;
-use iced::widget::{button, column, container, opaque, row, scrollable, space, stack, svg, text};
+use iced::widget::{
+    button, column, container, opaque, row, scrollable, space, stack, svg, text, text_editor,
+};
 use iced::{Center, Element, Fill, Font, Theme, border, font};
 use jb_core::model::Model;
+use speaker::speaker;
 
 type View<'a> = Element<'a, Message>;
 
@@ -101,17 +105,6 @@ fn header(app: &App) -> View<'static> {
         .center_x(Fill)
         .padding([17, 30])
         .style(|theme| container::background(SURFACE.get(theme)))
-        .into()
-}
-
-fn speaker(model: Model, height: u32) -> View<'static> {
-    let bytes: &[u8] = match model {
-        Model::Capsula => include_bytes!("../../assets/capsula.svg"),
-        Model::CapsulaMiniAmlogic => include_bytes!("../../assets/mini.svg"),
-    };
-    svg(svg::Handle::from_memory(bytes))
-        .height(height)
-        .width(Fill)
         .into()
 }
 
@@ -213,7 +206,8 @@ fn session(app: &App, height: f32) -> View<'_> {
             .spacing(12),
         );
     }
-    body = body.push(log_pane(app)).max_width(1080);
+    // Keep the journal at a stable index so progress changes don't drop its focus.
+    let body = column![body, log_pane(app)].spacing(14).max_width(1080);
     container(body)
         .center_x(Fill)
         .height(Fill)
@@ -240,19 +234,29 @@ fn connection(app: &App) -> View<'_> {
         {
             instructions = instructions.push(text(line).size(15));
         }
+        if app.busy == Busy::Backup {
+            instructions = instructions.push(
+                text("После подключения той же колонки снятие бэкапа продолжится автоматически.")
+                    .size(15)
+                    .style(MUTED.text()),
+            );
+        }
     } else {
         instructions = instructions.push(
             text("Колонка найдена. Подготовка загрузчика и драйверов может занять до 30 секунд.")
                 .size(16),
         );
     }
-    let device = column![
+    let mut device = column![
         speaker(app.selected_model, 124),
         text(app.selected_model.label()).size(15).font(BOLD),
     ]
     .spacing(8)
     .width(200)
     .align_x(Center);
+    if waiting && app.enabled(Focus::BackToModels) {
+        device = device.push(action(app, Focus::BackToModels, "← К выбору модели", BLUE));
+    }
     container(
         row![device, instructions.width(Fill)]
             .align_y(Center)
@@ -264,33 +268,104 @@ fn connection(app: &App) -> View<'_> {
     .into()
 }
 
+pub const JOURNAL_ID: &str = "journal";
+
+fn journal_binding(key: text_editor::KeyPress) -> Option<text_editor::Binding<Message>> {
+    use iced::keyboard::{Key, key::Named};
+    use text_editor::{Binding, Status};
+
+    // Select all also works before the first click in the journal.
+    if key.modifiers.command() || key.modifiers.control() {
+        match key.key.to_latin(key.physical_key) {
+            Some('a') => return Some(Binding::SelectAll),
+            Some('c') if matches!(key.status, Status::Focused { .. }) => {
+                return Some(Binding::Copy);
+            }
+            _ => {}
+        }
+    }
+    match key.key {
+        Key::Named(Named::Tab) => return Some(Binding::Unfocus),
+        // The scrollable gives its editor an unbounded page height.
+        Key::Named(Named::PageUp | Named::PageDown) => return None,
+        _ => {}
+    }
+    match Binding::from_key_press(key)? {
+        binding @ (Binding::Move(_) | Binding::Select(_) | Binding::Unfocus) => Some(binding),
+        // Consume edits without reading the clipboard or triggering a dashboard action.
+        _ => Some(Binding::Sequence(Vec::new())),
+    }
+}
+
 fn log_pane(app: &App) -> View<'_> {
-    let output = if app.logs.is_empty() {
-        "Здесь появятся сообщения о подключении и ходе операции."
-    } else {
-        app.logs.trim_end()
-    };
-    let lines = scrollable(
-        text(output)
+    let copied = app.journal.recently_copied();
+    let copy = button(
+        text(if copied {
+            "Скопировано"
+        } else {
+            "Копировать всё"
+        })
+        .size(13)
+        .font(BOLD),
+    )
+    .padding([4, 10])
+    .style(move |theme, state| {
+        let tone = if copied { SUCCESS } else { BLUE };
+        let (background, foreground) = match state {
+            button::Status::Disabled => (BACKGROUND, MUTED),
+            button::Status::Hovered | button::Status::Pressed => (tone, ON_ACCENT),
+            button::Status::Active => (SURFACE, tone),
+        };
+        button::Style {
+            background: Some(background.get(theme).into()),
+            text_color: foreground.get(theme),
+            border: border::rounded(8),
+            ..Default::default()
+        }
+    })
+    .on_press_maybe(app.can_copy_log().then_some(Message::CopyLog));
+    let lines: View<'_> = if app.journal.content().is_empty() {
+        text("Здесь появятся сообщения о подключении и ходе операции.")
             .font(Font::MONOSPACE)
             .size(13)
             .style(LOG_TEXT.text())
-            .width(Fill),
-    )
-    .anchor_bottom()
-    .spacing(6)
-    .height(Fill);
+            .into()
+    } else {
+        let mut editor = text_editor(app.journal.content())
+            .id(JOURNAL_ID)
+            .font(Font::MONOSPACE)
+            .size(13)
+            .padding(0)
+            .key_binding(journal_binding)
+            .style(|theme, _| text_editor::Style {
+                background: LOG_BACKGROUND.get(theme).into(),
+                border: Default::default(),
+                placeholder: MUTED.get(theme),
+                value: LOG_TEXT.get(theme),
+                selection: BLUE.get(theme).scale_alpha(0.3),
+            });
+        if app.confirm.is_none() {
+            editor = editor.on_action(Message::Journal);
+        }
+        scrollable(editor)
+            .anchor_bottom()
+            .spacing(6)
+            .height(Fill)
+            .into()
+    };
     container(
         column![
             row![
                 text("Журнал").font(BOLD).size(15),
+                text("UTC").size(12).style(MUTED.text()),
                 space::horizontal(),
-                text("UTC").size(12)
+                copy,
             ]
+            .spacing(10)
             .align_y(Center),
             lines,
         ]
-        .spacing(12),
+        .spacing(8),
     )
     .width(Fill)
     .height(Fill)

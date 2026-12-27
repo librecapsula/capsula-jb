@@ -13,6 +13,7 @@ anyhow = { workspace = true }
 # defaults on, and the bridge needs set_boxed_logger
 log = { workspace = true, features = ["std"] }
 iced = { workspace = true }
+image = { workspace = true }
 
 [dev-dependencies]
 iced_test = "0.14"

@@ -12,6 +12,19 @@ use std::sync::{Mutex, OnceLock};
 static SINK: Mutex<Option<Sender<String>>> = Mutex::new(None);
 static FILTER: OnceLock<Filter> = OnceLock::new();
 
+/// Session events reported by the front end, distinct from UI diagnostics.
+pub const SESSION: &str = "jb_gui::session";
+
+fn in_journal(target: &str, level: log::Level) -> bool {
+    let source = target.split("::").next().unwrap_or_default();
+    if target == SESSION || matches!(source, "jb_core" | "jb_rockchip" | "jb_amlogic" | "win_drv") {
+        level <= log::Level::Info
+    } else {
+        // Keep transport failures, skip USB enumeration and packet chatter.
+        matches!(source, "rockusb" | "amlogic" | "nusb") && level <= log::Level::Warn
+    }
+}
+
 /// Install the bridge globally (replaces whatever logger was there;
 /// repeated installs only re-attach the sink — the global logger
 /// itself can be set once per process).
@@ -48,21 +61,20 @@ impl log::Log for GuiLog {
         if !self.enabled(record.metadata()) {
             return;
         }
-        let line = format!("{} {:<5} {}", ts_ms(), record.level(), record.args());
-        let guard = SINK.lock().unwrap();
-        match guard.as_ref() {
-            Some(tx) => {
-                // the UI gone and the channel closed — fall through to
-                // stderr rather than losing the record
-                if tx.send(line.clone()).is_err() {
-                    let _ = writeln!(std::io::stderr(), "{line}");
-                }
-            }
-            None => {
-                drop(guard);
-                let _ = writeln!(std::io::stderr(), "{line}");
-            }
+        let sink = SINK.lock().unwrap().clone();
+        if sink.is_some() && !in_journal(record.target(), record.level()) {
+            return;
         }
+        let line = format!("{} {:<5} {}", ts_ms(), record.level(), record.args());
+        // Keep stderr available for the caller even if the window failed to open.
+        let line = match sink {
+            Some(tx) => match tx.send(line) {
+                Ok(()) => return,
+                Err(e) => e.0,
+            },
+            None => line,
+        };
+        let _ = writeln!(std::io::stderr(), "{line}");
     }
 
     fn flush(&self) {}
@@ -144,6 +156,31 @@ fn ts_ms() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn journal_keeps_session_events_and_transport_failures_only() {
+        use log::Level::*;
+
+        assert!(in_journal(SESSION, Info));
+        assert!(in_journal("jb_core::session", Error));
+        assert!(in_journal("jb_rockchip::platform", Info));
+        assert!(in_journal("jb_amlogic::write", Warn));
+        assert!(in_journal("win_drv", Info));
+        assert!(in_journal("rockusb::monitor", Warn));
+        assert!(in_journal("amlogic::nand", Error));
+        assert!(!in_journal("rockusb::monitor", Info));
+        assert!(!in_journal("jb_rockchip::session", Debug));
+        for target in [
+            "jb_gui::ui",
+            "iced_winit",
+            "winit",
+            "cosmic_text",
+            "jb_core_extra",
+        ] {
+            assert!(!in_journal(target, Info));
+            assert!(!in_journal(target, Warn));
+        }
+    }
 
     fn is_on(f: &Filter, target: &str, level: log::Level) -> bool {
         let rec = log::Record::builder()

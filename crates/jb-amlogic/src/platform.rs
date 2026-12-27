@@ -21,12 +21,12 @@ use crate::write::{WriteState, verify_pass, write_data_pass};
 use amlogic::bbt::{BadBlockTable, ResolvedPartition};
 use amlogic::{AmlogicSession, NusbTransport, Transport};
 use anyhow::{Context, Result, anyhow, bail};
-use jb_core::backend::{Backend, ConnectError};
+use jb_core::backend::{Backend, ConnectError, DeviceDisconnected};
 use jb_core::config::Config;
 use jb_core::format::humansize;
 use jb_core::model::Model;
 use jb_core::overlay::OverlayFile;
-use jb_core::progress::ProgressFn;
+use jb_core::progress::{DeviceWait, ProgressFn};
 use jb_core::scenario::{BackupState, Platform, Prepared, RestoreItem};
 use jb_core::session::Identity;
 use sha2::{Digest, Sha256};
@@ -232,9 +232,7 @@ where
     P: FnMut(&mut S, &Path) -> Result<Pass>,
     R: FnMut(S) -> Result<S>,
 {
-    let mut s = session
-        .take()
-        .ok_or_else(|| anyhow!("устройство не подключено"))?;
+    let mut s = session.take().context(DeviceDisconnected)?;
     let mut last = captured_bytes(dir);
     let mut stalls = 0u32;
     loop {
@@ -321,11 +319,16 @@ fn capture_env(
 /// no re-enumeration) — ask for a power cycle and wait for the board on
 /// the bus (flasher.sh `poll_for_device`).
 fn reconnect_window(
-    _s: AmlogicSession<NusbTransport>,
+    old: AmlogicSession<NusbTransport>,
     progress: &dyn Fn(jb_core::progress::Progress),
 ) -> Result<AmlogicSession<NusbTransport>> {
+    drop(old);
     manual_reconnect(progress)
 }
+
+const POWER_CYCLE: &str = "Убедитесь, что колонка подключена к компьютеру по USB.\n\
+    Отключите питание колонки и подключите его снова.\n\
+    USB-кабель при этом оставьте подключённым.";
 
 /// The manual re-entry: ask for a power cycle, wait for the board to
 /// leave the bus (a dying gadget still hangs around and breaks the
@@ -333,19 +336,20 @@ fn reconnect_window(
 fn manual_reconnect(
     progress: &dyn Fn(jb_core::progress::Progress),
 ) -> Result<AmlogicSession<NusbTransport>> {
-    log::info!(
-        "Выключите и снова включите питание колонки — USB-кабель не \
-         трогайте; я поймаю её на шине."
-    );
+    let wait = DeviceWait::begin(POWER_CYCLE, progress);
     let mut reminder = Instant::now();
-    while amlogic::present().unwrap_or(false) {
+    loop {
+        wait.check()?;
+        if !amlogic::present().unwrap_or(false) {
+            break;
+        }
         if reminder.elapsed() >= Duration::from_secs(30) {
             log::warn!("...плата всё ещё на шине: выдерните питание колонки и вставьте обратно");
             reminder = Instant::now();
         }
         std::thread::sleep(POLL_INTERVAL);
     }
-    bring_up(None, progress)
+    bring_up_inner(None, progress, Some(wait))
 }
 
 /// The identity read from the u-boot environment keys the capture
@@ -448,10 +452,7 @@ impl Backend for Amlogic {
 
 impl Platform for Amlogic {
     fn ensure_backup(&mut self, no_backup: bool, progress: ProgressFn) -> Result<Prepared> {
-        let env_raw = self
-            .env_raw
-            .clone()
-            .ok_or_else(|| anyhow!("устройство не подключено"))?;
+        let env_raw = self.env_raw.clone().context(DeviceDisconnected)?;
         self.capture = None;
         self.restore = None;
         self.built_digest.set(None);
@@ -519,39 +520,7 @@ impl Platform for Amlogic {
         let Ok(deviceid) = capture::device_id(env_raw) else {
             return BackupState::None;
         };
-        // The v2 manifest metadata first (no hashing here — the
-        // checksum pass runs in ensure_backup); unfinished directories
-        // are surfaced through the schema-3 checkpoint status.
-        match jb_core::backup_catalog::open(
-            Path::new("backup"),
-            Model::CapsulaMiniAmlogic,
-            &deviceid,
-        ) {
-            Some(e) if e.manifest.status == jb_core::backup_catalog::Status::Complete => {
-                BackupState::Verified { dir: e.dir }
-            }
-            Some(e) => BackupState::Unusable {
-                dir: e.dir,
-                why: if e.manifest.notes.is_empty() {
-                    vec!["захват снят с оговорками".into()]
-                } else {
-                    e.manifest.notes
-                },
-            },
-            None => match capture::peek_status(&backup_root(), &deviceid) {
-                Some((dir, Status::Running)) => BackupState::Unusable {
-                    dir,
-                    why: vec!["захват не завершён — продолжится при следующей операции".into()],
-                },
-                Some((dir, Status::Failed)) => BackupState::Unusable {
-                    dir,
-                    why: vec![
-                        "прошлый захват завершился ошибкой — сохраните каталог отдельно".into(),
-                    ],
-                },
-                _ => BackupState::None,
-            },
-        }
+        capture::peek_backup_state(&backup_root(), &deviceid)
     }
 
     fn data_size(&mut self, progress: ProgressFn) -> Result<u64> {
@@ -617,10 +586,7 @@ impl Platform for Amlogic {
 
     fn restore_set(&mut self) -> Result<(Vec<RestoreItem>, Vec<String>)> {
         self.restore = None;
-        let env_raw = self
-            .env_raw
-            .clone()
-            .ok_or_else(|| anyhow!("устройство не подключено"))?;
+        let env_raw = self.env_raw.clone().context(DeviceDisconnected)?;
         let deviceid = capture::device_id(&env_raw)?;
         let entry = jb_core::backup_catalog::open(
             Path::new("backup"),
@@ -646,7 +612,7 @@ impl Platform for Amlogic {
             .context("нет проверенного плана восстановления")?;
         let live = self.preflight_live_layout(progress)?;
         let images = plan.load(&live, items)?;
-        let mut s = self.session.take().context("устройство не подключено")?;
+        let mut s = self.session.take().context(DeviceDisconnected)?;
         for (rp, image) in images {
             s = self.write_partition_one(s, &live, rp, &image, progress)?;
         }
@@ -655,10 +621,7 @@ impl Platform for Amlogic {
     }
 
     fn finish(&mut self, _progress: ProgressFn) -> Result<()> {
-        let mut s = self
-            .session
-            .take()
-            .ok_or_else(|| anyhow!("устройство не поднято"))?;
+        let mut s = self.session.take().context(DeviceDisconnected)?;
         // reboot (u-boot reset; the gadget dies mid-status — expected)
         // and wait for the board to leave the bus
         log::info!("перезагружаю колонку...");
@@ -827,21 +790,33 @@ fn preflight_live_layout_loop<S: PreflightSession, R>(
     reconnect: &mut R,
 ) -> Result<LiveLayout>
 where
-    R: FnMut(S) -> Result<S>,
+    R: FnMut() -> Result<S>,
 {
-    let mut s = session
-        .take()
-        .ok_or_else(|| anyhow!("устройство не подключено"))?;
+    // A previous failed capture may already have dropped the USB session.
+    // Use the same verified re-entry as for an expired window, regardless
+    // of whether a checkpoint or a previous layout exists.
+    let mut current = session.take();
     let mut retries = 0;
-    let mut retry = |s| {
-        retries += 1;
-        anyhow::ensure!(
-            retries <= MAX_STALLED_WINDOWS,
-            "не удалось проверить разметку после переподключений"
-        );
-        reconnect(s)
-    };
     loop {
+        let mut s = if let Some(s) = current.take() {
+            s
+        } else {
+            retries += 1;
+            anyhow::ensure!(
+                retries <= MAX_STALLED_WINDOWS,
+                "не удалось проверить разметку после переподключений"
+            );
+            let mut fresh = reconnect()?;
+            let expected_bbt = last_live.as_ref().map(|layout| &layout.bbt);
+            match verify_reconnect_identity_bbt_with(expected_env_raw, &mut fresh, expected_bbt) {
+                Ok(()) => fresh,
+                Err(PreflightError::Fatal(e)) => return Err(e),
+                Err(PreflightError::Window(e)) => {
+                    log::warn!("связь прервалась при проверке колонки: {e:#}");
+                    continue;
+                }
+            }
+        };
         match live_layout_once_with(expected_env_raw, &mut s) {
             Ok(live) => {
                 if let Some(previous) = last_live.as_ref()
@@ -859,32 +834,7 @@ where
                 return Err(e);
             }
             Err(PreflightError::Window(e)) => {
-                log::warn!("предварительная проверка не дожилась (окно?): {e:#} — перезаход");
-                s = retry(s)?;
-                // Verify deviceid (and known BBT) on EVERY fresh session
-                // before allowing any layout read; a transient error in
-                // verification means reconnect again, never fall through.
-                loop {
-                    let expected_bbt = last_live.as_ref().map(|l| l.bbt.clone());
-                    match verify_reconnect_identity_bbt_with(
-                        expected_env_raw,
-                        &mut s,
-                        expected_bbt.as_ref(),
-                    ) {
-                        Ok(()) => break,
-                        Err(PreflightError::Fatal(e)) => {
-                            drop(s);
-                            *session = None;
-                            return Err(e);
-                        }
-                        Err(PreflightError::Window(e)) => {
-                            log::warn!(
-                                "проверка после перезахода не дожилась (окно?): {e:#} — перезаход"
-                            );
-                            s = retry(s)?;
-                        }
-                    }
-                }
+                log::warn!("связь прервалась при проверке разметки: {e:#}");
             }
         }
     }
@@ -894,24 +844,18 @@ impl Amlogic {
     /// Preflight the live layout, retrying after reconnect on
     /// transport/window loss only.
     fn preflight_live_layout(&mut self, progress: ProgressFn) -> Result<LiveLayout> {
-        let env_raw = self
-            .env_raw
-            .clone()
-            .ok_or_else(|| anyhow!("устройство не подключено"))?;
-        let mut reconnect = |s: AmlogicSession<NusbTransport>| reconnect_window(s, progress);
+        let env_raw = self.env_raw.clone().context(DeviceDisconnected)?;
         preflight_live_layout_loop(
             &mut self.session,
             &env_raw,
             &mut self.last_live,
-            &mut reconnect,
+            &mut || manual_reconnect(progress),
         )
     }
 
-    /// After a reconnect during a windowed write, verify that the
-    /// board is still the same device and its BBT still matches the
-    /// one the layout and write runs were computed from.
+    /// Validate the device and its BBT before reusing a live layout.
     fn verify_reconnected(
-        &mut self,
+        &self,
         s: &mut AmlogicSession<NusbTransport>,
         live: &LiveLayout,
     ) -> Result<()> {
@@ -1086,10 +1030,7 @@ impl Amlogic {
             .take()
             .context("нет проверенного образа data")?;
         let image = read_checked(image, &rp, &hex::encode(digest))?;
-        let s = self
-            .session
-            .take()
-            .ok_or_else(|| anyhow!("устройство не поднято"))?;
+        let s = self.session.take().context(DeviceDisconnected)?;
         let s = self.write_partition_one(s, &live, &rp, &image, progress)?;
         self.session = Some(s);
         Ok(())
@@ -1125,28 +1066,35 @@ pub fn bring_up(
     deadline: Option<Duration>,
     progress: &dyn Fn(jb_core::progress::Progress),
 ) -> Result<AmlogicSession<NusbTransport>> {
+    bring_up_inner(deadline, progress, None)
+}
+
+fn bring_up_inner(
+    deadline: Option<Duration>,
+    progress: ProgressFn,
+    mut wait: Option<DeviceWait>,
+) -> Result<AmlogicSession<NusbTransport>> {
     let start = Instant::now();
     let mut open_failures = 0u32;
     let mut seen = false;
-    let mut hint_shown = false;
     loop {
+        if let Some(wait) = &wait {
+            wait.check()?;
+        }
         match open_and_identify(progress) {
             Ok((session, soc)) => {
                 require_tpl(&soc)?;
+                if let Some(wait) = wait {
+                    wait.finish(progress)?;
+                }
                 return Ok(session);
             }
             Err(amlogic::Error::DeviceNotFound) => {
                 if seen {
                     log::info!("usb: 1b8e:c003 пропал (+{}мс)", start.elapsed().as_millis());
                     seen = false;
-                    if !hint_shown {
-                        log::info!(
-                            "окно download-режима закрылось — выключите и снова \
-                             включите подключённую колонку, я поймаю следующее"
-                        );
-                        hint_shown = true;
-                    }
                 }
+                wait.get_or_insert_with(|| DeviceWait::begin(POWER_CYCLE, progress));
                 std::thread::sleep(RETRY_PAUSE);
             }
             Err(e @ amlogic::Error::MultipleDevices) => {
@@ -1474,6 +1422,57 @@ mod tests {
     }
 
     #[test]
+    fn backup_retry_without_a_session_requests_power_cycle_before_usb_access() {
+        let mut platform = Amlogic::new();
+        platform.env_raw = Some(test_env("0306629AC6F0EF55"));
+        for previous in [None, Some(test_live())] {
+            platform.last_live = previous;
+            let asked = Cell::new(false);
+            let result = platform.ensure_backup(false, &|event| {
+                let jb_core::progress::Progress::WaitingForDevice { hint, wait } = event else {
+                    panic!("expected a reconnect prompt");
+                };
+                assert!(hint.contains("питание колонки"));
+                assert!(hint.contains("USB-кабель"));
+                assert!(wait.cancel());
+                asked.set(true);
+            });
+            assert!(asked.get());
+            assert_eq!(result.err().unwrap().to_string(), "прервано пользователем");
+            assert!(platform.session.is_none());
+        }
+    }
+
+    #[test]
+    fn preflight_after_dropped_session_rechecks_identity_and_previous_layout() {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let env = test_env("0306629AC6F0EF55");
+        let mut initial = ScriptedSession::new("first", events.clone());
+        initial.script_layout(all_good_bbt());
+        let mut last_live = None;
+        preflight_live_layout_loop(&mut Some(initial), &env, &mut last_live, &mut || {
+            panic!("unexpected reconnect")
+        })
+        .unwrap();
+        events.borrow_mut().clear();
+        let mut fresh = ScriptedSession::new("fresh", events.clone());
+        fresh.env.push_back(Ok(env.clone()));
+        fresh.bbts.push_back(Ok(all_good_bbt()));
+        fresh.script_layout(all_good_bbt());
+        let mut pending = Some(fresh);
+        let mut slot = None;
+        preflight_live_layout_loop(&mut slot, &env, &mut last_live, &mut || {
+            Ok(pending.take().expect("expected one power cycle"))
+        })
+        .unwrap();
+        assert_eq!(slot.unwrap().name, "fresh");
+        assert_eq!(
+            &events.borrow()[..3],
+            ["fresh:env", "fresh:bbt", "fresh:bbt"]
+        );
+    }
+
+    #[test]
     fn preflight_retries_transient_env_verify_before_any_layout_read() {
         let events = Rc::new(RefCell::new(Vec::new()));
         let env_raw = test_env("0306629AC6F0EF55");
@@ -1492,15 +1491,7 @@ mod tests {
         good.script_layout(all_good_bbt());
         let mut pending = VecDeque::from([transient, good]);
         let mut reconnects = 0u32;
-        let mut reconnect = |old: ScriptedSession| -> Result<ScriptedSession> {
-            assert_eq!(
-                old.name,
-                if reconnects == 0 {
-                    "initial"
-                } else {
-                    "transient"
-                }
-            );
+        let mut reconnect = || -> Result<ScriptedSession> {
             reconnects += 1;
             Ok(pending.pop_front().expect("unexpected reconnect"))
         };
@@ -1543,7 +1534,7 @@ mod tests {
         let mut foreign = ScriptedSession::new("foreign", events.clone());
         foreign.env.push_back(Ok(test_env("FFFFFFFFFFFFFFFF")));
         let mut pending = VecDeque::from([foreign]);
-        let mut reconnect = |_: ScriptedSession| -> Result<ScriptedSession> {
+        let mut reconnect = || -> Result<ScriptedSession> {
             Ok(pending.pop_front().expect("unexpected reconnect"))
         };
         let mut slot = Some(initial);
@@ -1563,16 +1554,18 @@ mod tests {
                 || e.starts_with("foreign:size")),
             "layout must not be read before deviceid verification: {after_failure:?}"
         );
-        // A subsequent command has no session to reuse and performs no
-        // further USB/layout/erase work.
-        let mut no_reconnect = |_: ScriptedSession| -> Result<ScriptedSession> {
-            panic!("must not reconnect without a session")
-        };
-        let err =
-            preflight_live_layout_loop(&mut slot, &env_raw, &mut last_live, &mut no_reconnect)
-                .unwrap_err();
-        assert!(err.to_string().contains("не подключено"), "{err}");
-        assert_eq!(*events.borrow(), after_failure);
+        // A new command must wait for another connection and verify it
+        // before any layout read. Never reuse the foreign session.
+        let mut original = ScriptedSession::new("original", events.clone());
+        original.env.push_back(Ok(env_raw.clone()));
+        original.script_layout(all_good_bbt());
+        let mut pending = Some(original);
+        preflight_live_layout_loop(&mut slot, &env_raw, &mut last_live, &mut || {
+            Ok(pending.take().expect("expected one fresh connection"))
+        })
+        .unwrap();
+        assert_eq!(slot.unwrap().name, "original");
+        assert_eq!(events.borrow()[after_failure.len()], "original:env");
     }
 
     #[test]
@@ -1587,8 +1580,7 @@ mod tests {
         let mut session = ScriptedSession::new("fresh", events.clone());
         session.script_layout(bbt_with_factory_bad(290));
         let mut slot = Some(session);
-        let mut no_reconnect =
-            |_: ScriptedSession| -> Result<ScriptedSession> { panic!("unexpected reconnect") };
+        let mut no_reconnect = || -> Result<ScriptedSession> { panic!("unexpected reconnect") };
         let err =
             preflight_live_layout_loop(&mut slot, &env_raw, &mut last_live, &mut no_reconnect)
                 .unwrap_err();

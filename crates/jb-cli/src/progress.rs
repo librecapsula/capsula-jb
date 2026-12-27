@@ -35,7 +35,8 @@ impl CliProgress {
 
     pub fn handle(&self, p: Progress) {
         match p {
-            Progress::Step(msg) => {
+            Progress::DeviceFound => {}
+            Progress::Step(msg) | Progress::WaitingForDevice { hint: msg, .. } => {
                 self.finish_bar();
                 log::info!("{msg}");
             }

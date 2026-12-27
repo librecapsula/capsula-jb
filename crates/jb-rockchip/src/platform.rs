@@ -12,7 +12,7 @@
 //! machine over the current bus state — is retried.
 
 use anyhow::{Context, Result, anyhow, bail};
-use jb_core::backend::{Backend, ConnectError};
+use jb_core::backend::{Backend, ConnectError, DeviceDisconnected};
 use jb_core::backup_catalog::{self as catalog, BackupManifest};
 use jb_core::backup_store::BackupStore;
 use jb_core::config::Config;
@@ -30,6 +30,24 @@ use std::time::Duration;
 /// The gadget must stay on the bus this long to be considered alive:
 /// the stock firmware blinks 0006 for under a second.
 const GADGET_STABLE: Duration = Duration::from_secs(10);
+
+/// Only classify a USB failure as a disconnect when the speaker is gone.
+/// A refused command or a failed file read still needs its own diagnostic.
+fn device_error(error: rockusb::Error) -> anyhow::Error {
+    let disconnected = match error {
+        rockusb::Error::DeviceNotFound => true,
+        rockusb::Error::Usb(_) | rockusb::Error::Timeout { .. } => {
+            matches!(rockusb::current_mode(), Ok(None))
+        }
+        _ => false,
+    };
+    let error = anyhow::Error::new(error);
+    if disconnected {
+        error.context(DeviceDisconnected)
+    } else {
+        error
+    }
+}
 
 /// The live device as the flow sees it (after connect). The `firstgen`
 /// flag selects the degraded path inside the shared flow: the first
@@ -191,7 +209,7 @@ impl Platform for Rockchip {
             .device
             .as_ref()
             .map(|d| (d.serial.clone(), d.firstgen))
-            .ok_or_else(|| anyhow!("устройство не подключено"))?;
+            .context(DeviceDisconnected)?;
         let dir = backup_dir(&serial);
         if no_backup {
             log::info!(
@@ -268,14 +286,12 @@ impl Platform for Rockchip {
     }
 
     fn data_size(&mut self, progress: ProgressFn) -> Result<u64> {
-        let dev = self
-            .device
-            .as_mut()
-            .ok_or_else(|| anyhow!("устройство не поднято"))?;
+        let dev = self.device.as_mut().context(DeviceDisconnected)?;
         // The GPT gives the partition size and the flash address (the
         // dump file is exactly the GPT sector count, so the sizes
         // agree).
         let (gpt, _) = crate::session::read_gpt(&mut dev.session, progress)
+            .map_err(device_error)
             .context("не удалось прочитать GPT колонки")?;
         let part = gpt
             .find("userdata")
@@ -336,23 +352,18 @@ impl Platform for Rockchip {
     }
 
     fn write_data_image(&mut self, image: &Path, progress: ProgressFn) -> Result<()> {
-        let dev = self
-            .device
-            .as_mut()
-            .ok_or_else(|| anyhow!("устройство не поднято"))?;
+        let dev = self.device.as_mut().context(DeviceDisconnected)?;
         let gpt = self
             .gpt
             .as_ref()
             .ok_or_else(|| anyhow!("GPT не прочитан"))?;
         crate::flash::write_partition_padded(&mut dev.session, gpt, "userdata", image, progress)
+            .map_err(device_error)
             .with_context(|| format!("колонка {}: запись userdata", dev.serial))
     }
 
     fn restore_set(&mut self) -> Result<(Vec<RestoreItem>, Vec<String>)> {
-        let dev = self
-            .device
-            .as_ref()
-            .ok_or_else(|| anyhow!("устройство не поднято"))?;
+        let dev = self.device.as_ref().context(DeviceDisconnected)?;
         let dir = backup_dir(&dev.serial);
         let entry = catalog::read(&dir).ok_or_else(|| {
             anyhow!(
@@ -387,11 +398,9 @@ impl Platform for Rockchip {
         // idblock go LAST, restoring the table over itself is a no-op
         // when the maps are equal.
         if self.gpt.is_none() {
-            let dev = self
-                .device
-                .as_mut()
-                .ok_or_else(|| anyhow!("устройство не поднято"))?;
+            let dev = self.device.as_mut().context(DeviceDisconnected)?;
             let (gpt, _) = crate::session::read_gpt(&mut dev.session, progress)
+                .map_err(device_error)
                 .context("не удалось прочитать GPT колонки")?;
             self.gpt = Some(gpt);
         }
@@ -399,12 +408,9 @@ impl Platform for Rockchip {
             .device
             .as_ref()
             .map(|d| d.serial.clone())
-            .ok_or_else(|| anyhow!("устройство не поднято"))?;
+            .context(DeviceDisconnected)?;
         for item in items {
-            let dev = self
-                .device
-                .as_mut()
-                .ok_or_else(|| anyhow!("устройство не поднято"))?;
+            let dev = self.device.as_mut().context(DeviceDisconnected)?;
             let gpt = self.gpt.as_ref().expect("прочитан выше");
             crate::flash::write_partition_padded(
                 &mut dev.session,
@@ -413,31 +419,27 @@ impl Platform for Rockchip {
                 &item.image,
                 progress,
             )
+            .map_err(device_error)
             .with_context(|| format!("колонка {serial}: восстановление {}", item.partition))?;
         }
         // Everything that is not a partition: the GPT (LBA 1) and the
         // idblock (LBA 0x40), straight from the backup directory.
         let dir = backup_dir(&serial);
-        let dev = self
-            .device
-            .as_mut()
-            .ok_or_else(|| anyhow!("устройство не поднято"))?;
+        let dev = self.device.as_mut().context(DeviceDisconnected)?;
         for (file, lba, name) in [(".gpt.bin", 1u32, "gpt"), ("idblock.bin", 0x40, "idblock")] {
             let Ok(data) = std::fs::read(dir.join(file)) else {
                 log::warn!("в бэкапе нет {file} — таблица/idblock не восстановлены");
                 continue;
             };
             crate::flash::write_lba_image(&mut dev.session, lba, name, &data, progress)
+                .map_err(device_error)
                 .with_context(|| format!("колонка {serial}: восстановление {name}"))?;
         }
         Ok(())
     }
 
     fn finish(&mut self, _progress: ProgressFn) -> Result<()> {
-        let dev = self
-            .device
-            .as_mut()
-            .ok_or_else(|| anyhow!("устройство не поднято"))?;
+        let dev = self.device.as_mut().context(DeviceDisconnected)?;
         log::info!("перезагружаю колонку...");
         let _ = dev.session.reset(RESET_SUBCODE_NORMAL);
         wait_for_adb_gadget(self.wait)
@@ -673,12 +675,13 @@ impl Rockchip {
             .device
             .as_ref()
             .map(|d| (d.serial.clone(), d.firstgen))
-            .ok_or_else(|| anyhow!("устройство не подключено"))?;
+            .context(DeviceDisconnected)?;
         if !firstgen {
             self.ensure_usbplug(progress)?;
         }
         let dev = self.device.as_mut().expect("проверено выше");
         let report = crate::backup::backup(&mut dev.session, &self.config, dir, progress, firstgen)
+            .map_err(device_error)
             .with_context(|| format!("колонка {serial}: дамп"))?;
         let _ = std::fs::write(dir.join("serial.txt"), &serial);
         self.device.as_mut().expect("проверено выше").dumped = true;
@@ -752,7 +755,7 @@ impl Rockchip {
             .device
             .as_ref()
             .map(|d| (d.serial.clone(), d.usbplug))
-            .ok_or_else(|| anyhow!("устройство не подключено"))?;
+            .context(DeviceDisconnected)?;
         if usbplug {
             return Ok(());
         }
@@ -760,6 +763,7 @@ impl Rockchip {
         let mut bus = crate::session::UsbBus;
         let s = crate::session::reattach(&mut bus, &self.config, &loader, &serial, false, progress)
             .map_err(|e| match e {
+                crate::session::BringUpError::Usb(e) => device_error(e),
                 crate::session::BringUpError::LoaderRejected => anyhow!(
                     "usbplug не запустился: BootROM отклонил лоадер (неподдерживаемая \
                  плата или первое поколение в MaskROM — отпустите Recovery и \
@@ -829,4 +833,17 @@ fn wait_for_adb_gadget(wait: Option<Duration>) -> Result<()> {
         .context("ADB-гаджет не поднялся (или мигнул и пропал) — проверьте загрузку колонки")?;
     log::info!("готово: ADB поднят — adb shell даёт root без авторизации");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_missing_device_requests_reconnection() {
+        let lost = device_error(rockusb::Error::DeviceNotFound).context("чтение GPT");
+        assert!(lost.is::<DeviceDisconnected>());
+        let rejected = device_error(rockusb::Error::CommandFailed(1));
+        assert!(!rejected.is::<DeviceDisconnected>());
+    }
 }

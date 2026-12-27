@@ -3,6 +3,7 @@
 
 use super::{App, BackupSnapshot, Busy, Confirm, Screen};
 use iced::keyboard::{Key, Modifiers, key::Named};
+use iced::widget::text_editor;
 use jb_core::model::Model;
 use jb_core::session::{Command, Decision, Session};
 
@@ -10,6 +11,8 @@ use jb_core::session::{Command, Decision, Session};
 pub enum Message {
     Tick,
     Activate(Focus),
+    Journal(text_editor::Action),
+    CopyLog,
     Key(Key, Modifiers),
     Close,
 }
@@ -17,6 +20,7 @@ pub enum Message {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Focus {
     Model(usize),
+    BackToModels,
     TakeBackup,
     Restore,
     DeleteBackup,
@@ -29,12 +33,21 @@ pub enum Focus {
 }
 
 impl App {
+    pub fn can_copy_log(&self) -> bool {
+        self.confirm.is_none() && !self.journal.content().is_empty()
+    }
+
     pub fn enabled(&self, focus: Focus) -> bool {
         if self.confirm.is_some() {
             return matches!(focus, Focus::ModalOk | Focus::ModalCancel);
         }
         if let Focus::Model(i) = focus {
             return self.screen == Screen::ModelSelect && i < Model::ALL.len();
+        }
+        if focus == Focus::BackToModels {
+            return self.screen == Screen::Waiting
+                && !self.write_confirmed
+                && (self.busy == Busy::None || self.reconnect.is_some());
         }
         if self.screen != Screen::Main
             || self.session.is_none()
@@ -44,8 +57,11 @@ impl App {
             return false;
         }
         match focus {
-            Focus::TakeBackup => matches!(self.backup, BackupSnapshot::None),
-            // Even a partial capture may contain intact partitions.
+            Focus::TakeBackup => matches!(
+                self.backup,
+                BackupSnapshot::None | BackupSnapshot::Incomplete { .. }
+            ),
+            // Only published backups can be restored or deleted.
             Focus::Restore | Focus::DeleteBackup => self.backup.dir().is_some(),
             Focus::SetAdbd | Focus::SetFormat | Focus::SetNoBackup | Focus::Flash => true,
             _ => false,
@@ -57,6 +73,8 @@ impl App {
             vec![Focus::ModalCancel, Focus::ModalOk]
         } else if self.screen == Screen::ModelSelect {
             (0..Model::ALL.len()).map(Focus::Model).collect()
+        } else if self.screen == Screen::Waiting {
+            vec![Focus::BackToModels]
         } else {
             vec![
                 Focus::TakeBackup,
@@ -92,8 +110,10 @@ impl App {
                 self.activate(Focus::ModalCancel)
             }
             Key::Character("y") if self.confirm.is_some() => self.activate(Focus::ModalOk),
+            Key::Named(Named::Escape) if self.screen == Screen::Waiting => {
+                self.activate(Focus::BackToModels)
+            }
             Key::Named(Named::Escape) | Key::Character("q" | "Q") => self.request_quit(),
-            Key::Character("c") if modifiers.control() => self.request_quit(),
             _ => {}
         }
     }
@@ -117,12 +137,27 @@ impl App {
         match focus {
             Focus::Model(i) => {
                 self.selected_model = Model::ALL[i];
-                self.session = Some(Session::spawn(
-                    vec![(self.for_model)(self.selected_model)],
-                    None,
-                ));
-                self.screen = Screen::Waiting;
-                self.hints = vec![crate::hint_text(self.selected_model)];
+                self.wait_for_device();
+            }
+            Focus::BackToModels => {
+                let cancelled = match &self.reconnect {
+                    Some(wait) => wait.cancel(),
+                    None => self.session.as_ref().is_none_or(Session::cancel_wait),
+                };
+                if !cancelled {
+                    // Connecting may be queued between the last tick and this click.
+                    self.poll_events();
+                    return;
+                }
+                let selected = Model::ALL
+                    .iter()
+                    .position(|&m| m == self.selected_model)
+                    .unwrap();
+                *self = Self {
+                    selected_model: self.selected_model,
+                    focus: Focus::Model(selected),
+                    ..Self::new(self.for_model)
+                };
             }
             Focus::SetAdbd => self.settings.adbd = !self.settings.adbd,
             Focus::SetFormat => self.settings.format_userdata = !self.settings.format_userdata,
@@ -143,12 +178,30 @@ impl App {
         }
     }
 
+    pub(super) fn wait_for_device(&mut self) {
+        self.session = Some(Session::spawn(
+            vec![(self.for_model)(self.selected_model)],
+            None,
+        ));
+        self.identity = None;
+        self.backup = BackupSnapshot::Unknown;
+        self.screen = Screen::Waiting;
+        self.focus = Focus::BackToModels;
+        self.hints = vec![crate::hint_text(self.selected_model)];
+    }
+
     fn answer(&mut self, decision: Decision) {
         let Some(prompt) = self.confirm.take() else {
             return;
         };
         let Confirm::DeleteBackup { dir } = prompt else {
+            if matches!(prompt, Confirm::Write { .. }) && decision == Decision::Proceed {
+                self.write_confirmed = true;
+            }
             prompt.reply(decision);
+            if self.screen == Screen::Waiting {
+                self.focus = Focus::BackToModels;
+            }
             return;
         };
         self.focus = Focus::DeleteBackup;
@@ -163,7 +216,7 @@ impl App {
                 self.notice = Some(format!("Бэкап удалён. {}", dir.display()));
                 self.focus = Focus::TakeBackup;
             }
-            Err(e) => self.error = Some(format!("Не удалось удалить бэкап. {e}")),
+            Err(e) => self.report_error(format!("Не удалось удалить бэкап. {e}")),
         }
     }
 

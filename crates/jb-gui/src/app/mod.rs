@@ -1,21 +1,20 @@
 //! Screen transitions and the UI side of the session protocol.
 mod input;
+mod journal;
 #[cfg(test)]
 mod tests;
 
 pub use input::{Focus, Message};
 
-use jb_core::backend::Backend;
+use crate::logger::SESSION;
+use jb_core::backend::{Backend, DeviceDisconnected};
 use jb_core::model::Model;
-use jb_core::progress::Progress;
+use jb_core::progress::{DeviceWait, Progress};
 use jb_core::scenario::{Params, WritePlan};
 use jb_core::session::{Event, Identity, Session};
-use std::collections::VecDeque;
+use journal::Journal;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Sender, TryRecvError};
-
-/// Log lines kept in the pane.
-const LOG_CAP: usize = 2000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Screen {
@@ -47,6 +46,7 @@ pub enum Busy {
 pub enum BackupSnapshot {
     Unknown,
     None,
+    Incomplete { resumable: bool },
     Verified { dir: PathBuf },
     Unusable { dir: PathBuf, why: Vec<String> },
 }
@@ -123,6 +123,9 @@ pub struct App {
     pub selected_model: Model,
 
     pub hints: Vec<String>,
+    /// Manual reconnection within the current operation, before it resumes.
+    reconnect: Option<DeviceWait>,
+    write_confirmed: bool,
 
     pub identity: Option<Identity>,
     pub backup: BackupSnapshot,
@@ -137,8 +140,7 @@ pub struct App {
     pub error: Option<String>,
     pub notice: Option<String>,
 
-    pub logs: String,
-    log_lengths: VecDeque<usize>,
+    pub journal: Journal,
     pub focus: Focus,
 }
 
@@ -151,6 +153,8 @@ impl App {
             quit: false,
             selected_model: Model::Capsula,
             hints: Vec::new(),
+            reconnect: None,
+            write_confirmed: false,
             identity: None,
             backup: BackupSnapshot::Unknown,
             settings: Params::default(),
@@ -160,8 +164,7 @@ impl App {
             confirm: None,
             error: None,
             notice: None,
-            logs: String::new(),
-            log_lengths: VecDeque::new(),
+            journal: Journal::default(),
             focus: Focus::Model(0),
         }
     }
@@ -186,29 +189,17 @@ impl App {
                     self.busy = Busy::None;
                     self.progress = None;
                     self.confirm = None;
-                    self.error.get_or_insert_with(|| {
-                        "Сессия завершилась. Перезапустите программу.".into()
-                    });
+                    if self.error.is_none() {
+                        self.report_error("Сессия завершилась. Перезапустите программу.".into());
+                    }
                 }
             }
         }
     }
 
-    /// Keep a ready-to-render string. With verbose logging a tick can
-    /// contain many records, so trim once and never rejoin on redraw.
-    pub fn extend_logs(&mut self, records: impl Iterator<Item = String>) {
-        let mut trim = 0;
-        for line in records {
-            self.logs.push_str(&line);
-            self.logs.push('\n');
-            self.log_lengths.push_back(line.len() + 1);
-            if self.log_lengths.len() > LOG_CAP {
-                trim += self.log_lengths.pop_front().unwrap();
-            }
-        }
-        if trim > 0 {
-            self.logs.drain(..trim);
-        }
+    fn report_error(&mut self, message: String) {
+        log::error!(target: SESSION, "{message}");
+        self.error = Some(message);
     }
 
     pub fn on_session_event(&mut self, ev: Event) {
@@ -219,12 +210,7 @@ impl App {
                 }
             }
             Event::Connecting => {
-                // a device is on the bus — the bring-up runs on the
-                // worker; keep Main (a reconnect never happens past
-                // it) and stay put otherwise
-                if self.screen != Screen::Main {
-                    self.screen = Screen::Preparing;
-                }
+                self.screen = Screen::Preparing;
             }
             Event::DeviceConnected { identity } => {
                 // The worker polls only the chosen model's backend, so
@@ -240,6 +226,9 @@ impl App {
                 use jb_core::scenario::BackupState;
                 self.backup = match state {
                     BackupState::None => BackupSnapshot::None,
+                    BackupState::Incomplete { resumable } => {
+                        BackupSnapshot::Incomplete { resumable }
+                    }
                     BackupState::Verified { dir } => BackupSnapshot::Verified { dir },
                     BackupState::Unusable { dir, why } => BackupSnapshot::Unusable { dir, why },
                 };
@@ -267,6 +256,7 @@ impl App {
                 self.focus = Focus::ModalOk;
             }
             Event::ConnectFailed { why, reply } => {
+                self.reconnect = None;
                 // The connect died on a device-state problem; the same
                 // settlement as the first-gen modal: behind it the
                 // waiting screen shows the hints — after "continue"
@@ -277,6 +267,10 @@ impl App {
             }
             Event::Finished(result) => {
                 let finished = std::mem::replace(&mut self.busy, Busy::None);
+                self.write_confirmed = false;
+                if self.reconnect.take().is_some() && self.identity.is_some() {
+                    self.screen = Screen::Main;
+                }
                 self.progress = None;
                 self.notice = None;
                 match result {
@@ -284,8 +278,14 @@ impl App {
                         // The speaker is rebooting. The session is stale.
                         self.done = true;
                     }
-                    Ok(()) => self.notice = Some("Бэкап готов.".into()),
-                    Err(e) => self.error = Some(format!("{e:#}")),
+                    // The following BackupState reports whether the capture is complete.
+                    Ok(()) => {}
+                    Err(e) if e.is::<DeviceDisconnected>() => {
+                        log::warn!(target: SESSION, "{e:#}");
+                        self.error = None;
+                        self.wait_for_device();
+                    }
+                    Err(e) => self.report_error(format!("{e:#}")),
                 }
             }
         }
@@ -293,6 +293,28 @@ impl App {
 
     fn on_progress(&mut self, ev: Progress) {
         match ev {
+            Progress::WaitingForDevice { hint, wait } => {
+                log::info!(target: SESSION, "{hint}");
+                self.progress = None;
+                self.notice = None;
+                self.screen = Screen::Waiting;
+                self.hints = vec![hint];
+                self.reconnect = Some(wait);
+                self.focus = Focus::BackToModels;
+            }
+            Progress::DeviceFound => {
+                self.reconnect = None;
+                self.screen = if self.identity.is_some() {
+                    Screen::Main
+                } else {
+                    Screen::Preparing
+                };
+                self.focus = match self.busy {
+                    Busy::Restore => Focus::Restore,
+                    Busy::Jailbreak => Focus::Flash,
+                    _ => Focus::TakeBackup,
+                };
+            }
             // A step is a log record like any other: route it through
             // the `log` facade so the bridge formats it with the
             // timestamp/level prefix — the same single path as the
@@ -300,7 +322,7 @@ impl App {
             // up in the pane without the prefix).
             Progress::Step(msg) => {
                 self.progress = None;
-                log::info!("{msg}");
+                log::info!(target: SESSION, "{msg}");
             }
             Progress::PartitionStart {
                 name,

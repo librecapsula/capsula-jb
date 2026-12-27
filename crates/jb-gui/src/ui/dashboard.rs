@@ -60,6 +60,16 @@ fn backups(app: &App) -> View<'_> {
                 );
             }
         }
+        BackupSnapshot::Incomplete { resumable } => {
+            let hint = if *resumable {
+                "При следующей попытке чтение продолжится с места остановки."
+            } else {
+                "Снимите бэкап заново. Файлы неудачной попытки сохранятся отдельно."
+            };
+            info = info
+                .push(text("Бэкап не создан.").style(WARNING.text()))
+                .push(text(hint).size(14).style(MUTED.text()));
+        }
         BackupSnapshot::Verified { .. } => {
             info = info.push(text("Полный бэкап").style(SUCCESS.text()))
         }

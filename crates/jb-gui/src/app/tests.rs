@@ -17,6 +17,7 @@ use std::time::Duration;
 /// identity succeeds (the rockchip first-gen settlement).
 struct FakeBackend {
     identity: Identity,
+    present: bool,
     fatals: std::cell::Cell<u32>,
     attentions: std::cell::Cell<u32>,
 }
@@ -96,7 +97,7 @@ impl Backend for FakeBackend {
         "fake"
     }
     fn present(&self) -> anyhow::Result<bool> {
-        Ok(true)
+        Ok(self.present)
     }
     fn connect(
         &mut self,
@@ -131,9 +132,14 @@ fn fake_identity() -> Identity {
     }
 }
 
-fn fake_for_model(_: Model) -> Box<dyn Backend> {
+// Only the large speaker is online, so the Mini waits until cancelled.
+fn fake_for_model(model: Model) -> Box<dyn Backend> {
     Box::new(FakeBackend {
-        identity: fake_identity(),
+        identity: Identity {
+            model,
+            ..fake_identity()
+        },
+        present: model == Model::Capsula,
         fatals: std::cell::Cell::new(0),
         attentions: std::cell::Cell::new(0),
     })
@@ -144,6 +150,7 @@ fn fake_for_model(_: Model) -> Box<dyn Backend> {
 fn firstgen_for_model(_: Model) -> Box<dyn Backend> {
     Box::new(FakeBackend {
         identity: fake_identity(),
+        present: true,
         fatals: std::cell::Cell::new(0),
         attentions: std::cell::Cell::new(1),
     })
@@ -154,6 +161,7 @@ fn firstgen_for_model(_: Model) -> Box<dyn Backend> {
 fn failing_for_model(_: Model) -> Box<dyn Backend> {
     Box::new(FakeBackend {
         identity: fake_identity(),
+        present: true,
         fatals: std::cell::Cell::new(1),
         attentions: std::cell::Cell::new(0),
     })
@@ -197,6 +205,8 @@ fn worker_spawns_at_the_model_commit_and_advances() {
     assert_eq!(a.screen, Screen::Waiting);
     // device seen -> Connecting -> the preparing screen -> Main
     pump(&mut a, |a| a.screen == Screen::Preparing);
+    a.activate(Focus::BackToModels);
+    assert_eq!(a.screen, Screen::Preparing);
     pump(&mut a, |a| a.screen == Screen::Main);
     assert_eq!(a.identity.as_ref().unwrap().key, "KEY");
 }
@@ -214,6 +224,7 @@ fn firstgen_attention_modal_continues_to_main() {
     // the modal sits over the waiting screen (the loader-mode hints)
     assert_eq!(a.screen, Screen::Waiting);
     assert_eq!(a.focus, Focus::ModalOk);
+    assert!(!a.enabled(Focus::BackToModels));
     key(&mut a, Named::Enter); // ModalOk -> Proceed
     assert!(a.confirm.is_none());
     pump(&mut a, |a| a.screen == Screen::Main);
@@ -270,6 +281,11 @@ fn connect_fatal_esc_aborts() {
     assert!(a.confirm.is_none());
     pump(&mut a, |a| a.error.is_some());
     assert!(a.error.as_deref().unwrap().contains("прервано"));
+    // The failed session's log stays available until the user goes back.
+    key(&mut a, Named::Escape);
+    assert_eq!(a.screen, Screen::ModelSelect);
+    assert!(a.error.is_none());
+    assert!(!a.quit);
 }
 
 #[test]
@@ -284,11 +300,97 @@ fn arrows_then_enter_choose_the_model_and_seed_the_hints() {
 }
 
 #[test]
-fn esc_on_waiting_quits_the_tool() {
+fn esc_stops_waiting_and_keeps_the_previous_model_selected() {
+    let mut a = app();
+    a.activate(Focus::Model(1));
+    a.journal
+        .extend(std::iter::once("предыдущая сессия".into()));
+    key(&mut a, Named::Escape);
+    assert!(!a.quit);
+    assert_eq!(a.screen, Screen::ModelSelect);
+    assert_eq!(a.focus, Focus::Model(1));
+    assert!(a.session.is_none());
+    assert!(a.hints.is_empty());
+    assert!(a.journal.content().is_empty());
+    key(&mut a, Named::ArrowLeft);
+    key(&mut a, Named::Enter);
+    pump(&mut a, |a| a.screen == Screen::Main);
+    assert_eq!(a.identity.unwrap().model, Model::Capsula);
+}
+
+#[test]
+fn disconnect_starts_a_new_wait_without_replaying_the_command() {
     let mut a = app();
     a.activate(Focus::Model(0));
+    pump(&mut a, |a| a.backup == BackupSnapshot::None);
+    a.busy = Busy::Restore;
+    a.settings.adbd = false;
+    a.journal.extend(std::iter::once("запись журнала".into()));
+    a.on_session_event(Event::Finished(Err(
+        anyhow::Error::new(DeviceDisconnected).context("чтение GPT")
+    )));
+    assert_eq!(a.screen, Screen::Waiting);
+    assert!(a.error.is_none());
+    assert!(a.identity.is_none());
+    assert_eq!(a.backup, BackupSnapshot::Unknown);
+    assert!(a.enabled(Focus::BackToModels));
+    assert!(!a.hints.is_empty());
+    pump(&mut a, |a| a.backup == BackupSnapshot::None);
+    assert_eq!(a.screen, Screen::Main);
+    assert_eq!(a.busy, Busy::None);
+    assert!(!a.settings.adbd);
+    assert!(a.confirm.is_none());
+    assert!(a.journal.content().text().contains("запись журнала"));
+}
+
+fn power_cycle(a: &mut App) -> DeviceWait {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let wait = DeviceWait::begin("Переподключите питание колонки.", &|p| tx.send(p).unwrap());
+    a.on_session_event(Event::Progress(rx.recv().unwrap()));
+    wait
+}
+
+#[test]
+fn backup_power_cycle_shows_wait_resumes_and_can_be_cancelled() {
+    let mut a = app();
+    a.activate(Focus::Model(0));
+    pump(&mut a, |a| a.backup == BackupSnapshot::None);
+    a.busy = Busy::Backup;
+    a.on_session_event(Event::Progress(Progress::TransferStart {
+        name: "bootloader".into(),
+        bytes: 4096,
+    }));
+    let first = power_cycle(&mut a);
+    assert!(a.progress.is_none());
+    assert_eq!(a.screen, Screen::Waiting);
+    assert_eq!(a.busy, Busy::Backup);
+    assert!(a.enabled(Focus::BackToModels));
+    let mut ui = simulator(&a);
+    ui.find("Ждём подключения по USB").unwrap();
+    ui.find("Переподключите питание колонки.").unwrap();
+    ui.find("← К выбору модели").unwrap();
+    drop(ui);
+
+    // The device was found just before a stale Back click.
+    let (tx, rx) = std::sync::mpsc::channel();
+    first.finish(&|p| tx.send(p).unwrap()).unwrap();
+    a.activate(Focus::BackToModels);
+    a.on_session_event(Event::Progress(rx.recv().unwrap()));
+    assert_eq!(a.screen, Screen::Main);
+    assert_eq!(a.busy, Busy::Backup);
+    assert_eq!(a.identity.as_ref().unwrap().key, "KEY");
+    assert!(!a.enabled(Focus::Flash));
+
+    let second = power_cycle(&mut a);
     key(&mut a, Named::Escape);
-    assert!(a.quit);
+    assert_eq!(a.screen, Screen::ModelSelect);
+    assert!(second.check().is_err());
+    assert!(
+        second
+            .finish(&|_| panic!("cancelled wait resumed"))
+            .is_err()
+    );
+    assert!(a.session.is_none());
 }
 
 #[test]
@@ -315,6 +417,13 @@ fn flash_sends_jailbreak_and_confirm_modal_proceeds() {
     key(&mut a, Named::Tab);
     key(&mut a, Named::Enter); // ModalOk -> Proceed
     assert!(a.confirm.is_none());
+    let wait = power_cycle(&mut a);
+    assert!(!a.enabled(Focus::BackToModels));
+    key(&mut a, Named::Escape);
+    assert_eq!(a.screen, Screen::Waiting);
+    assert!(wait.check().is_ok());
+    wait.finish(&|_| {}).unwrap();
+    a.on_session_event(Event::Progress(Progress::DeviceFound));
     pump(&mut a, |a| a.busy == Busy::None);
     assert!(a.error.is_none());
     assert!(a.done); // jailbreak finished -> rebooted state
@@ -346,10 +455,10 @@ fn quit_is_blocked_while_busy() {
 }
 
 #[test]
-fn ctrl_c_quits_when_idle_and_is_gated_while_busy() {
+fn ctrl_c_never_requests_quit() {
     let mut a = app();
     a.on_key(Key::Character("c".into()), Modifiers::CTRL);
-    assert!(a.quit);
+    assert!(!a.quit);
 
     let mut a = app();
     a.activate(Focus::Model(0)); // commit -> the worker starts
@@ -357,7 +466,7 @@ fn ctrl_c_quits_when_idle_and_is_gated_while_busy() {
     a.activate(Focus::Flash);
     a.on_key(Key::Character("c".into()), Modifiers::CTRL);
     assert!(!a.quit);
-    assert!(a.notice.is_some());
+    assert!(a.notice.is_none());
 }
 
 #[test]
@@ -406,7 +515,15 @@ fn progress_events_map_to_the_line_and_log() {
         .find(|line| line.ends_with("шаг"))
         .expect("шаг не ушёл в лог");
     assert!(line.contains("INFO"), "{line}");
-    assert!(a.logs.is_empty(), "панель наполняет только канал моста");
+    assert!(
+        a.journal.content().is_empty(),
+        "панель наполняет только канал моста"
+    );
+    a.on_session_event(Event::Finished(Err(anyhow::anyhow!("ошибка чтения"))));
+    assert!(
+        rx.try_iter()
+            .any(|line| line.contains("ERROR") && line.ends_with("ошибка чтения"))
+    );
 }
 
 #[test]
@@ -435,7 +552,22 @@ fn simulator(a: &App) -> iced_test::Simulator<'_, Message> {
 }
 
 #[test]
-fn mouse_picks_model_and_waiting_screen_has_no_actions() {
+fn clicking_the_photo_selects_its_model() {
+    let a = app();
+    for (i, model) in Model::ALL.iter().enumerate() {
+        let mut ui = simulator(&a);
+        let label = ui.find(model.label()).unwrap().bounds();
+        ui.point_at((label.center_x(), label.y - 100.0));
+        ui.simulate(iced_test::simulator::click());
+        assert!(matches!(
+            ui.into_messages().next(),
+            Some(Message::Activate(Focus::Model(index))) if index == i
+        ));
+    }
+}
+
+#[test]
+fn mouse_picks_model_and_can_return_while_waiting() {
     let mut a = app();
     let mut ui = simulator(&a);
     ui.click(Model::CapsulaMiniAmlogic.label()).unwrap();
@@ -447,9 +579,17 @@ fn mouse_picks_model_and_waiting_screen_has_no_actions() {
     let mut ui = simulator(&a);
     ui.find("Ждём подключения по USB").unwrap();
     assert!(ui.find("Прошить").is_err());
-    drop(ui);
+    ui.click("← К выбору модели").unwrap();
+    let Some(Message::Activate(back)) = ui.into_messages().next() else {
+        panic!()
+    };
     a.activate(Focus::Flash);
     assert_eq!(a.busy, Busy::None);
+    a.activate(back);
+    assert_eq!(a.screen, Screen::ModelSelect);
+    assert!(a.session.is_none());
+    assert!(!a.quit);
+    simulator(&a).find("Выберите колонку").unwrap();
 }
 
 #[test]
@@ -499,6 +639,36 @@ fn delete_is_confirmed_and_cannot_be_triggered_by_enter_twice() {
 }
 
 #[test]
+fn incomplete_backup_allows_retry_and_disables_restore_and_delete() {
+    let mut a = app();
+    a.activate(Focus::Model(0));
+    pump(&mut a, |a| a.backup == BackupSnapshot::None);
+    for resumable in [false, true] {
+        a.busy = Busy::Backup;
+        a.on_session_event(Event::Finished(Err(anyhow::anyhow!(
+            "bootloader: чтение прервано"
+        ))));
+        a.on_session_event(Event::BackupState(
+            jb_core::scenario::BackupState::Incomplete { resumable },
+        ));
+        assert!(a.notice.is_none());
+        assert!(a.backup.dir().is_none());
+        assert!(a.enabled(Focus::TakeBackup));
+        assert!(!a.enabled(Focus::Restore));
+        assert!(!a.enabled(Focus::DeleteBackup));
+        let mut ui = simulator(&a);
+        ui.find("Бэкап не создан.").unwrap();
+        assert!(ui.find("Бэкап с ограничениями").is_err());
+        ui.click("Восстановить").unwrap();
+        ui.click("Снять бэкап").unwrap();
+        assert!(matches!(
+            ui.into_messages().next(),
+            Some(Message::Activate(Focus::TakeBackup))
+        ));
+    }
+}
+
+#[test]
 fn restore_shows_skipped_partitions_and_disables_actions_after_reboot() {
     let mut a = app();
     a.activate(Focus::Model(0));
@@ -525,12 +695,139 @@ fn restore_shows_skipped_partitions_and_disables_actions_after_reboot() {
 }
 
 #[test]
-fn log_keeps_the_last_records_including_multiline_messages() {
+fn journal_can_be_selected_by_mouse_and_copied_after_the_session() {
+    use iced::mouse::{Button, Event as Mouse};
+    use iced_test::futures::futures::{StreamExt, executor::block_on};
+    use iced_test::{runtime, selector};
+
     let mut a = app();
-    a.extend_logs((0..LOG_CAP + 1).map(|id| format!("строка {id}\nпродолжение")));
-    assert!(a.logs.starts_with("строка 1\n"));
-    assert!(
-        a.logs
-            .ends_with(&format!("строка {LOG_CAP}\nпродолжение\n"))
-    );
+    a.screen = Screen::Waiting;
+    let mut ui = simulator(&a);
+    ui.click("Копировать всё").unwrap();
+    assert!(ui.into_messages().next().is_none());
+
+    a.journal
+        .extend(["подключено".into(), "проверка".into()].into_iter());
+    let mut ui = simulator(&a);
+    let bounds = ui
+        .find(selector::id(crate::ui::JOURNAL_ID))
+        .unwrap()
+        .visible_bounds()
+        .unwrap();
+    ui.point_at((bounds.x + 1.0, bounds.y + 3.0));
+    ui.simulate([iced::Event::Mouse(Mouse::ButtonPressed(Button::Left))]);
+    let position = iced::Point::new(bounds.center_x(), bounds.y + 3.0);
+    ui.point_at(position);
+    ui.simulate([
+        iced::Event::Mouse(Mouse::CursorMoved { position }),
+        iced::Event::Mouse(Mouse::ButtonReleased(Button::Left)),
+    ]);
+    for message in ui.into_messages() {
+        let Message::Journal(action) = message else {
+            panic!()
+        };
+        a.journal.interact(action);
+    }
+    assert_eq!(a.journal.content().selection().unwrap(), "подключено");
+    let mut ui = simulator(&a);
+    ui.click("Копировать всё").unwrap();
+    assert!(matches!(ui.into_messages().next(), Some(Message::CopyLog)));
+    let mut effects = runtime::task::into_stream(a.journal.copy_all()).unwrap();
+    let Some(runtime::Action::Clipboard(runtime::clipboard::Action::Write { contents, .. })) =
+        block_on(effects.next())
+    else {
+        panic!("ожидалась запись в буфер обмена");
+    };
+    assert_eq!(contents, "подключено\nпроверка");
+    simulator(&a).find("Скопировано").unwrap();
+}
+
+#[test]
+fn journal_clipboard_shortcuts_support_russian_layout() {
+    use iced::advanced::{Clipboard, clipboard::Kind, renderer::Headless, widget::operation};
+    use iced::keyboard::{
+        Event as KeyEvent,
+        key::{Code, Physical},
+    };
+    use iced_test::{futures::futures::executor::block_on, runtime::UserInterface};
+    #[derive(Default)]
+    struct Capture(String);
+    impl Clipboard for Capture {
+        fn read(&self, _: Kind) -> Option<String> {
+            panic!("read-only")
+        }
+        fn write(&mut self, kind: Kind, contents: String) {
+            assert_eq!(kind, Kind::Standard);
+            self.0 = contents;
+        }
+    }
+    let mut a = app();
+    a.screen = Screen::Waiting;
+    a.journal
+        .extend(["начало".into(), "конец".into()].into_iter());
+    a.journal
+        .interact(iced::widget::text_editor::Action::SelectLine);
+    let mut renderer = block_on(<iced::Renderer as Headless>::new(
+        iced::Font::default(),
+        16.0.into(),
+        None,
+    ))
+    .unwrap();
+    let mut clipboard = Capture::default();
+    let mut messages = vec![];
+    let mut cache = Default::default();
+    for (i, modifier) in [Modifiers::COMMAND, Modifiers::CTRL]
+        .into_iter()
+        .enumerate()
+    {
+        let shortcut = |text: &str, code| {
+            let mut k = iced_test::simulator::press_key(Key::Character(text.into()), None);
+            if let iced::Event::Keyboard(KeyEvent::KeyPressed {
+                modifiers,
+                physical_key,
+                ..
+            }) = &mut k
+            {
+                *modifiers = modifier;
+                *physical_key = Physical::Code(code);
+            }
+            k
+        };
+        let mut ui = UserInterface::build(
+            crate::ui::view(&a),
+            (760., 560.).into(),
+            cache,
+            &mut renderer,
+        );
+        if i == 0 {
+            ui.operate(
+                &renderer,
+                &mut operation::focusable::focus(crate::ui::JOURNAL_ID.into()),
+            );
+        }
+        let (_, status) = ui.update(
+            &[shortcut("с", Code::KeyC), shortcut("ф", Code::KeyA)],
+            iced::mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut clipboard,
+            &mut messages,
+        );
+        assert!(status.iter().all(|s| *s == iced::event::Status::Captured));
+        assert_eq!(clipboard.0, "начало");
+        assert!(matches!(
+            messages.as_slice(),
+            [Message::Journal(
+                iced::widget::text_editor::Action::SelectAll
+            )]
+        ));
+        messages.clear();
+        clipboard.0.clear();
+        cache = ui.into_cache();
+        a.progress = Some(ActiveProgress {
+            label: "чтение".into(),
+            done: 1,
+            total: 10,
+        });
+        a.journal.extend(std::iter::once("обновление".into()));
+    }
 }

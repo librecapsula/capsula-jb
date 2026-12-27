@@ -5,7 +5,8 @@ mod app;
 mod logger;
 mod ui;
 
-use app::{App, Message};
+use app::{App, Message, Screen};
+use iced::widget::{operation, text_editor};
 use iced::{Size, Subscription, Task, keyboard, time, window};
 use jb_core::backend::Backend;
 use jb_core::model::Model;
@@ -18,10 +19,29 @@ pub fn run(for_model: fn(Model) -> Box<dyn Backend>) -> anyhow::Result<()> {
     let result = iced::application(
         move || App::new(for_model),
         move |app: &mut App, message| {
+            // The logger outlives sessions. Discard pending records from a
+            // cancelled wait before starting another model's worker.
+            if app.screen == Screen::ModelSelect {
+                rx.try_iter().for_each(drop);
+            }
             match message {
                 Message::Tick => {
                     app.poll_events();
-                    app.extend_logs(rx.try_iter());
+                    app.journal.extend(rx.try_iter());
+                }
+                Message::Journal(action) => {
+                    if app.can_copy_log() {
+                        let select_all = action == text_editor::Action::SelectAll;
+                        app.journal.interact(action);
+                        if select_all {
+                            return operation::focus(ui::JOURNAL_ID);
+                        }
+                    }
+                }
+                Message::CopyLog => {
+                    if app.can_copy_log() {
+                        return app.journal.copy_all();
+                    }
                 }
                 Message::Activate(focus) => app.activate(focus),
                 Message::Key(key, modifiers) => app.on_key(key, modifiers),
@@ -61,7 +81,7 @@ fn subscription(app: &App) -> Subscription<Message> {
     let close = window::close_requests().map(|_| Message::Close);
     // Session and logger are std channels. Don't wake the UI behind
     // the model picker or block the window loop on recv().
-    let tick = if app.session.is_some() {
+    let tick = if app.session.is_some() || app.journal.recently_copied() {
         time::every(Duration::from_millis(50)).map(|_| Message::Tick)
     } else {
         Subscription::none()

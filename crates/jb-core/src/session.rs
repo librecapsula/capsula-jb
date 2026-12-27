@@ -14,6 +14,8 @@ use crate::model::Model;
 use crate::progress::Progress;
 use crate::scenario::{self, BackupState, Params, WritePlan};
 use anyhow::{Result, bail};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
@@ -105,6 +107,8 @@ pub enum Event {
 pub struct Session {
     cmd: Sender<Command>,
     events: Receiver<Event>,
+    // Either the UI cancels or the worker starts connecting, never both.
+    waiting: Arc<AtomicBool>,
 }
 
 impl Session {
@@ -113,14 +117,23 @@ impl Session {
     pub fn spawn(backends: Vec<Box<dyn Backend>>, wait: Option<Duration>) -> Self {
         let (ev_tx, ev_rx) = channel::<Event>();
         let (cmd_tx, cmd_rx) = channel::<Command>();
+        let waiting = Arc::new(AtomicBool::new(true));
+        let worker_waiting = Arc::clone(&waiting);
         std::thread::Builder::new()
             .name("jb-session".into())
-            .spawn(move || worker(backends, wait, cmd_rx, ev_tx))
+            .spawn(move || worker(backends, wait, cmd_rx, ev_tx, &worker_waiting))
             .expect("не удалось запустить поток сессии");
         Session {
             cmd: cmd_tx,
             events: ev_rx,
+            waiting,
         }
+    }
+
+    /// Stop polling before the backend starts connecting. A stale UI action
+    /// must not abandon a device that is already being prepared.
+    pub fn cancel_wait(&self) -> bool {
+        self.waiting.swap(false, Ordering::SeqCst)
     }
 
     /// Queue a command; ignored if the worker is gone.
@@ -135,13 +148,20 @@ impl Session {
     }
 }
 
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.cancel_wait();
+    }
+}
+
 fn worker(
     backends: Vec<Box<dyn Backend>>,
     wait: Option<Duration>,
     commands: Receiver<Command>,
     events: Sender<Event>,
+    waiting: &AtomicBool,
 ) {
-    let mut backend = match wait_for_backend(backends, wait, &events) {
+    let mut backend = match wait_for_backend(backends, wait, &events, waiting) {
         Ok(b) => b,
         Err(e) => {
             let _ = events.send(Event::Finished(Err(e)));
@@ -202,10 +222,14 @@ fn wait_for_backend(
     mut backends: Vec<Box<dyn Backend>>,
     wait: Option<Duration>,
     events: &Sender<Event>,
+    waiting: &AtomicBool,
 ) -> Result<Box<dyn Backend>> {
     let mut start = Instant::now();
     let mut hint_shown = false;
     loop {
+        if !waiting.load(Ordering::SeqCst) {
+            bail!("прервано пользователем");
+        }
         let mut chosen: Option<usize> = None;
         for (i, b) in backends.iter().enumerate() {
             if b.present()? {
@@ -214,13 +238,17 @@ fn wait_for_backend(
             }
         }
         if let Some(i) = chosen {
+            // Cancellation may have won while present() was enumerating USB.
+            if !waiting.swap(false, Ordering::SeqCst) {
+                bail!("прервано пользователем");
+            }
             let mut b = backends.swap_remove(i);
             log::info!("платформа: {}", b.name());
             let progress = |ev: Progress| {
                 let _ = events.send(Event::Progress(ev));
             };
             let _ = events.send(Event::Connecting);
-            match b.connect(wait, &progress) {
+            let error = match b.connect(wait, &progress) {
                 Ok(identity) => {
                     let _ = events.send(Event::DeviceConnected {
                         identity: identity.clone(),
@@ -228,10 +256,15 @@ fn wait_for_backend(
                     let _ = events.send(Event::BackupState(b.platform().backup_state()));
                     return Ok(b);
                 }
-                Err(ConnectError::Attention { notice }) => {
+                Err(error) => error,
+            };
+            // The UI can return to waiting as soon as it answers the prompt.
+            waiting.store(true, Ordering::SeqCst);
+            match error {
+                ConnectError::Attention { notice } => {
                     ask_user(events, |reply| Event::AttentionRequested { notice, reply })
                 }
-                Err(ConnectError::Fatal(e)) => {
+                ConnectError::Fatal(e) => {
                     let why = format!("{e:#}");
                     log::error!("подключение не удалось: {why}");
                     ask_user(events, |reply| Event::ConnectFailed { why, reply })
@@ -425,6 +458,32 @@ mod tests {
         fn platform(&mut self) -> &mut dyn crate::scenario::Platform {
             self
         }
+    }
+
+    #[test]
+    fn cancelling_an_indefinite_wait_stops_the_worker() {
+        let mut backend = FakeBackend::online();
+        backend.present_after = u32::MAX;
+        let session = Session::spawn(vec![Box::new(backend)], None);
+        let next = || session.events().recv_timeout(Duration::from_secs(2));
+        assert!(matches!(next(), Ok(Event::WaitingForDevice { .. })));
+        assert!(session.cancel_wait());
+        assert!(matches!(next(), Ok(Event::Finished(Err(_)))));
+        assert!(matches!(
+            next(),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        ));
+    }
+
+    #[test]
+    fn cancellation_cannot_abandon_a_connecting_device() {
+        let session = Session::spawn(vec![Box::new(FakeBackend::online())], None);
+        assert!(matches!(session.events().recv(), Ok(Event::Connecting)));
+        assert!(!session.cancel_wait());
+        assert!(matches!(
+            session.events().recv(),
+            Ok(Event::DeviceConnected { .. })
+        ));
     }
 
     #[test]

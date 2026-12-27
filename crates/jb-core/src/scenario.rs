@@ -47,14 +47,17 @@ impl Default for Params {
 #[derive(Debug, Clone)]
 pub enum BackupState {
     None,
+    /// An unfinished capture is a checkpoint, not a published backup.
+    Incomplete {
+        resumable: bool,
+    },
     /// A capture that opened and passed the checksum verification —
     /// usable as the patch base and for restore.
     Verified {
         dir: PathBuf,
     },
-    /// A capture exists but cannot serve as a base: taken with caveats
-    /// (the first-generation 0xCC mask, amlogic bad blocks) or failed
-    /// verification. `why` carries the reasons for the UI.
+    /// A published partial capture cannot serve as a base, but may
+    /// still contain intact partitions for restore.
     Unusable {
         dir: PathBuf,
         why: Vec<String>,

@@ -39,6 +39,7 @@ use amlogic::{AmlogicSession, Transport, fdt, nand};
 use anyhow::{Context, bail, ensure};
 use jb_core::backup_store::{BackupStore, CaptureDirectory, file_sha256, safe_capture_name};
 use jb_core::progress::{Progress, ProgressFn};
+use jb_core::scenario::BackupState;
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -466,15 +467,44 @@ pub enum OpenedCapture {
     Done(BackupReport),
 }
 
-/// Read-only peek at `backup/<deviceid>/` for a UI: the manifest
-/// status, WITHOUT any verification or directory creation. None = no
-/// capture directory (or an unreadable manifest — the same "nothing to
-/// show" for an idle screen; the real open path reports the details).
+fn peek_manifest(dir: &Path) -> Option<Manifest> {
+    serde_json::from_slice(&std::fs::read(dir.join("manifest.json")).ok()?).ok()
+}
+
+/// Read the checkpoint status without creating or verifying a capture.
 pub fn peek_status(parent: &Path, deviceid: &str) -> Option<(PathBuf, Status)> {
     let dir = parent.join(deviceid);
-    let m: Manifest =
-        serde_json::from_slice(&std::fs::read(dir.join("manifest.json")).ok()?).ok()?;
-    Some((dir, m.status))
+    let status = peek_manifest(&dir)?.status;
+    Some((dir, status))
+}
+
+/// A checkpoint alone cannot be restored. Check the published inventory
+/// here and leave expensive checksum verification to the operation itself.
+pub(crate) fn peek_backup_state(parent: &Path, deviceid: &str) -> BackupState {
+    let dir = parent.join(deviceid);
+    let Some(m) = peek_manifest(&dir) else {
+        return BackupState::None;
+    };
+    if matches!(m.status, Status::Running | Status::Failed) {
+        return BackupState::Incomplete {
+            resumable: m.status == Status::Running,
+        };
+    }
+    let Some(entry) = jb_core::backup_catalog::read(&dir) else {
+        return BackupState::None;
+    };
+    if check_catalog(&m, &entry).is_err() {
+        return BackupState::None;
+    }
+    if m.status == Status::Complete {
+        BackupState::Verified { dir }
+    } else {
+        let mut why = entry.manifest.notes;
+        if why.is_empty() {
+            why.push("захват снят с оговорками".into());
+        }
+        BackupState::Unusable { dir, why }
+    }
 }
 
 /// The v2 role of a non-partition capture file.
@@ -585,6 +615,16 @@ fn publish_v2_after_verify(
     Ok(Some(catalog::publish(path, manifest)?))
 }
 
+fn start_capture(parent: &Path, id: &str, env_raw: &[u8]) -> anyhow::Result<OpenedCapture> {
+    let dir = CaptureDirectory::create_with_name(parent, id)?;
+    let mut m = fresh_manifest();
+    let text = environment_text(env_raw)?;
+    bytes(&dir, &mut m, "env-export.bin", env_raw)?;
+    bytes(&dir, &mut m, "env.txt", text.as_bytes())?;
+    save_manifest(&dir, &m)?;
+    Ok(OpenedCapture::Run(dir.path().into()))
+}
+
 /// Open (or create) the backup directory by deviceid — the per-model
 /// v2 layout is the caller's business (`backup/capsule-mini/<id>/`).
 /// The environment is read from the device exactly once per run (the
@@ -598,19 +638,13 @@ fn publish_v2_after_verify(
 ///   continuing someone else's capture is not allowed);
 /// - an old-format capture (plain `<partition>.bin` names, the raw
 ///   NAND dump) — refused: no migration, the backup is re-taken;
-/// - `Failed` or an unreadable manifest — refusal, sort it out
-///   manually.
+/// - `Failed` — preserve this device's unpublished attempt separately
+///   and start fresh. Never resume it or move a published backup.
 pub fn open_or_start(parent: &Path, env_raw: &[u8]) -> anyhow::Result<OpenedCapture> {
     let id = device_id(env_raw)?;
     let dir_path = parent.join(&id);
     if !dir_path.exists() {
-        let dir = CaptureDirectory::create_with_name(parent, &id)?;
-        let mut m = fresh_manifest();
-        let text = environment_text(env_raw)?.to_string();
-        bytes(&dir, &mut m, "env-export.bin", env_raw)?;
-        bytes(&dir, &mut m, "env.txt", text.as_bytes())?;
-        save_manifest(&dir, &m)?;
-        return Ok(OpenedCapture::Run(dir.path().into()));
+        return start_capture(parent, &id, env_raw);
     }
     // a pre-v2 capture (files named <partition>.bin / the raw NAND
     // dump): not migrated — the backup is simpler to re-take
@@ -647,8 +681,17 @@ pub fn open_or_start(parent: &Path, env_raw: &[u8]) -> anyhow::Result<OpenedCapt
         m.profile,
         m.schema
     );
+    if matches!(m.status, Status::Failed | Status::Running) {
+        ensure!(
+            !dir_path
+                .join(jb_core::backup_catalog::MANIFEST)
+                .try_exists()?,
+            "в каталоге {} есть backup.json, но захват не завершён. Проверьте файлы вручную",
+            dir_path.display()
+        );
+    }
     match m.status {
-        Status::Complete | Status::Warnings => {
+        Status::Complete | Status::Warnings | Status::Failed => {
             let key = dir_path
                 .file_name()
                 .and_then(|k| k.to_str())
@@ -667,6 +710,19 @@ pub fn open_or_start(parent: &Path, env_raw: &[u8]) -> anyhow::Result<OpenedCapt
                  использовать чужой захват нельзя",
                 dir_path.display()
             );
+            if m.status == Status::Failed {
+                ensure!(
+                    m.schema == SCHEMA,
+                    "сохраните каталог старого захвата отдельно"
+                );
+                let failed = CaptureDirectory::open(&dir_path)?;
+                let archive = CaptureDirectory::create(parent, "failed")?;
+                let saved = archive.path().join(&id);
+                std::fs::rename(failed.path(), &saved)
+                    .context("не удалось сохранить файлы неудачной попытки")?;
+                log::info!("файлы неудачной попытки сохранены в {}", saved.display());
+                return start_capture(parent, &id, env_raw);
+            }
             let report = verify(&dir_path)?;
             // a capture finished by an older build has no v2 manifest
             // yet — publish it from the verified manifest (instant)
@@ -674,12 +730,6 @@ pub fn open_or_start(parent: &Path, env_raw: &[u8]) -> anyhow::Result<OpenedCapt
                 .context("проверка или публикация backup.json")?;
             Ok(OpenedCapture::Done(report))
         }
-        Status::Failed => bail!(
-            "прошлый захват в {} завершился ошибкой ({}) — разберитесь и \
-             переместите каталог, чтобы начать заново",
-            dir_path.display(),
-            m.error.as_deref().unwrap_or("без описания")
-        ),
         Status::Running => {
             ensure!(
                 m.schema == SCHEMA,
@@ -1900,7 +1950,7 @@ mod tests {
             self.calls.borrow_mut().push(format!(
                 "part:{part_off:#x}:{part_phys_len:#x}:{logical_start:#x}:{logical_len:#x}"
             ));
-            anyhow::ensure!(!self.fail, "USB disconnected");
+            anyhow::ensure!(!self.fail, "device rejected the command: failed:");
             let n = (logical_len as usize).min(self.chunk);
             write_zeros(out, n)?;
             Ok(n)
@@ -1953,6 +2003,76 @@ mod tests {
                 Err(error)
             }
         }
+    }
+
+    #[test]
+    fn incomplete_capture_resumes_or_preserves_failed_attempt_before_retry() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path();
+        let id = "0306629AC6F0EF55";
+        let env = test_env(id);
+        let OpenedCapture::Run(dir) = open_or_start(parent, &env).unwrap() else {
+            panic!("new capture expected");
+        };
+        let mut dev = Fake::new(bbt_raw_with(SIX_BAD));
+        dev.chunk = 4096;
+        assert!(matches!(
+            run_pass(&mut dev, &dir).unwrap(),
+            Pass::Interrupted(_)
+        ));
+        assert!(matches!(
+            peek_backup_state(parent, id),
+            BackupState::Incomplete { resumable: true }
+        ));
+        let partial = format!("{}.partial", image_file("bootloader"));
+        assert!(matches!(open_or_start(parent, &env).unwrap(), OpenedCapture::Run(p) if p == dir));
+        assert_eq!(std::fs::metadata(dir.join(&partial)).unwrap().len(), 4096);
+
+        dev.fail = true;
+        let err = run_pass(&mut dev, &dir).unwrap_err();
+        assert!(
+            err.to_string().contains("bootloader: чтение прервано"),
+            "{err:#}"
+        );
+        assert!(matches!(
+            peek_backup_state(parent, id),
+            BackupState::Incomplete { resumable: false }
+        ));
+        assert!(!dir.join("backup.json").exists());
+        assert!(verify(&dir).is_err());
+        let failed = std::fs::read(dir.join("manifest.json")).unwrap();
+        assert!(matches!(open_or_start(parent, &env).unwrap(), OpenedCapture::Run(p) if p == dir));
+        assert!(!dir.join(&partial).exists());
+        assert_eq!(
+            peek_status(parent, id),
+            Some((dir.clone(), Status::Running))
+        );
+        let saved = std::fs::read_dir(parent)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p != &dir)
+            .unwrap()
+            .join(id);
+        assert_eq!(std::fs::read(saved.join("manifest.json")).unwrap(), failed);
+        assert_eq!(std::fs::metadata(saved.join(partial)).unwrap().len(), 4096);
+    }
+
+    #[test]
+    fn incomplete_capture_never_moves_a_conflicting_published_backup() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path();
+        let id = "0306629AC6F0EF55";
+        let env = test_env(id);
+        let OpenedCapture::Run(dir) = open_or_start(parent, &env).unwrap() else {
+            panic!("new capture expected");
+        };
+        let mut dev = Fake::new(bbt_raw_with(SIX_BAD));
+        dev.fail = true;
+        run_pass(&mut dev, &dir).unwrap_err();
+        std::fs::write(dir.join("backup.json"), b"reserved").unwrap();
+        assert!(open_or_start(parent, &env).is_err());
+        assert_eq!(std::fs::read(dir.join("backup.json")).unwrap(), b"reserved");
+        assert_eq!(peek_status(parent, id), Some((dir, Status::Failed)));
     }
 
     #[test]
@@ -2009,7 +2129,12 @@ mod tests {
         // verify re-derives the physical layout/BBT and checks all sums.
         let verified = verify(&report.path).unwrap();
         assert_eq!(verified.status, Status::Complete);
+        let id = device_id(&env_raw).unwrap();
+        assert!(matches!(peek_backup_state(&parent, &id), BackupState::None));
         let mut entry = publish_v2_after_verify(&dir, &m).unwrap().unwrap();
+        assert!(
+            matches!(peek_backup_state(&parent, &id), BackupState::Verified { dir: p } if p == dir)
+        );
         check_catalog(&m, &entry).unwrap();
         let image = entry.manifest.images.pop().unwrap();
         assert!(check_catalog(&m, &entry).is_err());
@@ -2502,7 +2627,7 @@ mod tests {
     }
 
     #[test]
-    fn open_or_start_refuses_tampered_and_failed_directories() {
+    fn open_or_start_refuses_foreign_running_and_failed_directories() {
         let parent = tmpdir("openstart");
         let env_raw = test_env("0394A722CE668914");
         let dir = match open_or_start(&parent, &env_raw).unwrap() {
@@ -2524,7 +2649,7 @@ mod tests {
         assert!(
             open_or_start(&parent, &other).is_err() || open_or_start(&parent, &env_raw).is_err()
         );
-        // a Failed manifest is not continued
+        // A failed attempt belonging to another device must not be moved.
         m.status = Status::Failed;
         m.error = Some("test".into());
         std::fs::write(&mp, serde_json::to_vec_pretty(&m).unwrap()).unwrap();

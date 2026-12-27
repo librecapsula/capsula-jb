@@ -10,6 +10,12 @@ use crate::session::Identity;
 use anyhow::Result;
 use std::time::Duration;
 
+/// An operation ended without a usable device. The GUI can start a new
+/// connection, but must not replay a command that might have written data.
+#[derive(Debug, thiserror::Error)]
+#[error("устройство не подключено. Подключите колонку и повторите операцию")]
+pub struct DeviceDisconnected;
+
 /// The typed failure of a [`Backend::connect`]. [`ConnectError::Attention`]
 /// is not an error: the platform needs the user's explicit consent for a
 /// degraded flow (rockchip: the full backup is impossible — the first

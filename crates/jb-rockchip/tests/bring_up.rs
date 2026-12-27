@@ -288,6 +288,27 @@ fn run(
     )
 }
 
+#[test]
+fn disconnect_during_preparation_allows_return_to_model_selection() {
+    let mut bus = FakeBus::new(vec![None, Some(DeviceMode::Loader)], REGULAR_SERIAL);
+    let result = bring_up(
+        &mut bus,
+        &Config::embedded(),
+        &synth_loader(),
+        None,
+        Goal::StockLoader,
+        &|p| {
+            let Progress::WaitingForDevice { hint, wait } = p else {
+                panic!("unexpected progress after disconnect");
+            };
+            assert!(!hint.is_empty());
+            assert!(wait.cancel());
+        },
+    );
+    assert!(matches!(result, Err(BringUpError::Cancelled)));
+    assert_eq!(bus.serial_reads, 0);
+}
+
 /// A full regular run: 330d → serial → MaskROM → download → usbplug →
 /// signatures.
 
