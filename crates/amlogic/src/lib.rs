@@ -43,6 +43,7 @@ pub mod checksum;
 pub mod error;
 pub mod fdt;
 pub mod mock;
+pub mod monitor;
 pub mod nand;
 pub mod session;
 pub mod soc;

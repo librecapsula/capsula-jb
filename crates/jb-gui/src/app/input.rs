@@ -119,7 +119,7 @@ impl App {
     }
 
     pub fn request_quit(&mut self) {
-        if self.busy != Busy::None {
+        if !matches!(self.busy, Busy::None | Busy::WaitingForAdb) {
             self.notice = Some("Идёт операция. Дождитесь завершения перед выходом.".into());
             return;
         }
@@ -194,6 +194,12 @@ impl App {
         let Some(prompt) = self.confirm.take() else {
             return;
         };
+        if matches!(prompt, Confirm::FlashSuccess { .. }) {
+            if decision == Decision::Proceed {
+                self.request_quit();
+            }
+            return;
+        }
         let Confirm::DeleteBackup { dir } = prompt else {
             if matches!(prompt, Confirm::Write { .. }) && decision == Decision::Proceed {
                 self.write_confirmed = true;

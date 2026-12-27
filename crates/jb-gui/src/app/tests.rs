@@ -89,6 +89,9 @@ impl jb_core::scenario::Platform for FakeBackend {
     fn finish(&mut self, _p: jb_core::progress::ProgressFn) -> anyhow::Result<()> {
         Ok(())
     }
+    fn wait_for_adb(&self, _: Duration) -> anyhow::Result<()> {
+        Ok(())
+    }
     fn report_backup(&self, _p: &Prepared) {}
 }
 
@@ -426,7 +429,84 @@ fn flash_sends_jailbreak_and_confirm_modal_proceeds() {
     a.on_session_event(Event::Progress(Progress::DeviceFound));
     pump(&mut a, |a| a.busy == Busy::None);
     assert!(a.error.is_none());
-    assert!(a.done); // jailbreak finished -> rebooted state
+    assert!(a.done);
+    assert!(matches!(
+        a.confirm,
+        Some(Confirm::FlashSuccess {
+            adb_confirmed: false
+        })
+    ));
+    simulator(&a)
+        .find("Колонка перезагружается. Проверка ADB отключена.")
+        .unwrap();
+    key(&mut a, Named::Escape);
+    assert!(!a.quit && a.confirm.is_none());
+    assert!(!a.enabled(Focus::Flash));
+}
+
+#[test]
+fn success_waits_for_adb_then_offers_exit_or_journal() {
+    for (label, quit) in [("К журналу", false), ("Закрыть программу", true)]
+    {
+        let mut a = app();
+        a.activate(Focus::Model(0));
+        pump(&mut a, |a| a.backup == BackupSnapshot::None);
+        a.journal.extend(std::iter::once("запись журнала".into()));
+        a.activate(Focus::Flash);
+        pump(&mut a, |a| matches!(a.confirm, Some(Confirm::Write { .. })));
+        a.activate(Focus::ModalOk);
+        pump(&mut a, |a| a.busy == Busy::WaitingForAdb);
+        assert!(!a.done && a.confirm.is_none());
+        simulator(&a)
+            .find("Ждём стабильного подключения ADB…")
+            .unwrap();
+        pump(&mut a, |a| a.done);
+        a.poll_events(); // the trailing backup state must not steal focus
+        assert_eq!(a.focus, Focus::ModalOk);
+        assert!(!a.quit && !a.can_copy_log());
+        assert!(matches!(
+            a.confirm,
+            Some(Confirm::FlashSuccess {
+                adb_confirmed: true
+            })
+        ));
+        let mut ui = simulator(&a);
+        ui.find("Прошивка успешно завершена").unwrap();
+        ui.click(label).unwrap();
+        let Some(Message::Activate(focus)) = ui.into_messages().next() else {
+            panic!("нет реакции на {label}")
+        };
+        a.activate(focus);
+        assert_eq!(a.quit, quit);
+        assert!(a.confirm.is_none() && a.done);
+        assert!(!a.enabled(Focus::Flash));
+        if !quit {
+            assert!(a.can_copy_log());
+        }
+    }
+}
+
+#[test]
+fn backup_and_failed_adb_check_never_offer_flash_success() {
+    let mut a = app();
+    a.activate(Focus::Model(0));
+    pump(&mut a, |a| a.backup == BackupSnapshot::None);
+    a.activate(Focus::TakeBackup);
+    pump(&mut a, |a| a.busy == Busy::None);
+    assert!(a.confirm.is_none() && !a.done);
+    a.busy = Busy::Jailbreak;
+    a.on_session_event(Event::Progress(Progress::WaitingForAdb));
+    a.on_session_event(Event::Finished(Err(anyhow::anyhow!("таймаут ADB"))));
+    assert!(a.confirm.is_none() && !a.done && a.error.is_some());
+    assert!(!a.enabled(Focus::Flash));
+}
+
+#[test]
+fn closing_is_safe_during_the_final_passive_usb_poll() {
+    let mut a = app();
+    a.busy = Busy::WaitingForAdb;
+    a.request_quit();
+    assert!(a.quit);
 }
 
 #[test]
@@ -690,6 +770,7 @@ fn restore_shows_skipped_partitions_and_disables_actions_after_reboot() {
     a.activate(Focus::ModalOk);
     pump(&mut a, |a| a.busy == Busy::None);
     assert!(a.done);
+    assert!(a.confirm.is_none());
     assert!(!a.enabled(Focus::Flash));
     assert!(!a.enabled(Focus::DeleteBackup));
 }

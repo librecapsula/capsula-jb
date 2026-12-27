@@ -7,14 +7,17 @@
 //! device already connected. The same skeleton also runs the
 //! backup-only flow.
 //!
-//! Nothing is verified after the write on any platform (the write is
-//! the last touching of the device), matching the established
-//! rockchip flow.
+//! Only a flash that includes adbd requires a stable USB gadget after
+//! reboot. A restored stock image may have no ADB service.
 
 use crate::overlay::{self, OverlayFile};
 use crate::progress::ProgressFn;
 use anyhow::{Result, bail};
 use std::path::PathBuf;
+use std::time::Duration;
+
+/// Stock firmware can briefly enumerate before the gadget disappears.
+pub const ADB_STABLE: Duration = Duration::from_secs(10);
 
 /// Run modifiers, straight from the CLI flags / the GUI settings.
 #[derive(Debug, Clone, Copy)]
@@ -166,8 +169,11 @@ pub trait Platform {
     /// the confirmation. The platform owns read-back verification.
     fn write_restore(&mut self, items: &[RestoreItem], progress: ProgressFn) -> Result<()>;
 
-    /// Reboot the device and print the platform's final instructions.
+    /// Reboot the device after a flash or a restore.
     fn finish(&mut self, progress: ProgressFn) -> Result<()>;
+
+    /// Wait for the rebooted speaker's ADB gadget on USB.
+    fn wait_for_adb(&self, stable: Duration) -> Result<()>;
 
     /// The backup-only flow's result line (platform wording: what was
     /// captured, where, and the caveats).
@@ -214,6 +220,13 @@ pub fn jailbreak(
     platform.build_data_image(base, &out, size, &files, progress)?;
     platform.write_data_image(&out, progress)?;
     platform.finish(progress)?;
+    if params.adbd {
+        progress(crate::progress::Progress::WaitingForAdb);
+        platform.wait_for_adb(ADB_STABLE)?;
+        log::info!("прошивка завершена, ADB-гаджет стабильно виден по USB");
+    } else {
+        log::info!("прошивка завершена без проверки ADB");
+    }
     Ok(())
 }
 
@@ -256,6 +269,7 @@ pub fn restore(platform: &mut dyn Platform, confirm: Confirm, progress: Progress
     confirm(&plan)?;
     platform.write_restore(&items, progress)?;
     platform.finish(progress)?;
+    log::info!("восстановление завершено");
     Ok(())
 }
 
@@ -399,6 +413,12 @@ mod tests {
             Ok(())
         }
 
+        fn wait_for_adb(&self, stable: Duration) -> Result<()> {
+            assert_eq!(stable, Duration::from_secs(10));
+            self.mark("adb");
+            Ok(())
+        }
+
         fn report_backup(&self, _prepared: &Prepared) {
             self.mark("report");
         }
@@ -426,9 +446,26 @@ mod tests {
         .unwrap();
         assert_eq!(
             *p.calls.borrow(),
-            vec!["prepare", "data_size", "build", "write", "finish"]
+            vec!["prepare", "data_size", "build", "write", "finish", "adb"]
         );
         assert_eq!(p.got_base.borrow().as_deref(), Some(base.as_path()));
+    }
+
+    #[test]
+    fn flash_without_adbd_reboots_without_waiting_for_a_gadget() {
+        let mut p = MockPlatform::new(None);
+        let params = Params {
+            adbd: false,
+            ..Params::default()
+        };
+        jailbreak(&mut p, &params, &|_| Ok(()), &|ev| {
+            assert!(!matches!(ev, Progress::WaitingForAdb));
+        })
+        .unwrap();
+        assert_eq!(
+            *p.calls.borrow(),
+            ["prepare", "data_size", "build", "write", "finish"]
+        );
     }
 
     #[test]
@@ -439,7 +476,7 @@ mod tests {
         assert!(p.got_base.borrow().is_none());
         assert_eq!(
             *p.calls.borrow(),
-            vec!["prepare", "data_size", "build", "write", "finish"]
+            vec!["prepare", "data_size", "build", "write", "finish", "adb"]
         );
 
         // a base exists but --no-backup drops it

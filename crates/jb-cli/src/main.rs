@@ -376,12 +376,13 @@ fn ask_yes(what: &str, not_done: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Live log of USB events from both vendors: the rockchip monitor
-/// (2207:*) plus tracking the appearance/disappearance of 1b8e:c003.
+/// The ADB VID/PID alone is ambiguous. Show serials so different
+/// Android devices can be distinguished in the log.
 fn monitor_bus() -> anyhow::Result<()> {
-    log::info!("Монитор USB (2207:* rockchip, 1b8e:c003 amlogic), Ctrl-C — выход.");
+    log::info!("Монитор USB (2207:* rockchip, 1b8e:c003 amlogic, 18d1:4e26 ADB), Ctrl-C — выход.");
     let mut m = rockusb::DeviceMonitor::new();
     let mut amlogic_on_bus = ::amlogic::present().unwrap_or(false);
+    let mut adb = ::amlogic::monitor::adb_gadgets().unwrap_or_default();
     m.poll()?;
     if let Some(best) = rockusb::transport::DeviceMode::best(m.modes()) {
         log::info!("сейчас на шине: 2207:{:04x} ({})", best.pid(), best.label());
@@ -389,9 +390,10 @@ fn monitor_bus() -> anyhow::Result<()> {
     if amlogic_on_bus {
         log::info!("сейчас на шине: 1b8e:c003 (amlogic download)");
     }
+    for (_, serial) in &adb {
+        log::info!("сейчас на шине: 18d1:4e26 (ADB, {serial})");
+    }
     loop {
-        // 2207:* events are logged by rockusb::DeviceMonitor itself (usb:
-        // appeared/gone); here we only watch the amlogic gadget.
         m.poll()?;
         let now = ::amlogic::present().unwrap_or(amlogic_on_bus);
         if now != amlogic_on_bus {
@@ -401,6 +403,15 @@ fn monitor_bus() -> anyhow::Result<()> {
                 log::info!("пропал   1b8e:c003 (amlogic download)");
             }
             amlogic_on_bus = now;
+        }
+        if let Ok(current) = ::amlogic::monitor::adb_gadgets() {
+            for (_, serial) in current.iter().filter(|d| !adb.contains(d)) {
+                log::info!("появился 18d1:4e26 (ADB, {serial})");
+            }
+            for (_, serial) in adb.iter().filter(|d| !current.contains(d)) {
+                log::info!("пропал   18d1:4e26 (ADB, {serial})");
+            }
+            adb = current;
         }
         std::thread::sleep(rockusb::monitor::POLL_INTERVAL);
     }

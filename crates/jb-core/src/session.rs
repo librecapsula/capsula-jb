@@ -421,6 +421,11 @@ mod tests {
             Ok(())
         }
 
+        fn wait_for_adb(&self, _: Duration) -> Result<()> {
+            self.calls.borrow_mut().push("adb");
+            Ok(())
+        }
+
         fn report_backup(&self, _prepared: &Prepared) {}
     }
 
@@ -738,6 +743,9 @@ mod tests {
                 unreachable!()
             }
             fn finish(&mut self, _p: crate::progress::ProgressFn) -> Result<()> {
+                unreachable!()
+            }
+            fn wait_for_adb(&self, _: Duration) -> Result<()> {
                 unreachable!()
             }
             fn report_backup(&self, _p: &Prepared) {}

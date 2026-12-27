@@ -50,6 +50,7 @@ fn both_themes_keep_status_and_action_text_legible() {
         check(LOG_TEXT, LOG_BACKGROUND);
         check(ON_ACCENT, BLUE);
         check(ON_ACCENT, DANGER);
+        check(ON_ACCENT, SUCCESS);
         check(ON_ACCENT, MUTED);
     }
 }

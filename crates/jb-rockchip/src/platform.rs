@@ -27,10 +27,6 @@ use rockusb::loader::RESET_SUBCODE_NORMAL;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// The gadget must stay on the bus this long to be considered alive:
-/// the stock firmware blinks 0006 for under a second.
-const GADGET_STABLE: Duration = Duration::from_secs(10);
-
 /// Only classify a USB failure as a disconnect when the speaker is gone.
 /// A refused command or a failed file read still needs its own diagnostic.
 fn device_error(error: rockusb::Error) -> anyhow::Error {
@@ -442,7 +438,16 @@ impl Platform for Rockchip {
         let dev = self.device.as_mut().context(DeviceDisconnected)?;
         log::info!("перезагружаю колонку...");
         let _ = dev.session.reset(RESET_SUBCODE_NORMAL);
-        wait_for_adb_gadget(self.wait)
+        Ok(())
+    }
+
+    fn wait_for_adb(&self, stable: Duration) -> Result<()> {
+        log::info!(
+            "жду ADB-гаджет 2207:0006 на USB в течение {} с подряд",
+            stable.as_secs()
+        );
+        rockusb::monitor::wait_gadget_stable(stable, self.wait)
+            .context("ADB-гаджет не поднялся (или мигнул и пропал) — проверьте загрузку колонки")
     }
 
     fn report_backup(&self, prepared: &Prepared) {
@@ -820,19 +825,6 @@ fn image_base(dir: &Path) -> Result<Option<PathBuf>> {
             .context("в бэкапе нет раздела userdata")?
             .0,
     ))
-}
-
-/// The shared tail of the flow: reboot the device and wait for the ADB
-/// gadget to come up and stay.
-fn wait_for_adb_gadget(wait: Option<Duration>) -> Result<()> {
-    log::info!(
-        "жду ADB-гаджет (2207:0006; должен продержаться {} с)...",
-        GADGET_STABLE.as_secs()
-    );
-    rockusb::monitor::wait_gadget_stable(GADGET_STABLE, wait)
-        .context("ADB-гаджет не поднялся (или мигнул и пропал) — проверьте загрузку колонки")?;
-    log::info!("готово: ADB поднят — adb shell даёт root без авторизации");
-    Ok(())
 }
 
 #[cfg(test)]

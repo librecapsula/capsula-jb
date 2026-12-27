@@ -9,7 +9,8 @@ pub(super) fn view(app: &App) -> View<'_> {
         Busy::Backup => "Снимаем бэкап…",
         Busy::Jailbreak => "Выполняем прошивку…",
         Busy::Restore => "Восстанавливаем…",
-        Busy::None if app.done => "Готово. Колонка перезагружается.",
+        Busy::WaitingForAdb => "Ждём стабильного подключения ADB…",
+        Busy::None if app.done => "Готово",
         Busy::None if app.session.is_none() => "Сессия завершена",
         Busy::None => "Подключено",
     };

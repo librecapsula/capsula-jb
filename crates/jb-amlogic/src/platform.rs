@@ -626,6 +626,7 @@ impl Platform for Amlogic {
         // and wait for the board to leave the bus
         log::info!("перезагружаю колонку...");
         let _ = s.bulk_cmd("reset");
+        drop(s);
         let start = Instant::now();
         while amlogic::present().unwrap_or(false) {
             if start.elapsed() >= REBOOT_WAIT {
@@ -637,12 +638,18 @@ impl Platform for Amlogic {
             }
             std::thread::sleep(POLL_INTERVAL);
         }
-        log::info!(
-            "готово: data прошит оверлеем adbd. Дождитесь загрузки колонки и \
-             проверьте `adb devices` (PID живого Linux-гаджета amlogic-мин \
-             инструмент не знает — следим только за 1b8e:c003)."
-        );
         Ok(())
+    }
+
+    fn wait_for_adb(&self, stable: Duration) -> Result<()> {
+        let id = capture::device_id(self.env_raw.as_deref().context("нет окружения колонки")?)?;
+        log::info!(
+            "жду ADB-гаджет 18d1:4e26 колонки {id} на USB в течение {} с подряд",
+            stable.as_secs()
+        );
+        amlogic::monitor::wait_gadget_stable(&id, stable, self.wait).with_context(|| {
+            format!("после записи не удалось подтвердить стабильное подключение ADB колонки {id}. Проверьте загрузку колонки и USB-кабель")
+        })
     }
 
     fn report_backup(&self, prepared: &Prepared) {

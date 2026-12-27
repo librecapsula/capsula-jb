@@ -1,4 +1,4 @@
-use super::{BLUE, BOLD, DANGER, MUTED, View, action, panel};
+use super::{BLUE, BOLD, DANGER, MUTED, SUCCESS, View, action, panel};
 use crate::app::{App, Confirm, Focus};
 use iced::Fill;
 use iced::widget::{column, container, row, scrollable, text};
@@ -6,6 +6,16 @@ use jb_core::format::humansize;
 
 pub(super) fn view<'a>(app: &App, prompt: &'a Confirm) -> View<'a> {
     let (title, body, accept, accent) = match prompt {
+        Confirm::FlashSuccess { adb_confirmed } => (
+            "Прошивка успешно завершена",
+            column![text(if *adb_confirmed {
+                "Колонка перезагрузилась. Подключение ADB по USB стабильно."
+            } else {
+                "Колонка перезагружается. Проверка ADB отключена."
+            })],
+            "Закрыть программу",
+            SUCCESS,
+        ),
         Confirm::Write { plan, .. } => {
             let mut body = column![
                 text(format!("{} · {}", plan.partition, humansize(plan.size))).font(BOLD),
@@ -54,11 +64,16 @@ pub(super) fn view<'a>(app: &App, prompt: &'a Confirm) -> View<'a> {
             BLUE,
         ),
     };
+    let cancel = if matches!(prompt, Confirm::FlashSuccess { .. }) {
+        "К журналу"
+    } else {
+        "Отмена"
+    };
     let dialog = column![
         text(title).font(BOLD).size(23),
         container(scrollable(body).spacing(6)).max_height(310),
         row![
-            action(app, Focus::ModalCancel, "Отмена", MUTED),
+            action(app, Focus::ModalCancel, cancel, MUTED),
             action(app, Focus::ModalOk, accept, accent),
         ]
         .spacing(12),

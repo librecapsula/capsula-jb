@@ -47,6 +47,8 @@ pub enum Progress {
         wait: DeviceWait,
     },
     DeviceFound,
+    /// All writes and the reboot command are complete. Only USB polling remains.
+    WaitingForAdb,
     /// A human-readable progress line.
     Step(String),
     PartitionStart {

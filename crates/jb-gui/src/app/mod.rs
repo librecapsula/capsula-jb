@@ -35,6 +35,8 @@ pub enum Screen {
 pub enum Busy {
     None,
     Jailbreak,
+    /// Writing is over. We can safely exit during this read-only check.
+    WaitingForAdb,
     Backup,
     Restore,
 }
@@ -94,6 +96,8 @@ pub enum Confirm {
     },
     /// Local: delete the backup directory.
     DeleteBackup { dir: PathBuf },
+    /// Local: offer to exit or inspect the journal after flashing.
+    FlashSuccess { adb_confirmed: bool },
 }
 
 impl Confirm {
@@ -106,7 +110,7 @@ impl Confirm {
             | Confirm::Reconnect { reply, .. } => {
                 let _ = reply.send(decision);
             }
-            Confirm::DeleteBackup { .. } => {}
+            Confirm::DeleteBackup { .. } | Confirm::FlashSuccess { .. } => {}
         }
     }
 }
@@ -131,8 +135,7 @@ pub struct App {
     pub backup: BackupSnapshot,
     pub settings: Params,
     pub busy: Busy,
-    /// A jailbreak/restore finished OK — the column is rebooting, no
-    /// further operations make sense until a reconnect.
+    /// A successful flash or restore consumed the device session.
     pub done: bool,
     pub progress: Option<ActiveProgress>,
 
@@ -274,12 +277,21 @@ impl App {
                 self.progress = None;
                 self.notice = None;
                 match result {
-                    Ok(()) if matches!(finished, Busy::Jailbreak | Busy::Restore) => {
-                        // The speaker is rebooting. The session is stale.
+                    Ok(()) if matches!(finished, Busy::Jailbreak | Busy::WaitingForAdb) => {
                         self.done = true;
+                        self.confirm = Some(Confirm::FlashSuccess {
+                            adb_confirmed: finished == Busy::WaitingForAdb,
+                        });
+                        self.focus = Focus::ModalOk;
                     }
+                    Ok(()) if finished == Busy::Restore => self.done = true,
                     // The following BackupState reports whether the capture is complete.
                     Ok(()) => {}
+                    Err(e) if finished == Busy::WaitingForAdb => {
+                        // The write already happened. Never retry it on the stale session.
+                        self.session = None;
+                        self.report_error(format!("{e:#}"));
+                    }
                     Err(e) if e.is::<DeviceDisconnected>() => {
                         log::warn!(target: SESSION, "{e:#}");
                         self.error = None;
@@ -293,6 +305,11 @@ impl App {
 
     fn on_progress(&mut self, ev: Progress) {
         match ev {
+            Progress::WaitingForAdb => {
+                self.busy = Busy::WaitingForAdb;
+                self.notice = None;
+                self.progress = None;
+            }
             Progress::WaitingForDevice { hint, wait } => {
                 log::info!(target: SESSION, "{hint}");
                 self.progress = None;
