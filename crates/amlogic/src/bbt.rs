@@ -3,9 +3,9 @@
 //! The stock u-boot stores the bad-block table in the reserved area at
 //! `BBT_RSV_OFF` (four PEBs). Each valid PEB copy holds a page of one
 //! byte per physical erase block: 0 good, 1 used-bad, 2 factory-bad.
-//! Factory bad blocks are accounted for when u-boot lays out the MTD
-//! partitions (`aml_nand_add_partition`): partition offsets and sizes
-//! are shifted so every partition keeps its nominal capacity. Reads and
+//! In discrete boot mode, bootloader and TPL have fixed physical ranges.
+//! Normal partitions can grow around bad blocks. The last partition gets
+//! the remaining physical space (`aml_nand_add_partition`). Reads and
 //! writes must therefore translate logical partition offsets through
 //! the BBT into physical good-PEB runs instead of using the nominal
 //! offsets directly.
@@ -18,7 +18,7 @@ pub const BLOCK_COUNT: usize = (NAND_SIZE / PEB_SIZE) as usize;
 pub const BLOCK_GOOD: u8 = 0;
 pub const BLOCK_USED_BAD: u8 = 1;
 pub const BLOCK_FACTORY_BAD: u8 = 2;
-pub const MAX_VALID_STATUS: u8 = 4;
+pub const MAX_VALID_STATUS: u8 = BLOCK_FACTORY_BAD;
 pub const BBT_RSV_OFF: u32 = 0x28_0000;
 pub const BBT_RSV_LEN: u32 = 0x8_0000;
 
@@ -169,12 +169,24 @@ impl BadBlockTable {
         Ok(good)
     }
 
-    /// Resolve the nominal DTB partition map into the physical MTD
-    /// layout after accounting for factory bad blocks.
+    /// Factory-only variant of the MTD partition layout. The application
+    /// validates this against the live store sizes before using it.
     pub fn resolve_partitions(
         &self,
         nominal: &[(String, u32, u32)],
         nand_size: u32,
+    ) -> Result<Vec<ResolvedPartition>> {
+        self.resolve_layout(nominal, nand_size, false)
+    }
+
+    /// Discrete boot fixes both bootloader and TPL, including their bad
+    /// blocks. The normal partition loop in aml_nand_add_partition may
+    /// compensate all non-zero _block_isbad results, including used-bad.
+    pub fn resolve_layout(
+        &self,
+        nominal: &[(String, u32, u32)],
+        nand_size: u32,
+        compensate_used: bool,
     ) -> Result<Vec<ResolvedPartition>> {
         if nominal.len() < 2 {
             return Err(Error::InvalidArgument(
@@ -231,7 +243,9 @@ impl BadBlockTable {
                     )));
                 }
                 let peb = cur_off / PEB_SIZE;
-                if !self.is_factory_bad(peb) {
+                if name == "tpl"
+                    || !(self.is_factory_bad(peb) || compensate_used && self.is_bad(peb))
+                {
                     counted += 1;
                 }
                 cur_off += PEB_SIZE;
@@ -596,29 +610,52 @@ mod tests {
 
     #[test]
     fn resolve_iterates_when_an_added_peb_is_also_factory_bad() {
-        // tpl nominally 2 PEBs; its first PEB and two candidate PEBs
-        // after counting the first good one are factory bad.
         let nominal = vec![
             ("bootloader".to_string(), 0, 2 * PEB_SIZE),
             ("tpl".to_string(), 4 * PEB_SIZE, 2 * PEB_SIZE),
             ("misc".to_string(), 6 * PEB_SIZE, 2 * PEB_SIZE),
             ("data".to_string(), 8 * PEB_SIZE, 0),
         ];
-        // PEBs 4 and 6/7 bad: target 2 good PEBs are 5 and 8, so the
-        // partition needs physical PEBs 4..=8 (5 PEBs).
-        let bbt = table_with(&[
-            (4, BLOCK_FACTORY_BAD),
-            (6, BLOCK_FACTORY_BAD),
-            (7, BLOCK_FACTORY_BAD),
-        ]);
-        let resolved = bbt.resolve_partitions(&nominal, 16 * PEB_SIZE).unwrap();
-        let tpl = resolved.iter().find(|p| p.name == "tpl").unwrap();
-        assert_eq!(tpl.off, 4 * PEB_SIZE);
-        assert_eq!(tpl.physical_size, 5 * PEB_SIZE);
-        assert_eq!(tpl.logical_size, 2 * PEB_SIZE);
-        let misc = resolved.iter().find(|p| p.name == "misc").unwrap();
-        assert_eq!(misc.off, 9 * PEB_SIZE);
-        assert_eq!(misc.physical_size, 2 * PEB_SIZE);
+        // Factory-bad PEB 4 does not move misc. PEBs 6, 8 and 9
+        // force misc to grow until it includes good PEBs 7 and 10.
+        let bbt = table_with(&[(4, 2), (6, 2), (8, 2), (9, 2)]);
+        let r = bbt.resolve_partitions(&nominal, 16 * PEB_SIZE).unwrap();
+        assert_eq!(
+            (r[1].physical_size, r[1].logical_size),
+            (2 * PEB_SIZE, PEB_SIZE)
+        );
+        assert_eq!((r[2].off, r[2].physical_size), (6 * PEB_SIZE, 5 * PEB_SIZE));
+        assert_eq!(r[3].off, 11 * PEB_SIZE);
+    }
+
+    #[test]
+    fn mini_data_boundaries_and_last_peb() {
+        for (extra, start) in [(vec![], 1424), (vec![738], 1425), (vec![219, 221], 1426)] {
+            let entries: Vec<_> = extra
+                .into_iter()
+                .chain([1536, 1537])
+                .map(|i| (i, 2))
+                .collect();
+            let bbt = table_with(&entries);
+            let layout = bbt.resolve_partitions(&nominal_mini(), NAND_SIZE).unwrap();
+            let data = layout.last().unwrap();
+            assert_eq!(data.off, start * PEB_SIZE);
+            assert_eq!(data.logical_size, (2046 - start) * PEB_SIZE);
+            let runs = bbt
+                .good_runs(
+                    data.off,
+                    data.physical_size,
+                    0,
+                    data.logical_size,
+                    8 * PEB_SIZE,
+                )
+                .unwrap();
+            let pebs: Vec<_> = runs
+                .iter()
+                .flat_map(|r| r.phys_off / PEB_SIZE..(r.phys_off + r.len) / PEB_SIZE)
+                .collect();
+            assert_eq!(pebs, (start..1536).chain(1538..2048).collect::<Vec<_>>());
+        }
     }
 
     #[test]

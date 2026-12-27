@@ -22,12 +22,9 @@ impl<T: Transport> AmlogicSession<T> {
     /// `len`, so callers must pass a run with no bad PEB inside (BBT
     /// `good_runs`); offset/length must not straddle a bad block.
     ///
-    /// The chunk is as atomic as the device allows: if the session dies
-    /// in the media stream or during `nand write`, the chunk's state in
-    /// flash is undefined — the caller retries THE SAME chunk after
-    /// erasing the rest of the range (reprogramming a partially
-    /// programmed page corrupts it, so a retry always goes after
-    /// `nand erase`, see jb-core `write_data_pass`).
+    /// If USB dies during programming, re-check identity and BBT,
+    /// erase the full partition and restart from logical zero. See
+    /// jb-amlogic `write_data_pass`.
     pub fn write_nand_chunk<R: Read>(
         &mut self,
         ram: u32,

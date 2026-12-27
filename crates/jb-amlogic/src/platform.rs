@@ -15,9 +15,9 @@
 //! storage commands. There is no signed WinUSB package for 1b8e:c003:
 //! on Windows the board is moved to WinUSB once, manually (Zadig).
 
-use crate::capture::{self, BackupReport, NORMAL_PARTITIONS, OpenedCapture, Pass, Status};
+use crate::capture::{self, BackupReport, OpenedCapture, Pass, Status};
 use crate::env;
-use crate::write::{WriteState, write_data_pass};
+use crate::write::{WriteState, verify_pass, write_data_pass};
 use amlogic::bbt::{BadBlockTable, ResolvedPartition};
 use amlogic::{AmlogicSession, NusbTransport, Transport};
 use anyhow::{Context, Result, anyhow, bail};
@@ -29,6 +29,8 @@ use jb_core::overlay::OverlayFile;
 use jb_core::progress::ProgressFn;
 use jb_core::scenario::{BackupState, Platform, Prepared, RestoreItem};
 use jb_core::session::Identity;
+use sha2::{Digest, Sha256};
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -68,17 +70,8 @@ enum PreflightError {
     Fatal(anyhow::Error),
 }
 
-fn is_window_amlogic_error(err: &amlogic::Error) -> bool {
-    matches!(
-        err,
-        amlogic::Error::Usb(_)
-            | amlogic::Error::DeviceNotFound
-            | amlogic::Error::PartialRead { .. }
-    )
-}
-
 fn classify_amlogic_error(err: amlogic::Error, what: &str) -> PreflightError {
-    let window = is_window_amlogic_error(&err);
+    let window = err.is_transport_loss();
     let err = anyhow::Error::new(err).context(what.to_string());
     if window {
         PreflightError::Window(err)
@@ -91,7 +84,7 @@ fn classify_anyhow_error(err: anyhow::Error, what: &str) -> PreflightError {
     let window = err.chain().any(|cause| {
         cause
             .downcast_ref::<amlogic::Error>()
-            .is_some_and(is_window_amlogic_error)
+            .is_some_and(amlogic::Error::is_transport_loss)
     });
     let err = err.context(what.to_string());
     if window {
@@ -110,6 +103,99 @@ impl LiveLayout {
 fn is_allowed_partition(name: &str) -> bool {
     amlogic::PARTITIONS.iter().any(|(n, _, _)| *n == name)
         && !amlogic::nand::RESERVED.iter().any(|(n, _, _)| *n == name)
+}
+
+/// Keep a snapshot of the verified inputs across the confirmation dialog.
+struct RestorePlan {
+    bbt: BadBlockTable,
+    images: BTreeMap<String, (PathBuf, u64, String)>,
+}
+
+impl RestorePlan {
+    fn prepare(
+        entry: jb_core::backup_catalog::BackupEntry,
+        deviceid: &str,
+    ) -> Result<(Self, Vec<RestoreItem>, Vec<String>)> {
+        let bbt = capture::verify_restore(&entry, deviceid)
+            .context("проверка колонки, разметки, состава и SHA256 захвата")?;
+        let mut plan = RestorePlan {
+            bbt,
+            images: BTreeMap::new(),
+        };
+        let mut items = Vec::new();
+        let mut skipped = Vec::new();
+        for img in entry.manifest.images {
+            if !img.complete {
+                skipped.push(img.partition);
+                continue;
+            }
+            let image = entry.dir.join(img.file);
+            plan.images
+                .insert(img.partition.clone(), (image.clone(), img.size, img.sha256));
+            items.push(RestoreItem {
+                partition: img.partition,
+                image,
+                size: img.size,
+            });
+        }
+        // Keep the boot stages intact until all other partitions passed read-back.
+        items.sort_by_key(|i| match i.partition.as_str() {
+            "bootloader" => 2,
+            "tpl" => 1,
+            _ => 0,
+        });
+        Ok((plan, items, skipped))
+    }
+
+    /// Pin all sources before the first erase. The total is bounded by the
+    /// NAND (256 MiB). Retries and verification use these same bytes.
+    fn load<'a>(
+        &self,
+        live: &'a LiveLayout,
+        items: &[RestoreItem],
+    ) -> Result<Vec<(&'a ResolvedPartition, Vec<u8>)>> {
+        anyhow::ensure!(
+            live.bbt == self.bbt,
+            "BBT колонки отличается от захвата, восстановление остановлено"
+        );
+        anyhow::ensure!(
+            !items.is_empty() && items.len() == self.images.len(),
+            "изменился состав восстановления"
+        );
+        let mut seen = HashSet::new();
+        let mut result = Vec::new();
+        for item in items {
+            let name = &item.partition;
+            anyhow::ensure!(
+                is_allowed_partition(name) && seen.insert(name),
+                "запрещённый или повторный раздел {name}"
+            );
+            let (path, size, digest) = self.images.get(name).context("нет раздела в манифесте")?;
+            let rp = live.partition(name).context("нет раздела на устройстве")?;
+            anyhow::ensure!(
+                item.image == *path && item.size == *size && *size == u64::from(rp.logical_size),
+                "путь или размер {name} не совпал с manifest.json или ёмкостью раздела"
+            );
+            result.push((rp, read_checked(path, rp, digest)?));
+        }
+        Ok(result)
+    }
+}
+
+fn read_checked(path: &Path, rp: &ResolvedPartition, sha256: &str) -> Result<Vec<u8>> {
+    let meta = std::fs::symlink_metadata(path)?;
+    anyhow::ensure!(
+        meta.is_file() && meta.len() == u64::from(rp.logical_size),
+        "размер образа {} не совпал с ёмкостью раздела",
+        rp.name
+    );
+    let bytes = std::fs::read(path)?;
+    anyhow::ensure!(
+        bytes.len() == rp.logical_size as usize && hex::encode(Sha256::digest(&bytes)) == sha256,
+        "образ {} изменился после проверки SHA256",
+        rp.name
+    );
+    Ok(bytes)
 }
 
 /// Bytes of capture on disk (for the treading-water detection):
@@ -280,9 +366,8 @@ pub struct Amlogic {
     /// Last live layout validated for this connected board; used to
     /// re-check the BBT after a preflight reconnect.
     last_live: Option<LiveLayout>,
-    /// Exact image sizes from the verified manifest, cached between
-    /// restore_set and write_restore.
-    verified_restore_sizes: Option<BTreeMap<String, u64>>,
+    restore: Option<RestorePlan>,
+    built_digest: Cell<Option<[u8; 32]>>,
     wait: Option<Duration>,
 }
 
@@ -294,7 +379,8 @@ impl Amlogic {
             env_raw: None,
             capture: None,
             last_live: None,
-            verified_restore_sizes: None,
+            restore: None,
+            built_digest: Cell::new(None),
             wait: None,
         }
     }
@@ -336,7 +422,8 @@ impl Backend for Amlogic {
         self.capture = None;
         self.env_raw = None;
         self.last_live = None;
-        self.verified_restore_sizes = None;
+        self.restore = None;
+        self.built_digest.set(None);
         let s = bring_up(wait, progress)?;
         // identity: the environment before anything else; a session
         // death at this step is a normal re-entry, this is still only
@@ -365,7 +452,9 @@ impl Platform for Amlogic {
             .env_raw
             .clone()
             .ok_or_else(|| anyhow!("устройство не подключено"))?;
-        self.verified_restore_sizes = None;
+        self.capture = None;
+        self.restore = None;
+        self.built_digest.set(None);
         // The live validated layout/BBT is required on every flow,
         // including --no-backup and an already-finished backup: never
         // fall back to the hardcoded nominal map. Preflight retries
@@ -395,7 +484,7 @@ impl Platform for Amlogic {
         match run {
             BackupRun::AlreadyDone(report) => {
                 log::info!(
-                    "бэкап уже есть в {} — дамп пропускаю (удалите каталог, \
+                    "бэкап уже есть в {} — дамп пропускаю (переместите каталог, \
                      чтобы снять заново)",
                     report.path.display()
                 );
@@ -432,7 +521,7 @@ impl Platform for Amlogic {
         };
         // The v2 manifest metadata first (no hashing here — the
         // checksum pass runs in ensure_backup); unfinished directories
-        // are surfaced through the schema-2 checkpoint status.
+        // are surfaced through the schema-3 checkpoint status.
         match jb_core::backup_catalog::open(
             Path::new("backup"),
             Model::CapsulaMiniAmlogic,
@@ -456,30 +545,28 @@ impl Platform for Amlogic {
                 },
                 Some((dir, Status::Failed)) => BackupState::Unusable {
                     dir,
-                    why: vec!["прошлый захват упал — удалите каталог".into()],
+                    why: vec![
+                        "прошлый захват завершился ошибкой — сохраните каталог отдельно".into(),
+                    ],
                 },
                 _ => BackupState::None,
             },
         }
     }
 
-    fn data_size(&mut self, _progress: ProgressFn) -> Result<u64> {
-        // The jailbreak-only base gate: a capture with bad blocks that
-        // lost the data partition cannot become the base of a new
-        // image. The backup-only flow tolerates it (report_backup says
-        // so), so the gate lives here, not in prepare.
-        if let Some((path, Status::Warnings)) = &self.capture
-            && !path.join(capture::image_file("data")).is_file()
-        {
-            bail!(
-                "раздел data прочитан не полностью (бед-блоки) — \
-                     строить образ поверх неполного дампа нельзя. \
-                     Повторите запуск (бед-блок может уйти с перечётом \
-                     логической ёмкости) или используйте \
-                     --format-userdata/--no-backup"
+    fn data_size(&mut self, progress: ProgressFn) -> Result<u64> {
+        let live = self.preflight_live_layout(progress)?;
+        if let Some((path, status)) = &self.capture {
+            anyhow::ensure!(
+                *status == Status::Complete,
+                "неполный захват нельзя использовать для записи, сохраните его отдельно и снимите новый бэкап"
+            );
+            let saved = BadBlockTable::parse_rsv(&std::fs::read(path.join("reserved-bbt.bin"))?)?;
+            anyhow::ensure!(
+                saved == live.bbt,
+                "BBT изменилась с момента захвата, сохраните прежний бэкап отдельно и снимите новый"
             );
         }
-        let live = self.preflight_live_layout(_progress)?;
         let data = live
             .partition("data")
             .ok_or_else(|| anyhow!("в живой разметке нет раздела data"))?;
@@ -517,8 +604,11 @@ impl Platform for Amlogic {
         files: &[OverlayFile],
         progress: ProgressFn,
     ) -> Result<()> {
-        crate::data_image::build_image(base, out, size, files, progress)
-            .context("не удалось собрать образ раздела data с оверлеем")
+        self.built_digest.set(None);
+        let digest = crate::data_image::build_verified(base, out, size, files, progress)
+            .context("не удалось собрать образ раздела data с оверлеем")?;
+        self.built_digest.set(Some(digest));
+        Ok(())
     }
 
     fn write_data_image(&mut self, image: &Path, progress: ProgressFn) -> Result<()> {
@@ -526,6 +616,7 @@ impl Platform for Amlogic {
     }
 
     fn restore_set(&mut self) -> Result<(Vec<RestoreItem>, Vec<String>)> {
+        self.restore = None;
         let env_raw = self
             .env_raw
             .clone()
@@ -543,119 +634,21 @@ impl Platform for Amlogic {
                 deviceid
             )
         })?;
-        // The schema manifest must pass full BBT/layout/checksum
-        // verification (legacy bad-block captures are rejected here).
-        let manifest_sizes = capture::verified_image_sizes(&entry.dir)
-            .context("захват не прошёл проверку разметки/BBT/SHA256 — снимите его заново")?;
-        entry
-            .verify()
-            .context("захват не прошёл проверку SHA256 — снимите его заново")?;
-        let mut items = Vec::new();
-        let mut skipped = Vec::new();
-        let mut seen = HashSet::new();
-        for img in &entry.manifest.images {
-            if !is_allowed_partition(&img.partition) {
-                bail!(
-                    "захват предлагает недопустимый раздел {:?} — восстановление отменено",
-                    img.partition
-                );
-            }
-            if !seen.insert(img.partition.clone()) {
-                bail!(
-                    "в захвате дублируется раздел {:?} — восстановление отменено",
-                    img.partition
-                );
-            }
-            if img.file != capture::image_file(&img.partition) {
-                bail!(
-                    "в захвате недопустимое имя файла {:?} для раздела {:?} — \
-                     восстановление отменено",
-                    img.file,
-                    img.partition
-                );
-            }
-            // a shortened image (bad blocks) must not be flashed back:
-            // writing half a partition corrupts it
-            if img.complete {
-                let expected = *manifest_sizes.get(&img.partition).ok_or_else(|| {
-                    anyhow!(
-                        "в проверенном manifest.json нет раздела {:?} — восстановление отменено",
-                        img.partition
-                    )
-                })?;
-                if img.size != expected {
-                    bail!(
-                        "размер образа {:?} в backup.json ({}) не совпал с точным размером \
-                         из manifest.json ({expected}) — восстановление отменено",
-                        img.partition,
-                        img.size
-                    );
-                }
-                let image = entry.dir.join(&img.file);
-                let meta = std::fs::metadata(&image)
-                    .with_context(|| format!("файл образа {}", image.display()))?;
-                if !meta.is_file() || meta.len() != expected {
-                    bail!(
-                        "образ {} не совпал по размеру с проверенным manifest.json ({expected}) \
-                         — восстановление отменено",
-                        image.display()
-                    );
-                }
-                items.push(RestoreItem {
-                    partition: img.partition.clone(),
-                    image,
-                    size: expected,
-                });
-            } else {
-                skipped.push(img.partition.clone());
-            }
-        }
-        self.verified_restore_sizes = Some(manifest_sizes);
+        let (plan, items, skipped) = RestorePlan::prepare(entry, &deviceid)?;
+        self.restore = Some(plan);
         Ok((items, skipped))
     }
 
     fn write_restore(&mut self, items: &[RestoreItem], progress: ProgressFn) -> Result<()> {
-        // Validate the live layout and EVERY item's exact manifest size
-        // before erasing the first partition. Device-unique AML-reserved
-        // areas and the environment are NEVER written.
-        let live = self.preflight_live_layout(progress)?;
-        let manifest_sizes = match &self.verified_restore_sizes {
-            Some(sizes) => sizes.clone(),
-            None => {
-                let env_raw = self
-                    .env_raw
-                    .clone()
-                    .ok_or_else(|| anyhow!("устройство не подключено"))?;
-                let deviceid = capture::device_id(&env_raw)?;
-                let entry = jb_core::backup_catalog::open(
-                    Path::new("backup"),
-                    Model::CapsulaMiniAmlogic,
-                    &deviceid,
-                )
-                .ok_or_else(|| {
-                    anyhow!(
-                        "восстановление невозможно: нет верифицированного захвата {deviceid} \
-                         для этой колонки; сначала снимите его — capsula-jb backup"
-                    )
-                })?;
-                capture::verified_image_sizes(&entry.dir)
-                    .context("захват не прошёл проверку разметки/BBT/SHA256 — снимите его заново")?
-            }
-        };
-        let mut s = self
-            .session
+        let plan = self
+            .restore
             .take()
-            .ok_or_else(|| anyhow!("устройство не подключено"))?;
-        if let Err(e) = self.validate_restore_items(&live, items, &manifest_sizes) {
-            self.session = Some(s);
-            return Err(e);
-        }
-        for item in items {
-            let rp = live
-                .partition(&item.partition)
-                .ok_or_else(|| anyhow!("в живой разметке нет раздела {}", item.partition))?
-                .clone();
-            s = self.write_partition_one(s, &live, &rp, &item.image, progress)?;
+            .context("нет проверенного плана восстановления")?;
+        let live = self.preflight_live_layout(progress)?;
+        let images = plan.load(&live, items)?;
+        let mut s = self.session.take().context("устройство не подключено")?;
+        for (rp, image) in images {
+            s = self.write_partition_one(s, &live, rp, &image, progress)?;
         }
         self.session = Some(s);
         Ok(())
@@ -776,25 +769,13 @@ fn live_layout_once_with<S: PreflightSession>(
             last_fatal.unwrap_or_else(|| anyhow!("чтение DTB не удалось: нет слота")),
         )
     })?;
-    let partitions = capture::resolve_device_layout(&blob, &bbt).map_err(|e| {
-        PreflightError::Fatal(e.context("разрешение разметки разделов по DTB и BBT"))
-    })?;
-    for rp in &partitions {
-        if NORMAL_PARTITIONS.contains(&rp.name.as_str()) {
-            let readable = s.preflight_size(&rp.name, rp.physical_size).map_err(|e| {
-                classify_amlogic_error(e, &format!("запрос логического размера {}", rp.name))
-            })?;
-            if readable as u32 != rp.logical_size {
-                return Err(PreflightError::Fatal(anyhow!(
-                    "раздел {}: store size {readable:#x} не совпал с логической \
-                     ёмкостью по BBT {:#x} (физическая {:#x})",
-                    rp.name,
-                    rp.logical_size,
-                    rp.physical_size
-                )));
-            }
-        }
-    }
+    let partitions =
+        capture::checked_layout(
+            &blob,
+            &bbt,
+            |name, bound| Ok(s.preflight_size(name, bound)?),
+        )
+        .map_err(|e| classify_anyhow_error(e, "проверка разметки по DTB и BBT"))?;
     Ok(LiveLayout { bbt, partitions })
 }
 
@@ -851,11 +832,20 @@ where
     let mut s = session
         .take()
         .ok_or_else(|| anyhow!("устройство не подключено"))?;
+    let mut retries = 0;
+    let mut retry = |s| {
+        retries += 1;
+        anyhow::ensure!(
+            retries <= MAX_STALLED_WINDOWS,
+            "не удалось проверить разметку после переподключений"
+        );
+        reconnect(s)
+    };
     loop {
         match live_layout_once_with(expected_env_raw, &mut s) {
             Ok(live) => {
                 if let Some(previous) = last_live.as_ref()
-                    && live.bbt != previous.bbt
+                    && (live.bbt != previous.bbt || live.partitions != previous.partitions)
                 {
                     *session = Some(s);
                     bail!("BBT изменился между проверками — смещения разделов больше не совпадают");
@@ -870,7 +860,7 @@ where
             }
             Err(PreflightError::Window(e)) => {
                 log::warn!("предварительная проверка не дожилась (окно?): {e:#} — перезаход");
-                s = reconnect(s)?;
+                s = retry(s)?;
                 // Verify deviceid (and known BBT) on EVERY fresh session
                 // before allowing any layout read; a transient error in
                 // verification means reconnect again, never fall through.
@@ -891,7 +881,7 @@ where
                             log::warn!(
                                 "проверка после перезахода не дожилась (окно?): {e:#} — перезаход"
                             );
-                            s = reconnect(s)?;
+                            s = retry(s)?;
                         }
                     }
                 }
@@ -937,102 +927,63 @@ impl Amlogic {
         }
     }
 
-    /// Validate every restore item's partition name, uniqueness, exact
-    /// manifest size and live resolved capacity BEFORE the first erase.
-    fn validate_restore_items(
-        &self,
-        live: &LiveLayout,
-        items: &[RestoreItem],
-        manifest_sizes: &BTreeMap<String, u64>,
-    ) -> Result<()> {
-        let mut seen = HashSet::new();
-        for item in items {
-            if !is_allowed_partition(&item.partition)
-                || amlogic::nand::RESERVED
-                    .iter()
-                    .any(|(n, _, _)| *n == item.partition)
-            {
-                bail!(
-                    "раздел {:?} нельзя прошивать (reserved или неизвестный)",
-                    item.partition
-                );
-            }
-            if !seen.insert(item.partition.as_str()) {
-                bail!("раздел {:?} указан в восстановлении дважды", item.partition);
-            }
-            let checked_size = *manifest_sizes.get(&item.partition).ok_or_else(|| {
-                anyhow!(
-                    "в проверенном manifest.json нет раздела {:?}",
-                    item.partition
-                )
-            })?;
-            if item.size != checked_size {
-                bail!(
-                    "размер образа {} ({}) не совпал с точным размером из manifest.json \
-                     ({checked_size})",
-                    item.partition,
-                    item.size
-                );
-            }
-            let rp = live
-                .partition(&item.partition)
-                .ok_or_else(|| anyhow!("в живой разметке нет раздела {}", item.partition))?;
-            let meta = std::fs::metadata(&item.image)
-                .with_context(|| format!("файл образа {}", item.image.display()))?;
-            if !meta.is_file() {
-                bail!("образ {} не является файлом", item.image.display());
-            }
-            let len = meta.len();
-            if len != item.size {
-                bail!(
-                    "размер образа {} ({len}) не совпал с записью захвата ({})",
-                    item.image.display(),
-                    item.size
-                );
-            }
-            if len == 0 || !len.is_multiple_of(amlogic::nand::PAGE_SIZE as u64) {
-                bail!("размер образа {} некратен странице", item.partition);
-            }
-            if len > rp.logical_size as u64 {
-                bail!(
-                    "образ {} ({len}) больше живой логической ёмкости раздела ({:#x})",
-                    item.partition,
-                    rp.logical_size
-                );
-            }
-        }
-        Ok(())
-    }
-
     /// One partition write over the live resolved physical range,
     /// reconnecting between windows and re-verifying identity/BBT
     /// after every reconnect. Returns the (possibly new) session.
     fn write_partition_one(
         &mut self,
-        mut s: AmlogicSession<NusbTransport>,
+        s: AmlogicSession<NusbTransport>,
         live: &LiveLayout,
         rp: &ResolvedPartition,
-        image: &Path,
+        image: &[u8],
         progress: ProgressFn,
     ) -> Result<AmlogicSession<NusbTransport>> {
+        Self::program(s, live, rp, image, progress, |old| {
+            let mut fresh = reconnect_window(old, progress)?;
+            self.verify_reconnected(&mut fresh, live)?;
+            Ok(fresh)
+        })
+    }
+
+    fn program<T: Transport>(
+        mut s: AmlogicSession<T>,
+        live: &LiveLayout,
+        rp: &ResolvedPartition,
+        image: &[u8],
+        progress: ProgressFn,
+        mut reconnect: impl FnMut(AmlogicSession<T>) -> Result<AmlogicSession<T>>,
+    ) -> Result<AmlogicSession<T>> {
         let partition = rp.name.as_str();
-        let image_len = std::fs::metadata(image)?.len() as usize;
+        let image_len = image.len();
         anyhow::ensure!(
-            image_len > 0 && image_len.is_multiple_of(amlogic::nand::PAGE_SIZE as usize),
-            "{partition}: размер образа некратен странице"
+            image_len == rp.logical_size as usize,
+            "{partition}: размер образа не совпал с ёмкостью раздела"
         );
-        anyhow::ensure!(
-            image_len as u64 <= rp.logical_size as u64,
-            "{partition}: образ больше живой логической ёмкости раздела"
-        );
-        let mut file = std::fs::File::open(image)?;
+        // A normal restore after modifying data need not erase the boot
+        // stages. Only an actual mismatch warrants programming them.
+        if matches!(partition, "tpl" | "bootloader") {
+            let mut existing = Vec::with_capacity(image_len);
+            s.read_nand_good_runs(
+                &live.bbt,
+                rp.off,
+                rp.physical_size,
+                0,
+                rp.logical_size,
+                &mut existing,
+                &|_| {},
+            )
+            .with_context(|| format!("проверка {partition} перед стиранием"))?;
+            if existing == image {
+                log::info!("{partition} уже совпадает с бэкапом, пропускаю стирание");
+                return Ok(s);
+            }
+        }
+        let mut file = std::io::Cursor::new(image);
         log::info!(
-            "запись {partition}: {} ({}) — физически {:#x}+{:#x}, логически {:#x}",
+            "запись {partition}: {} — физически {:#x}+{:#x}",
             humansize(image_len as u64),
-            image.display(),
             rp.off,
-            rp.physical_size,
-            rp.logical_size
+            rp.physical_size
         );
         progress(jb_core::progress::Progress::TransferStart {
             name: partition.into(),
@@ -1077,14 +1028,39 @@ impl Amlogic {
                 humansize(st.written as u64),
                 humansize(image_len as u64)
             );
-            let mut fresh = reconnect_window(s, progress)
-                .context("перезаход в окно после исчерпания записи")?;
-            self.verify_reconnected(&mut fresh, live)?;
-            s = fresh;
+            s = reconnect(s).context("перезаход в окно записи")?;
         }
         progress(jb_core::progress::Progress::TransferDone {
             name: partition.into(),
         });
+        let name = format!("проверка {partition}");
+        progress(jb_core::progress::Progress::TransferStart {
+            name: name.clone(),
+            bytes: image_len as u64,
+        });
+        let mut verified = 0;
+        let mut stalls = 0;
+        loop {
+            let before = verified;
+            if verify_pass(&mut s, rp, &live.bbt, image, &mut verified, &|done| {
+                progress(jb_core::progress::Progress::TransferProgress {
+                    name: name.clone(),
+                    done: done as u64,
+                    total: image_len as u64,
+                });
+            })
+            .with_context(|| format!("контрольное чтение {partition}"))?
+            {
+                break;
+            }
+            stalls = if verified == before { stalls + 1 } else { 0 };
+            anyhow::ensure!(
+                stalls < MAX_STALLED_WINDOWS,
+                "не удалось проверить запись {partition}"
+            );
+            s = reconnect(s).context("переподключение при контрольном чтении")?;
+        }
+        progress(jb_core::progress::Progress::TransferDone { name });
         Ok(s)
     }
 
@@ -1105,21 +1081,23 @@ impl Amlogic {
             .partition(partition)
             .ok_or_else(|| anyhow!("в живой разметке нет раздела {partition}"))?
             .clone();
+        let digest = self
+            .built_digest
+            .take()
+            .context("нет проверенного образа data")?;
+        let image = read_checked(image, &rp, &hex::encode(digest))?;
         let s = self
             .session
             .take()
             .ok_or_else(|| anyhow!("устройство не поднято"))?;
-        let s = self.write_partition_one(s, &live, &rp, image, progress)?;
+        let s = self.write_partition_one(s, &live, &rp, &image, progress)?;
         self.session = Some(s);
         Ok(())
     }
 }
 
 /// The capture's data partition as the patch base: published as the
-/// numbered image (07_data.img) only when fully read. A Warnings
-/// capture with a full data image still serves (short sections are
-/// bad blocks elsewhere); a missing one yields None — the
-/// jailbreak-only gate in `data_size` then rejects the run.
+/// numbered image (08_data.img). Only complete backups pass data_size.
 fn capture_base(report: &BackupReport) -> Option<PathBuf> {
     let data = report.path.join(capture::image_file("data"));
     match report.status {
@@ -1129,7 +1107,7 @@ fn capture_base(report: &BackupReport) -> Option<PathBuf> {
     }
 }
 
-/// The amlogic backup root: backup/capsule-mini/ (per-model layout —
+/// The amlogic backup root: backup/capsula-mini-amlogic/ (per-model layout —
 /// identity keys of different platforms may collide).
 fn backup_root() -> PathBuf {
     Path::new("backup").join(Model::CapsulaMiniAmlogic.name())
@@ -1243,6 +1221,7 @@ pub fn require_tpl(soc: &amlogic::SocId) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::capture::NORMAL_PARTITIONS;
 
     fn test_live() -> LiveLayout {
         LiveLayout {
@@ -1258,51 +1237,46 @@ mod tests {
 
     #[test]
     fn restore_items_must_match_exact_checked_manifest_size() {
-        let dir = std::env::temp_dir().join(format!(
-            "jb-amlogic-platform-restore-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let image = dir.join("08_data.img");
-        std::fs::write(&image, vec![0u8; 0x1000]).unwrap();
-        let live = test_live();
-        let app = Amlogic::new();
-        let mut sizes = BTreeMap::new();
-        sizes.insert("data".to_string(), 0x1000u64);
-        let item = RestoreItem {
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("08_data.img");
+        let mut live = test_live();
+        let bytes = vec![0; live.partitions[0].logical_size as usize];
+        std::fs::write(&image, &bytes).unwrap();
+        let size = bytes.len() as u64;
+        let plan = RestorePlan {
+            bbt: live.bbt.clone(),
+            images: BTreeMap::from([(
+                "data".into(),
+                (image.clone(), size, hex::encode(Sha256::digest(&bytes))),
+            )]),
+        };
+        let mut item = RestoreItem {
             partition: "data".into(),
             image: image.clone(),
-            size: 0x1000,
+            size,
         };
-        app.validate_restore_items(&live, std::slice::from_ref(&item), &sizes)
-            .unwrap();
-
-        // A size that only fits the logical capacity but differs from
-        // the exact checked manifest size is rejected.
-        let wrong = RestoreItem {
-            partition: "data".into(),
-            image: image.clone(),
-            size: 0x800,
+        let load = |live: &LiveLayout, item: &RestoreItem| {
+            plan.load(live, std::slice::from_ref(item)).map(|_| ())
         };
-        let err = app
-            .validate_restore_items(&live, std::slice::from_ref(&wrong), &sizes)
-            .expect_err("size must match manifest exactly");
-        assert!(err.to_string().contains("manifest.json"), "{err}");
-
-        // A manifest size that disagrees with the file length is rejected.
-        let mut too_big = sizes.clone();
-        too_big.insert("data".to_string(), 0x2000);
-        let item_big = RestoreItem {
-            partition: "data".into(),
-            image: image.clone(),
-            size: 0x2000,
-        };
-        let err = app
-            .validate_restore_items(&live, std::slice::from_ref(&item_big), &too_big)
-            .expect_err("file length must match");
-        assert!(err.to_string().contains("не совпал"), "{err}");
-        let _ = std::fs::remove_dir_all(&dir);
+        load(&live, &item).unwrap();
+        item.size -= 2048;
+        assert!(load(&live, &item).is_err());
+        item.size = size;
+        item.image = dir.path().join("other.img");
+        assert!(load(&live, &item).is_err());
+        item.image = image.clone();
+        live.bbt = BadBlockTable::parse_rsv(&bbt_with_factory_bad(200)).unwrap();
+        assert!(load(&live, &item).is_err());
+        live.bbt = plan.bbt.clone();
+        std::fs::write(&image, vec![42; size as usize]).unwrap();
+        assert!(
+            load(&live, &item)
+                .unwrap_err()
+                .to_string()
+                .contains("SHA256")
+        );
+        std::fs::write(&image, [0; 2048]).unwrap();
+        assert!(load(&live, &item).is_err());
     }
 
     #[test]
@@ -1400,7 +1374,7 @@ mod tests {
         data
     }
 
-    fn test_env(id: &str) -> Vec<u8> {
+    pub(super) fn test_env(id: &str) -> Vec<u8> {
         env_bytes(&format!("bootcmd=run storeboot\ndeviceid={id}\n"))
     }
 
@@ -1416,7 +1390,7 @@ mod tests {
         raw
     }
 
-    fn mini_dtb() -> Vec<u8> {
+    pub(super) fn mini_dtb() -> Vec<u8> {
         struct B {
             strings: Vec<u8>,
             st: Vec<u8>,
@@ -1796,3 +1770,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&parent);
     }
 }
+
+#[cfg(test)]
+#[path = "nand_roundtrip.rs"]
+mod nand_roundtrip;

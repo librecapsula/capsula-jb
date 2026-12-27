@@ -385,6 +385,7 @@ fn list_backups(verify: bool) -> anyhow::Result<()> {
         log::info!("бэкапов нет (каталог backup/ пуст или отсутствует)");
         return Ok(());
     }
+    let mut failures = 0;
     for e in &entries {
         let status = match e.manifest.status {
             jb_core::backup_catalog::Status::Complete => "полный",
@@ -403,11 +404,21 @@ fn list_backups(verify: bool) -> anyhow::Result<()> {
             log::info!("  заметка: {note}");
         }
         if verify {
-            match e.verify() {
+            let result = match e.manifest.model {
+                Model::CapsulaMiniAmlogic => jb_amlogic::capture::verify_catalog_entry(e),
+                _ => e.verify().map_err(anyhow::Error::from),
+            };
+            match result {
                 Ok(()) => log::info!("  проверка: ок"),
-                Err(err) => log::error!("  проверка: НЕ сошлась: {err}"),
+                Err(err) => {
+                    log::error!("  проверка не пройдена: {err:#}");
+                    failures += 1;
+                }
             }
         }
+    }
+    if failures > 0 {
+        bail!("не прошли проверку бэкапы: {failures}");
     }
     Ok(())
 }

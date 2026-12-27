@@ -1,0 +1,330 @@
+//! Exercise the real transport commands and disk formats against a physical
+//! NAND array. The reference placement below is independent of good_runs.
+use super::*;
+use amlogic::{Error, Result as UsbResult, req};
+use std::cell::RefCell;
+use std::rc::Rc;
+
+const ID: &str = "0123456789ABCDEF";
+const P: usize = 131072;
+
+struct Flash {
+    nand: Vec<u8>,
+    bad: Vec<usize>,
+    ranges: Vec<(&'static str, usize, usize)>,
+    erases: usize,
+    disconnect: Option<usize>,
+    corrupt: bool,
+}
+
+impl Flash {
+    fn new(stock: Option<&Path>, temp: &Path) -> Self {
+        let mut nand = vec![0x99; 2048 * P];
+        let (bad, start, boot_b, sys_a) = if stock.is_some() {
+            (vec![1536, 1537], 1424, 272, 400)
+        } else {
+            (vec![219, 221, 1536, 1537], 1426, 274, 402)
+        };
+        let ranges = vec![
+            ("bootloader", 0, 16),
+            ("tpl", 64, 128),
+            ("misc", 128, 144),
+            ("boot_a", 144, boot_b),
+            ("boot_b", boot_b, sys_a),
+            ("system_a", sys_a, sys_a + 512),
+            ("system_b", sys_a + 512, start),
+            ("data", start, 2048),
+        ];
+        nand[20 * P..24 * P].fill(0xff);
+        nand[20 * P..20 * P + 2048].fill(0);
+        for &i in &bad {
+            nand[20 * P + i] = 2;
+        }
+        if let Some(dir) = stock {
+            assert!(std::fs::read(dir.join("rsv-bbt.bin")).unwrap() == nand[20 * P..24 * P]);
+        }
+        for &(name, first, end) in &ranges {
+            let input = if let Some(dir) = stock {
+                Some(std::fs::read(dir.join(format!("{name}.bin"))).unwrap())
+            } else if name == "data" {
+                let base = temp.join("base.ubi");
+                let f = OverlayFile {
+                    path: "/session".into(),
+                    data: b"before".to_vec(),
+                    mode: 0o640,
+                };
+                crate::data_image::build_image(None, &base, 620 * P as u64, &[f], &|_| {}).unwrap();
+                Some(std::fs::read(base).unwrap())
+            } else {
+                None
+            };
+            let mut cursor = 0;
+            for i in first..end {
+                if bad.contains(&i) {
+                    continue;
+                }
+                let block = &mut nand[i * P..(i + 1) * P];
+                if let Some(bytes) = &input {
+                    block.copy_from_slice(&bytes[cursor..cursor + P]);
+                } else {
+                    block[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                }
+                cursor += P;
+            }
+            if let Some(bytes) = input {
+                assert_eq!(cursor, bytes.len());
+            }
+        }
+        Self {
+            nand,
+            bad,
+            ranges,
+            erases: 0,
+            disconnect: Some(1602 * P),
+            corrupt: false,
+        }
+    }
+
+    fn logical(&self, name: &str) -> Vec<u8> {
+        let &(_, start, end) = self.ranges.iter().find(|r| r.0 == name).unwrap();
+        let mut out = Vec::new();
+        for i in start..end {
+            if !self.bad.contains(&i) {
+                out.extend_from_slice(&self.nand[i * P..(i + 1) * P]);
+            }
+        }
+        out
+    }
+}
+
+struct Gadget {
+    flash: Rc<RefCell<Flash>>,
+    ram: Vec<u8>,
+    pos: usize,
+    payload: bool,
+    ack: bool,
+}
+
+fn number(n: &str) -> usize {
+    usize::from_str_radix(n.trim_start_matches("0x"), 16).unwrap()
+}
+
+impl Transport for Gadget {
+    fn control_out(&mut self, r: u8, _: u16, _: u16, bytes: &[u8]) -> UsbResult<()> {
+        if r == req::WRITE_MEDIA {
+            return Ok(());
+        }
+        assert!(matches!(r, req::BULKCMD | req::TPL_CMD));
+        let text = std::str::from_utf8(bytes).unwrap().trim_end_matches('\0');
+        let cmd: Vec<_> = text
+            .trim_start_matches("echo; ")
+            .split_whitespace()
+            .collect();
+        let mut f = self.flash.borrow_mut();
+        match cmd.as_slice() {
+            ["mw.b", _, byte, len] => self.ram = vec![number(byte) as u8; number(len)],
+            ["env", "export", "-t", _] => self.ram = tests::test_env(ID),
+            ["imgread", "dtb", _, _] => {
+                self.ram = tests::mini_dtb();
+                self.ram.resize(65536, 0);
+            }
+            ["store", "size", name, _] => {
+                let &(_, a, b) = f.ranges.iter().find(|r| r.0 == *name).unwrap();
+                let good = (a..b).filter(|i| !f.bad.contains(i)).count();
+                self.ram = ((good * P) as u64).to_le_bytes().to_vec();
+            }
+            ["nand", "erase", off, len] => {
+                let a = number(off) / P;
+                let b = a + number(len) / P;
+                assert!(f.ranges.iter().any(|r| (r.1, r.2) == (a, b)));
+                for i in a..b {
+                    if !f.bad.contains(&i) {
+                        f.nand[i * P..(i + 1) * P].fill(0xff);
+                    }
+                }
+                f.erases += 1;
+            }
+            ["nand", op, _, off, len] => {
+                let a = number(off);
+                let b = a + number(len);
+                assert!(!f.bad.iter().any(|i| (a..b).contains(&(i * P))));
+                assert_eq!(self.ram.len(), b - a);
+                if *op == "read" {
+                    if f.disconnect == Some(a) {
+                        f.disconnect = None;
+                        return Err(Error::Usb("injected disconnect".into()));
+                    }
+                    self.ram.copy_from_slice(&f.nand[a..b]);
+                    if f.corrupt && a >= 1424 * P {
+                        self.ram[0] ^= 1;
+                    }
+                } else {
+                    assert_eq!(*op, "write");
+                    assert!(f.nand[a..b].iter().all(|&b| b == 0xff));
+                    f.nand[a..b].copy_from_slice(&self.ram);
+                }
+            }
+            ["upload", "mem", _, "normal", n] => {
+                self.pos = 0;
+                assert_eq!(self.ram.len(), number(n));
+            }
+            ["download", "mem", _, "normal", _] => self.ram.clear(),
+            ["download", "get_status"] => {}
+            _ => panic!("unexpected command {text}"),
+        }
+        Ok(())
+    }
+    fn control_in(&mut self, r: u8, _: u16, _: u16, out: &mut [u8]) -> UsbResult<usize> {
+        let data: &[u8] = match r {
+            req::IDENTIFY_HOST => &[0, 7, 0, 16],
+            req::TPL_STAT => b"success\0",
+            req::READ_MEDIA => {
+                let n = (self.ram.len() - self.pos).min(amlogic::UPLOAD_SLOT);
+                out[4..8].copy_from_slice(&(n as u32).to_le_bytes());
+                self.payload = true;
+                return Ok(16);
+            }
+            _ => panic!("unexpected request {r}"),
+        };
+        out[..data.len()].copy_from_slice(data);
+        Ok(data.len())
+    }
+    fn bulk_write(&mut self, _: u8, data: &[u8]) -> UsbResult<()> {
+        self.ram.extend_from_slice(data);
+        self.ack = true;
+        Ok(())
+    }
+    fn bulk_read(&mut self, _: u8, _: &mut [u8]) -> UsbResult<()> {
+        unreachable!()
+    }
+    fn bulk_read_upto(&mut self, _: u8, out: &mut [u8]) -> UsbResult<usize> {
+        if std::mem::take(&mut self.payload) {
+            out.copy_from_slice(&self.ram[self.pos..self.pos + out.len()]);
+            self.pos += out.len();
+            return Ok(out.len());
+        }
+        let reply: &[u8] = if std::mem::take(&mut self.ack) {
+            b"OK!!\0"
+        } else {
+            b"success\0"
+        };
+        out[..reply.len()].copy_from_slice(reply);
+        Ok(reply.len())
+    }
+}
+
+#[test]
+fn backup_modify_fresh_and_restore() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let stock = std::env::var_os("CAPSULA_TEST_STOCK").map(PathBuf::from);
+    let flash = Rc::new(RefCell::new(Flash::new(stock.as_deref(), tmp.path())));
+    let original = Sha256::digest(&flash.borrow().nand);
+    let gadget = Gadget {
+        flash: flash.clone(),
+        ram: vec![],
+        pos: 0,
+        payload: false,
+        ack: false,
+    };
+    let mut s = AmlogicSession::new(gadget, 0x81, 2);
+    let env = tests::test_env(ID);
+    let live = live_layout_once_with(&env, &mut s).map_err(|e| match e {
+        PreflightError::Fatal(e) | PreflightError::Window(e) => e,
+    })?;
+    let OpenedCapture::Run(dir) = capture::open_or_start(tmp.path(), &env)? else {
+        panic!()
+    };
+    assert!(matches!(
+        capture::capture_pass(&mut s, &dir, &|_| {})?,
+        Pass::Interrupted(_)
+    ));
+    assert!(!dir.join("backup.json").exists());
+    assert!(dir.join("08_data.img.partial").metadata()?.len() > 8 * 1024 * 1024);
+    assert!(matches!(
+        capture::capture_pass(&mut s, &dir, &|_| {})?,
+        Pass::Done(_)
+    ));
+    let entry = jb_core::backup_catalog::read(&dir).unwrap();
+    let (plan, items, skipped) = RestorePlan::prepare(entry, ID)?;
+    assert!(skipped.is_empty());
+    assert_eq!(items.len(), 8);
+    assert_eq!(items.last().unwrap().partition, "bootloader");
+    for item in &items {
+        assert!(
+            std::fs::read(&item.image)? == flash.borrow().logical(&item.partition),
+            "{}",
+            item.partition
+        );
+    }
+    let data = live.partition("data").unwrap();
+    let base = dir.join(capture::image_file("data"));
+    let files = jb_core::overlay::overlay_files("roundtrip\n".into(), true);
+    let save = |name: &str, bytes: &[u8]| -> Result<()> {
+        if let Some(out) = std::env::var_os("CAPSULA_TEST_OUTPUT") {
+            use std::io::Write;
+            std::fs::File::create_new(Path::new(&out).join(name))?.write_all(bytes)?;
+        }
+        Ok(())
+    };
+    for (name, input) in [("modified.ubi", Some(base.as_path())), ("fresh.ubi", None)] {
+        let out = tmp.path().join(name);
+        let app = Amlogic::new();
+        app.build_data_image(input, &out, data.logical_size.into(), &files, &|_| {})?;
+        let image = read_checked(&out, data, &hex::encode(app.built_digest.take().unwrap()))?;
+        flash.borrow_mut().disconnect = Some(data.off as usize + 64 * P);
+        let before = flash.borrow().erases;
+        let mut retries = 0;
+        s = Amlogic::program(s, &live, data, &image, &|_| {}, |s| {
+            retries += 1;
+            Ok(s)
+        })?;
+        assert_eq!((flash.borrow().erases - before, retries), (1, 1));
+        let bytes = flash.borrow().logical("data");
+        assert!(bytes == image);
+        save(name, &bytes)?;
+    }
+    let erases = flash.borrow().erases;
+    for name in ["bootloader", "tpl"] {
+        let bytes = flash.borrow().logical(name);
+        s = Amlogic::program(
+            s,
+            &live,
+            live.partition(name).unwrap(),
+            &bytes,
+            &|_| {},
+            |_| panic!("unexpected reconnect"),
+        )?;
+    }
+    assert_eq!(flash.borrow().erases, erases);
+    // Destroy the modeled contents of every restorable partition first.
+    // The final digest also covers reserved areas and all bad PEBs.
+    {
+        let mut f = flash.borrow_mut();
+        for (_, start, end) in f.ranges.clone() {
+            for i in start..end {
+                if !f.bad.contains(&i) {
+                    f.nand[i * P..(i + 1) * P].fill(0x33);
+                }
+            }
+        }
+    }
+    for (rp, bytes) in plan.load(&live, &items)? {
+        s = Amlogic::program(s, &live, rp, &bytes, &|_| {}, |_| {
+            panic!("unexpected reconnect")
+        })?;
+    }
+    assert_eq!(flash.borrow().erases, erases + 8);
+    assert_eq!(Sha256::digest(&flash.borrow().nand), original);
+    save("restored.ubi", &flash.borrow().logical("data"))?;
+    flash.borrow_mut().corrupt = true;
+    let image = flash.borrow().logical("data");
+    let before = flash.borrow().erases;
+    let err = Amlogic::program(s, &live, data, &image, &|_| {}, |_| {
+        panic!("must not retry")
+    })
+    .err()
+    .unwrap();
+    assert!(format!("{err:#}").contains("отличается"));
+    assert_eq!(flash.borrow().erases, before + 1);
+    Ok(())
+}

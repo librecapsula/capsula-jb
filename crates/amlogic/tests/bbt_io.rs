@@ -241,3 +241,36 @@ fn good_runs_does_not_include_bad_blocks_and_validates_geometry() {
             .is_err()
     );
 }
+
+#[test]
+fn unchanged_marker_requires_confirmation_with_a_different_fill() {
+    for confirmed in [true, false] {
+        let mut steps = Vec::new();
+        for marker in [0xa5, 0x5a] {
+            steps.extend(id());
+            steps.extend(cmd(&format!(
+                "echo; mw.b {RAM_SCRATCH:#x} {marker:#x} {PEB_SIZE:#x}"
+            )));
+            steps.extend(cmd(&format!(
+                "echo; nand read {RAM_SCRATCH:#x} 0x0 {PEB_SIZE:#x}"
+            )));
+            steps.extend(uploaded_bytes(&vec![
+                if confirmed { 0xa5 } else { marker };
+                PEB_SIZE as usize
+            ]));
+        }
+        let mut s = session(steps);
+        let mut out = Vec::new();
+        let res = s.read_nand_good_runs(
+            &BadBlockTable::empty(),
+            0,
+            PEB_SIZE,
+            0,
+            PEB_SIZE,
+            &mut out,
+            &|_| {},
+        );
+        assert_eq!(res.is_ok(), confirmed);
+        assert_eq!(out.len(), if confirmed { PEB_SIZE as usize } else { 0 });
+    }
+}

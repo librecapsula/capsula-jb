@@ -50,7 +50,8 @@ cc = "1"
 
 # the amlogic data partition is UBI/UBIFS: read the capture, inject the
 # overlay, repack (mkfs.ubifs/ubinize-compatible, pure Rust)
-ubifs = "0.1"
+ubifs = "0.2.0"
+tempfile = "3"
 
 # cli / progress / gui
 clap = { version = "4", features = ["derive"] }

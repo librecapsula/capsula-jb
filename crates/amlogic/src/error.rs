@@ -42,6 +42,17 @@ pub enum Error {
     Io(#[from] std::io::Error),
 }
 
+impl Error {
+    /// Only lost transport permits a new USB window. A device rejection
+    /// or an invalid reply must not cause another erase.
+    pub fn is_transport_loss(&self) -> bool {
+        matches!(
+            self,
+            Self::Usb(_) | Self::DeviceNotFound | Self::PartialRead { .. }
+        )
+    }
+}
+
 impl From<nusb::Error> for Error {
     fn from(e: nusb::Error) -> Self {
         Error::Usb(e.to_string())

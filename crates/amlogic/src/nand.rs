@@ -54,6 +54,11 @@ impl<T: Transport> AmlogicSession<T> {
         name: &str,
         max_physical: u32,
     ) -> Result<usize> {
+        if crate::partition(name).is_none() || max_physical > NAND_SIZE {
+            return Err(Error::InvalidArgument(format!(
+                "invalid partition {name:?}"
+            )));
+        }
         self.bulk_cmd(&format!("echo; mw.b {RAM_SCRATCH:#x} 0xa5 0x8"))?;
         self.bulk_cmd(&format!("echo; store size {name} {RAM_SCRATCH:#x}"))?;
         let bytes = self.upload_read(RAM_SCRATCH, 8)?;
@@ -81,25 +86,7 @@ impl<T: Transport> AmlogicSession<T> {
         let mut raw = Vec::with_capacity(BBT_RSV_LEN as usize);
         for i in 0..(BBT_RSV_LEN / PEB_SIZE) {
             let off = BBT_RSV_OFF + i * PEB_SIZE;
-            self.identify()?;
-            self.bulk_cmd(&format!("echo; mw.b {RAM_SCRATCH:#x} 0xa5 {len:#x}"))?;
-            self.bulk_cmd(&format!(
-                "echo; nand read {RAM_SCRATCH:#x} {off:#x} {len:#x}"
-            ))?;
-            self.send_bulk_cmd(&format!("upload mem {RAM_SCRATCH:#x} normal {len:#x}"))?;
-            self.wait_bulk_status()?;
-            let mut buf = Vec::with_capacity(len);
-            let staged = self.upload_stream(len, &mut buf)?;
-            if staged != len {
-                return Err(Error::InvalidResponse(format!(
-                    "BBT PEB {i} at {off:#x}: uploaded {staged:#x} of {len:#x} bytes"
-                )));
-            }
-            if buf.iter().all(|&b| b == 0xa5) {
-                return Err(Error::InvalidResponse(format!(
-                    "BBT PEB {i} at {off:#x}: staging buffer still holds the sentinel"
-                )));
-            }
+            let buf = self.read_stage(off, len, 0xa5)?;
             raw.extend_from_slice(&buf);
         }
         Ok(raw)
@@ -109,6 +96,16 @@ impl<T: Transport> AmlogicSession<T> {
     pub fn read_bbt(&mut self) -> Result<BadBlockTable> {
         let raw = self.read_bbt_reserved()?;
         BadBlockTable::parse_rsv(&raw)
+    }
+
+    /// Never commit a prefix of a failed or short USB stage to a checkpoint.
+    fn read_stage(&mut self, off: u32, len: usize, sentinel: u8) -> Result<Vec<u8>> {
+        self.identify()?;
+        self.bulk_cmd(&format!(
+            "echo; mw.b {RAM_SCRATCH:#x} {sentinel:#x} {len:#x}"
+        ))?;
+        self.nand_read(RAM_SCRATCH, off, len)?;
+        self.upload_read(RAM_SCRATCH, len)
     }
 
     /// Read a logical range of a partition through BBT-resolved good
@@ -136,45 +133,17 @@ impl<T: Transport> AmlogicSession<T> {
         let mut written = 0usize;
         for run in runs {
             let len = run.len as usize;
-            self.identify()?;
-            self.bulk_cmd(&format!("echo; mw.b {RAM_SCRATCH:#x} 0xa5 {len:#x}"))?;
-            self.bulk_cmd(&format!(
-                "echo; nand read {RAM_SCRATCH:#x} {:#x} {len:#x}",
-                run.phys_off
-            ))?;
-            self.send_bulk_cmd(&format!("upload mem {RAM_SCRATCH:#x} normal {len:#x}"))?;
-            self.wait_bulk_status()?;
-            let mut buf = Vec::with_capacity(len);
-            let staged = match self.upload_stream(len, &mut buf) {
-                Ok(n) => n,
-                Err(e) => {
-                    if !buf.is_empty() {
-                        out.write_all(&buf)?;
-                        written += buf.len();
-                        progress(written);
-                    }
-                    return Err(e);
-                }
-            };
-            if staged != len {
-                if !buf.is_empty() {
-                    out.write_all(&buf)?;
-                    written += buf.len();
-                    progress(written);
-                }
+            let buf = self.read_stage(run.phys_off, len, 0xa5)?;
+            // A real region can consist entirely of the marker byte.
+            // Repeat with a different marker to distinguish untouched RAM.
+            if buf.iter().all(|&b| b == 0xa5) && self.read_stage(run.phys_off, len, 0x5a)? != buf {
                 return Err(Error::InvalidResponse(format!(
-                    "good run at {:#x}: uploaded {staged:#x} of {len:#x} bytes",
-                    run.phys_off
-                )));
-            }
-            if buf.iter().all(|&b| b == 0xa5) {
-                return Err(Error::InvalidResponse(format!(
-                    "good run at {:#x}: staging buffer still holds the sentinel",
+                    "good run at {:#x}: unstable read or untouched staging buffer",
                     run.phys_off
                 )));
             }
             out.write_all(&buf)?;
-            written += staged;
+            written += len;
             progress(written);
         }
         Ok(written)
@@ -184,11 +153,11 @@ impl<T: Transport> AmlogicSession<T> {
     /// address space (bad blocks are skipped on the way, but the range
     /// length is not extended; pass the full physical partition range).
     /// Idempotent: an interrupted window simply repeats the command in
-    /// the next one. Bounds are page multiples.
+    /// the next one. Bounds are erase-block multiples.
     pub fn nand_erase(&mut self, offset: u32, len: u32) -> Result<()> {
         if len == 0
-            || !offset.is_multiple_of(PAGE_SIZE)
-            || !len.is_multiple_of(PAGE_SIZE)
+            || !offset.is_multiple_of(PEB_SIZE)
+            || !len.is_multiple_of(PEB_SIZE)
             || offset as u64 + len as u64 > NAND_SIZE as u64
         {
             return Err(Error::InvalidArgument(

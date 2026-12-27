@@ -146,8 +146,7 @@ pub trait Platform {
         progress: ProgressFn,
     ) -> Result<()>;
 
-    /// Write the built image to the device; nothing is read back
-    /// afterwards.
+    /// Write the built image, including platform-specific verification.
     fn write_data_image(&mut self, image: &std::path::Path, progress: ProgressFn) -> Result<()>;
 
     /// The full-restore set of the connected column: every INTACT
@@ -161,7 +160,7 @@ pub trait Platform {
     /// be restored (plus the restorable platform metadata: the GPT and
     /// the idblock on rockchip; the device-unique AML-reserved areas
     /// and the environment on amlogic are NEVER written). Called after
-    /// the confirmation; nothing is verified afterwards.
+    /// the confirmation. The platform owns read-back verification.
     fn write_restore(&mut self, items: &[RestoreItem], progress: ProgressFn) -> Result<()>;
 
     /// Reboot the device and print the platform's final instructions.
@@ -215,13 +214,10 @@ pub fn jailbreak(
     Ok(())
 }
 
-/// The restore flow: write the verified capture of the data partition
-/// back to the device — the exact inverse of the jailbreak's write
-/// step. The overlay and everything written after the capture do not
-/// survive; the capture's own content (session files included) does.
-/// `--no-backup` is rejected by the CLI for this subcommand.
+/// Restore only an existing, verified capture. Never call ensure_backup:
+/// it can create a snapshot of the current device or replace a damaged
+/// backup with it, destroying the very rollback point we need.
 pub fn restore(platform: &mut dyn Platform, confirm: Confirm, progress: ProgressFn) -> Result<()> {
-    let _prepared = platform.ensure_backup(false, progress)?;
     let (items, skipped) = platform.restore_set()?;
     if items.is_empty() {
         bail!(
@@ -510,10 +506,7 @@ mod tests {
             confirmed.borrow().as_deref(),
             Some("restore; пропущены (захват нецелый): boot_b")
         );
-        assert_eq!(
-            *p.calls.borrow(),
-            vec!["prepare", "set", "restore_write", "finish"]
-        );
+        assert_eq!(*p.calls.borrow(), vec!["set", "restore_write", "finish"]);
         assert_eq!(*p.restored.borrow(), vec!["uboot", "testpart"]);
     }
 
@@ -527,7 +520,7 @@ mod tests {
             "{err}"
         );
         // nothing was written
-        assert_eq!(*p.calls.borrow(), vec!["prepare", "set"]);
+        assert_eq!(*p.calls.borrow(), vec!["set"]);
     }
 
     #[test]
@@ -540,7 +533,7 @@ mod tests {
             err.to_string().contains("нет ни одного целого образа"),
             "{err}"
         );
-        assert_eq!(*p.calls.borrow(), vec!["prepare", "set"]);
+        assert_eq!(*p.calls.borrow(), vec!["set"]);
     }
 
     #[test]
@@ -548,7 +541,7 @@ mod tests {
         let mut p = MockPlatform::new(None);
         let err = restore(&mut p, &|_| anyhow::bail!("прервано"), &noop).unwrap_err();
         assert_eq!(err.to_string(), "прервано");
-        assert_eq!(*p.calls.borrow(), vec!["prepare", "set"]);
+        assert_eq!(*p.calls.borrow(), vec!["set"]);
     }
 
     #[test]
