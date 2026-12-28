@@ -24,10 +24,11 @@ use anyhow::{Context, Result, anyhow, bail};
 use jb_core::backend::{Backend, ConnectError, DeviceDisconnected};
 use jb_core::backup_store::read_verified;
 use jb_core::config::Config;
+use jb_core::firmware::{BootSlot, FirmwareInfo, MAX_SYSTEM_SIZE};
 use jb_core::format::humansize;
 use jb_core::model::Model;
 use jb_core::overlay::OverlayFile;
-use jb_core::progress::{DeviceWait, ProgressFn};
+use jb_core::progress::{DeviceWait, Progress, ProgressFn};
 use jb_core::scenario::{BackupState, Platform, Prepared, RestoreItem, RestoreSet};
 use jb_core::session::Identity;
 use std::cell::Cell;
@@ -310,6 +311,8 @@ pub struct Amlogic {
     /// Last live layout validated for this connected board; used to
     /// re-check the BBT after a preflight reconnect.
     last_live: Option<LiveLayout>,
+    /// UBI parameters from the same active system as the live devinfo.
+    rootfs: Option<crate::swupdate::Rootfs>,
     restore: Option<RestorePlan>,
     built_digest: Cell<Option<[u8; 32]>>,
     wait: Option<Duration>,
@@ -323,6 +326,7 @@ impl Amlogic {
             env_raw: None,
             capture: None,
             last_live: None,
+            rootfs: None,
             restore: None,
             built_digest: Cell::new(None),
             wait: None,
@@ -374,6 +378,7 @@ impl Backend for Amlogic {
         self.capture = None;
         self.env_raw = None;
         self.last_live = None;
+        self.rootfs = None;
         self.restore = None;
         self.built_digest.set(None);
         let s = bring_up(wait, progress)?;
@@ -395,6 +400,27 @@ impl Backend for Amlogic {
 }
 
 impl Platform for Amlogic {
+    fn read_firmware(&mut self, progress: ProgressFn) -> Result<Option<FirmwareInfo>> {
+        self.rootfs = None;
+        let live = self.preflight_live_layout(progress)?;
+        let env = self.env_raw.as_deref().context(DeviceDisconnected)?;
+        let slot = crate::firmware::active_slot(capture::environment_text(env)?)?;
+        let s = self.session.take().context(DeviceDisconnected)?;
+        let (s, image) = read_active_system(s, &live, slot, progress, |old| {
+            Self::reconnect_verified(old, env, &live, progress)
+        })?;
+        self.session = Some(s);
+        let info = FirmwareInfo::from_device(slot, &image, crate::firmware::read_devinfo)?;
+        if info.check_version().is_err() {
+            // An unsupported volume layout prevents an update, but does
+            // not invalidate the firmware version we just read.
+            self.rootfs = crate::swupdate::Rootfs::read(&image)
+                .inspect_err(|e| log::warn!("обновление rootfs недоступно: {e:#}"))
+                .ok();
+        }
+        Ok(Some(info))
+    }
+
     fn ensure_backup(&mut self, no_backup: bool, progress: ProgressFn) -> Result<Prepared> {
         let env_raw = self.env_raw.clone().context(DeviceDisconnected)?;
         self.capture = None;
@@ -404,7 +430,7 @@ impl Platform for Amlogic {
         // including --no-backup and an already-finished backup: never
         // fall back to the hardcoded nominal map. Preflight retries
         // after a reconnect if the USB window expired while idle.
-        self.preflight_live_layout(progress)?;
+        let live = self.preflight_live_layout(progress)?;
         if no_backup {
             log::info!(
                 "--no-backup: бэкап не снимаю — data будет собран с нуля, \
@@ -436,7 +462,7 @@ impl Platform for Amlogic {
                     |s, dir| {
                         capture::capture_pass(s, dir, progress).context("проход захвата Amlogic")
                     },
-                    |s| reconnect_window(s, progress).context("перезаход в окно после исчерпания"),
+                    |s| Self::reconnect_verified(s, &env_raw, &live, progress),
                 )?;
                 (report, true)
             }
@@ -517,6 +543,64 @@ impl Platform for Amlogic {
         Ok(())
     }
 
+    fn update_firmware(
+        &mut self,
+        update: &jb_core::ota::Update,
+        progress: ProgressFn,
+    ) -> Result<()> {
+        let env = self.env_raw.as_deref().context(DeviceDisconnected)?;
+        let slot = update.slot();
+        anyhow::ensure!(
+            crate::firmware::active_slot(capture::environment_text(env)?)? == slot,
+            "активный слот изменился после проверки прошивки, обновление остановлено"
+        );
+        let (dir, Status::Complete) = self.capture.as_ref().context("нет захвата")?
+        else {
+            bail!("для обновления нужен полный бэкап");
+        };
+        let entry = jb_core::backup_catalog::read(dir).context("не удалось открыть бэкап")?;
+        entry.ensure_identity(Model::CapsulaMiniAmlogic, &capture::device_id(env)?)?;
+        let layout = self
+            .last_live
+            .as_ref()
+            .context("нет проверенной разметки")?;
+        let boot = layout
+            .partition(slot.boot_partition())
+            .context("нет boot")?;
+        let system = layout
+            .partition(slot.system_partition())
+            .context("нет system")?;
+        let previous = self
+            .rootfs
+            .as_ref()
+            .context("нет параметров активного rootfs")?;
+        // The backup must still cover this slot, but its UBI parameters
+        // can predate an update or a slot change.
+        let saved_size = entry
+            .read_image(&system.name, system.logical_size.into())?
+            .len();
+        anyhow::ensure!(
+            previous.size == system.logical_size as usize && saved_size == previous.size,
+            "изменился размер system"
+        );
+        let data = update.download(progress)?;
+        let images = crate::swupdate::prepare(&data, update, previous, boot.logical_size as usize)?;
+        drop(data);
+
+        // Download and UBIFS validation can outlive a USB window. Preflight
+        // again, including identity, BBT and layout before the first erase.
+        let live = self.preflight_live_layout(progress)?;
+        let boot = live.partition(slot.boot_partition()).context("нет boot")?;
+        let system = live
+            .partition(slot.system_partition())
+            .context("нет system")?;
+        let s = self.session.take().context(DeviceDisconnected)?;
+        let s = self.write_partition_one(s, &live, system, &images.system, progress)?;
+        let s = self.write_partition_one(s, &live, boot, &images.boot, progress)?;
+        self.session = Some(s);
+        Ok(())
+    }
+
     fn write_data_image(&mut self, image: &Path, progress: ProgressFn) -> Result<()> {
         self.write_partition_windowed("data", image, progress)
     }
@@ -580,10 +664,7 @@ impl Platform for Amlogic {
 
     fn wait_for_adb(&self, stable: Duration) -> Result<()> {
         let id = capture::device_id(self.env_raw.as_deref().context("нет окружения колонки")?)?;
-        log::info!(
-            "жду ADB-гаджет 18d1:4e26 колонки {id} на USB в течение {} с подряд",
-            stable.as_secs()
-        );
+        log::info!("жду ADB-гаджет 18d1:4e26 колонки {id} на USB");
         amlogic::monitor::wait_gadget_stable(&id, stable, self.wait).with_context(|| {
             format!("после записи не удалось подтвердить стабильное подключение ADB колонки {id}. Проверьте загрузку колонки и USB-кабель")
         })
@@ -608,6 +689,76 @@ impl Platform for Amlogic {
                 path.display()
             ),
             other => log::warn!("неожиданный статус захвата: {other:?}"),
+        }
+    }
+}
+
+/// Completed NAND runs survive a dropped window. Reconnect verifies the
+/// speaker, slot and BBT before resuming at the next logical byte.
+fn read_active_system<T: Transport>(
+    mut s: AmlogicSession<T>,
+    live: &LiveLayout,
+    slot: BootSlot,
+    progress: ProgressFn,
+    mut reconnect: impl FnMut(AmlogicSession<T>) -> Result<AmlogicSession<T>>,
+) -> Result<(AmlogicSession<T>, Vec<u8>)> {
+    let part = live
+        .partition(slot.system_partition())
+        .context("нет активного system")?;
+    let total = u64::from(part.logical_size);
+    anyhow::ensure!(
+        (1..=MAX_SYSTEM_SIZE).contains(&total),
+        "неверный размер {}",
+        part.name
+    );
+    let name = format!("чтение {}", part.name);
+    progress(Progress::TransferStart {
+        name: name.clone(),
+        bytes: total,
+    });
+    let mut image = Vec::with_capacity(total as usize);
+    let mut stalls = 0;
+    loop {
+        let start = image.len() as u32;
+        let remaining = part.logical_size - start;
+        match s.read_nand_good_runs(
+            &live.bbt,
+            part.off,
+            part.physical_size,
+            start,
+            remaining,
+            &mut image,
+            &|done| {
+                progress(Progress::TransferProgress {
+                    name: name.clone(),
+                    done: u64::from(start) + done as u64,
+                    total,
+                })
+            },
+        ) {
+            Ok(n) => {
+                anyhow::ensure!(
+                    n == remaining as usize && image.len() as u64 == total,
+                    "короткое чтение {}",
+                    part.name
+                );
+                progress(Progress::TransferDone { name });
+                return Ok((s, image));
+            }
+            Err(e) if e.is_transport_loss() => {
+                stalls = if image.len() == start as usize {
+                    stalls + 1
+                } else {
+                    0
+                };
+                anyhow::ensure!(
+                    stalls < MAX_STALLED_WINDOWS,
+                    "не удалось прочитать {}: {e}",
+                    part.name
+                );
+                s = reconnect(s)?;
+            }
+            Err(e) => return Err(e.into()),
         }
     }
 }
@@ -706,6 +857,16 @@ fn verify_reconnect_identity_bbt_with<S: PreflightSession>(
              продолжать нельзя"
         )));
     }
+    // A cold re-entry can change the boot decision even on the same board.
+    // Do not continue a write using a slot selected before the reconnect.
+    let slot = |raw: &[u8]| capture::environment_text(raw).and_then(crate::firmware::active_slot);
+    if let Ok(expected) = slot(expected_env_raw)
+        && slot(&fresh_env).ok() != Some(expected)
+    {
+        return Err(PreflightError::Fatal(anyhow!(
+            "после переподключения не удалось подтвердить активный слот {expected}"
+        )));
+    }
     if let Some(expected_bbt) = expected_bbt {
         let bbt_raw = s
             .preflight_bbt()
@@ -797,18 +958,18 @@ impl Amlogic {
         )
     }
 
-    /// Validate the device and its BBT before reusing a live layout.
-    fn verify_reconnected(
-        &self,
-        s: &mut AmlogicSession<NusbTransport>,
+    /// A capture may leave this session open for the firmware check.
+    /// Always confirm the boot selection against the connected device,
+    /// even if the capture being resumed was made on another slot.
+    fn reconnect_verified(
+        old: AmlogicSession<NusbTransport>,
+        env_raw: &[u8],
         live: &LiveLayout,
-    ) -> Result<()> {
-        let env_raw = self
-            .env_raw
-            .as_deref()
-            .ok_or_else(|| anyhow!("окружение устройства потеряно"))?;
-        match verify_reconnect_identity_bbt_with(env_raw, s, Some(&live.bbt)) {
-            Ok(()) => Ok(()),
+        progress: ProgressFn,
+    ) -> Result<AmlogicSession<NusbTransport>> {
+        let mut fresh = reconnect_window(old, progress)?;
+        match verify_reconnect_identity_bbt_with(env_raw, &mut fresh, Some(&live.bbt)) {
+            Ok(()) => Ok(fresh),
             Err(PreflightError::Window(e)) | Err(PreflightError::Fatal(e)) => {
                 Err(e.context("проверка после переподключения"))
             }
@@ -826,10 +987,9 @@ impl Amlogic {
         image: &[u8],
         progress: ProgressFn,
     ) -> Result<AmlogicSession<NusbTransport>> {
+        let env = self.env_raw.as_deref().context(DeviceDisconnected)?;
         Self::program(s, live, rp, image, progress, |old| {
-            let mut fresh = reconnect_window(old, progress)?;
-            self.verify_reconnected(&mut fresh, live)?;
-            Ok(fresh)
+            Self::reconnect_verified(old, env, live, progress)
         })
     }
 
@@ -1285,6 +1445,21 @@ mod tests {
             assert_eq!(result.err().unwrap().to_string(), "прервано пользователем");
             assert!(platform.session.is_none());
         }
+    }
+
+    #[test]
+    fn reconnect_rejects_a_changed_boot_slot_before_resuming_writes() {
+        let env = |slot| {
+            crate::test_support::env_bytes(&format!(
+                "deviceid=0306629AC6F0EF55\nactive_slot=_{slot}\n"
+            ))
+        };
+        let mut fresh = ScriptedSession::new("fresh", Rc::default());
+        fresh.env.push_back(Ok(env('b')));
+        assert!(matches!(
+            verify_reconnect_identity_bbt_with(&env('a'), &mut fresh, Some(&BadBlockTable::empty())),
+            Err(PreflightError::Fatal(e)) if e.to_string().contains("слот A")
+        ));
     }
 
     #[test]

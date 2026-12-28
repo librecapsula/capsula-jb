@@ -8,7 +8,9 @@ pub(super) fn view<'a>(app: &App, prompt: &'a Confirm) -> View<'a> {
     let (title, body, accept, accent) = match prompt {
         Confirm::Firmware(reason) => (
             match reason {
-                jb_core::firmware::FirmwareError::Incompatible(_) => "Необходимо обновить прошивку",
+                jb_core::firmware::FirmwareError::Incompatible(_) => {
+                    "Для обновления включите бэкап"
+                }
                 jb_core::firmware::FirmwareError::Unknown => "Версия прошивки неизвестна",
             },
             column![
@@ -30,11 +32,15 @@ pub(super) fn view<'a>(app: &App, prompt: &'a Confirm) -> View<'a> {
             SUCCESS,
         ),
         Confirm::Write { plan, .. } => {
-            let mut body = column![
-                text(format!("{} · {}", plan.partition, humansize(plan.size))).font(BOLD),
-                text(&plan.mode),
-            ]
-            .spacing(12);
+            let mut body = column![].spacing(12);
+            if let Some(update) = &plan.update {
+                body = body.push(text(update.description())).push(text(
+                    "Затем без перезагрузки будет записан образ с оверлеем.",
+                ));
+            }
+            body = body
+                .push(text(format!("{} · {}", plan.partition, humansize(plan.size))).font(BOLD))
+                .push(text(&plan.mode));
             if plan.fresh && !plan.restore {
                 body =
                     body.push(text("Текущие данные раздела будут удалены.").style(DANGER.text()));
@@ -44,7 +50,14 @@ pub(super) fn view<'a>(app: &App, prompt: &'a Confirm) -> View<'a> {
             }
             body = body
                 .push(text("Запись ещё не началась. Можно отменить операцию.").style(MUTED.text()));
-            if plan.restore {
+            if plan.update.is_some() {
+                (
+                    "Обновить прошивку и продолжить?",
+                    body,
+                    "Обновить и записать",
+                    DANGER,
+                )
+            } else if plan.restore {
                 ("Восстановить из бэкапа?", body, "Восстановить", DANGER)
             } else {
                 ("Записать образ на колонку?", body, "Записать", DANGER)

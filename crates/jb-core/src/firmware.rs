@@ -1,4 +1,4 @@
-//! Buildroot firmware metadata from the boot slot recorded in a backup.
+//! Buildroot firmware metadata from a live or backed-up system partition.
 //! Never execute the captured binary or search the whole partition for
 //! version strings: other programs and stale blocks have their own versions.
 
@@ -8,9 +8,10 @@ use std::fmt;
 
 pub const DEVINFO: &str = "/usr/bin/devinfo";
 pub const MAX_DEVINFO_SIZE: u64 = 1024 * 1024;
+pub const MAX_SYSTEM_SIZE: u64 = 64 * 1024 * 1024;
 pub const REQUIRED_VERSION: &str = "44.90";
 
-/// Boot selection recorded at capture time.
+/// Boot selection from the same source as the system image.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BootSlot {
     A,
@@ -18,6 +19,20 @@ pub enum BootSlot {
 }
 
 impl BootSlot {
+    pub fn boot_partition(self) -> &'static str {
+        match self {
+            Self::A => "boot_a",
+            Self::B => "boot_b",
+        }
+    }
+
+    pub fn vbmeta_partition(self) -> &'static str {
+        match self {
+            Self::A => "vbmeta_a",
+            Self::B => "vbmeta_b",
+        }
+    }
+
     pub fn system_partition(self) -> &'static str {
         match self {
             Self::A => "system_a",
@@ -39,10 +54,10 @@ impl fmt::Display for BootSlot {
 /// for inspection and restore.
 #[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
 pub enum FirmwareError {
-    #[error("В бэкапе версия {0}. Для продолжения нужна прошивка {REQUIRED_VERSION}.")]
+    #[error("На колонке версия {0}. Для установки {REQUIRED_VERSION} нужен полный бэкап.")]
     Incompatible(String),
     #[error(
-        "Не удалось определить версию прошивки в бэкапе. Для продолжения нужна версия {REQUIRED_VERSION}."
+        "Не удалось определить версию прошивки на колонке. Для продолжения нужна версия {REQUIRED_VERSION}."
     )]
     Unknown,
 }
@@ -96,10 +111,24 @@ impl FirmwareInfo {
     ) -> Result<Self> {
         let partition = active_slot.system_partition();
         entry
-            .read_image(partition, 64 * 1024 * 1024)
+            .read_image(partition, MAX_SYSTEM_SIZE)
             .and_then(|image| read_devinfo(&image))
             .and_then(|data| Self::from_devinfo(active_slot, &data))
             .with_context(|| format!("ACTIVE_SLOT={active_slot} ({partition})"))
+    }
+
+    /// Decode only bytes read from the active partition on this device.
+    /// Malformed filesystem data must not take the session worker down.
+    pub fn from_device(
+        active_slot: BootSlot,
+        image: &[u8],
+        read_devinfo: fn(&[u8]) -> Result<Vec<u8>>,
+    ) -> Result<Self> {
+        std::panic::catch_unwind(|| read_devinfo(image))
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("ошибка разбора образа")))
+            .and_then(|data| Self::from_devinfo(active_slot, &data))
+            .context(active_slot.system_partition())
+            .context(FirmwareError::Unknown)
     }
 
     pub fn check_version(&self) -> Result<(), FirmwareError> {
@@ -113,7 +142,7 @@ impl FirmwareInfo {
     /// In the stock devinfo ELF, each string literal immediately precedes
     /// its printf format (with optional NUL padding). The order of the
     /// fields changed between releases. Match exact formats independently.
-    fn from_devinfo(active_slot: BootSlot, data: &[u8]) -> Result<Self> {
+    pub(crate) fn from_devinfo(active_slot: BootSlot, data: &[u8]) -> Result<Self> {
         ensure!(
             data.starts_with(b"\x7fELF") && data.len() as u64 <= MAX_DEVINFO_SIZE,
             "неизвестный формат {DEVINFO}"

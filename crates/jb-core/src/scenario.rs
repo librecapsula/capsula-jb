@@ -1,7 +1,7 @@
 //! The platform-agnostic jailbreak scenario. One skeleton drives the
-//! flow — ensure the backup (session + capture) → check firmware → measure the data
-//! partition → confirm → build the image → write → finish — and a
-//! platform fills in the device-specific steps through the [`Platform`]
+//! flow — ensure the backup → check firmware → measure data → confirm →
+//! build data → optionally install a stock OTA → write data → finish.
+//! A platform fills in the device-specific steps through the [`Platform`]
 //! trait. The session bring-up itself is the backend's
 //! [`crate::backend::Backend::connect`]: the scenario starts with the
 //! device already connected. The same skeleton also runs the
@@ -11,6 +11,8 @@
 //! reboot. A restored stock image may have no ADB service.
 
 use crate::backup_catalog::{BackupEntry, Status};
+use crate::firmware::FirmwareInfo;
+use crate::ota::Update;
 use crate::overlay::{self, OverlayFile};
 use crate::progress::ProgressFn;
 use anyhow::{Context, Result, bail};
@@ -130,20 +132,28 @@ pub struct WritePlan {
     /// The plan restores the verified capture instead of writing a
     /// patched image.
     pub restore: bool,
+    /// Optional stock firmware installation covered by the same consent.
+    pub update: Option<Update>,
     /// The full human description of the write mode.
     pub mode: String,
 }
 
 /// Confirmation callback: log the prompt and ask; an error aborts the
-/// run before anything is written. Skipped entirely by the caller when
-/// --yes is given.
+/// run before anything is written. The CLI accepts the plan with --yes.
 pub type Confirm<'a> = &'a dyn Fn(&WritePlan) -> Result<()>;
+
+/// Resolve the live firmware and verify rollback coverage before confirmation.
+pub type CheckFirmware<'a> = &'a dyn Fn(&mut dyn Platform, &Prepared) -> Result<Option<Update>>;
 
 /// The device-specific steps of the scenario: every hook may talk to
 /// the device (on amlogic, through reconnect windows) — the skeleton
 /// only fixes the order. The device is already connected
 /// ([`crate::backend::Backend::connect`]) when the hooks run.
 pub trait Platform {
+    /// Read the active system from the speaker. Only a restricted loader
+    /// that cannot access system may return None. Read errors must propagate.
+    fn read_firmware(&mut self, progress: ProgressFn) -> Result<Option<FirmwareInfo>>;
+
     /// Settle the backup: capture it (a checkpoint loop where the
     /// platform needs one) or find the verified capture of this column.
     /// `no_backup` skips both the check and the capture; the session
@@ -177,6 +187,9 @@ pub trait Platform {
         files: &[OverlayFile],
         progress: ProgressFn,
     ) -> Result<()>;
+
+    /// Download, validate and install the stock slot images without rebooting.
+    fn update_firmware(&mut self, update: &Update, progress: ProgressFn) -> Result<()>;
 
     /// Write the built image, including platform-specific verification.
     fn write_data_image(&mut self, image: &Path, progress: ProgressFn) -> Result<()>;
@@ -243,16 +256,16 @@ impl RestoreSet {
 
 /// The jailbreak flow over any platform. The overlay file set (adbd +
 /// the gadget flag + the jailbreak marker) is platform-independent and
-/// built here.
+/// built here. Return the stock update, if installed and verified.
 pub fn jailbreak(
     platform: &mut dyn Platform,
     params: &Params,
-    check_firmware: &dyn Fn(&Prepared) -> Result<()>,
+    check_firmware: CheckFirmware,
     confirm: Confirm,
     progress: ProgressFn,
-) -> Result<()> {
+) -> Result<Option<Update>> {
     let prepared = platform.ensure_backup(params.no_backup, progress)?;
-    check_firmware(&prepared)?;
+    let update = check_firmware(platform, &prepared)?;
     let size = platform.data_size(progress)?;
     let base = prepared
         .base
@@ -265,6 +278,7 @@ pub fn jailbreak(
         fresh,
         no_backup: params.no_backup,
         restore: false,
+        update,
         mode: platform.describe_write(fresh, params.no_backup),
     };
     // Nothing has been written at this point, so a refusal is safe.
@@ -272,7 +286,17 @@ pub fn jailbreak(
 
     let files = overlay::overlay_files(overlay_marker(), params.adbd);
     let out = Path::new("work").join("userdata.img");
+    // A bad overlay or a full work disk must fail before the first flash write.
     platform.build_data_image(base, &out, size, &files, progress)?;
+    if let Some(update) = &plan.update {
+        platform
+            .update_firmware(update, progress)
+            .context("обновление прошивки")?;
+        log::info!(
+            "прошивка записана и проверена, перехожу к записи {}",
+            plan.partition
+        );
+    }
     platform.write_data_image(&out, progress)?;
     platform.finish(progress)?;
     if params.adbd {
@@ -282,7 +306,7 @@ pub fn jailbreak(
     } else {
         log::info!("прошивка завершена без проверки ADB");
     }
-    Ok(())
+    Ok(plan.update)
 }
 
 /// Restore only an existing, verified capture. Never call ensure_backup:
@@ -321,6 +345,7 @@ pub fn restore(platform: &mut dyn Platform, confirm: Confirm, progress: Progress
         fresh: false,
         no_backup: false,
         restore: true,
+        update: None,
         mode,
     };
     // Nothing has been written at this point, so a refusal is safe.

@@ -2,12 +2,12 @@ use super::{BLUE, BOLD, DANGER, INK, MUTED, SUCCESS, View, WARNING, action, pane
 use crate::app::{App, Busy, Focus, Message};
 use iced::widget::{checkbox, column, container, row, space, text};
 use iced::{Center, Fill, Right};
-use jb_core::firmware::BootSlot;
 use jb_core::scenario::BackupState;
 
 pub(super) fn view(app: &App) -> View<'_> {
     let identity = app.identity.as_ref().expect("connected speaker");
     let status = match app.busy {
+        Busy::InspectDevice => "Читаем версию прошивки…",
         Busy::InspectBackup => "Проверяем бэкап…",
         Busy::Backup => "Снимаем бэкап…",
         Busy::Jailbreak => "Выполняем прошивку…",
@@ -17,8 +17,7 @@ pub(super) fn view(app: &App) -> View<'_> {
         Busy::None if app.session.is_none() => "Сессия завершена",
         Busy::None => "Подключено",
     };
-    let firmware = app.session.as_ref().and_then(|s| s.firmware());
-    let slot = firmware.as_ref().map(|info| info.active_slot);
+    let firmware = app.session.as_ref().and_then(|s| s.device_firmware());
     let detail = |value| text(value).size(14).style(MUTED.text());
     let mut details = row![detail(identity.key.as_str())]
         .spacing(6)
@@ -33,7 +32,14 @@ pub(super) fn view(app: &App) -> View<'_> {
             .push(detail("/"))
             .push(text(info.platform).size(14).style(MUTED.text()))
             .push(detail("/"))
-            .push(text(info.fw_version).size(14).style(color.text()));
+            .push(text(info.fw_version).size(14).style(color.text()))
+            .push(
+                text(format!("· слот {}", info.active_slot))
+                    .size(14)
+                    .style(MUTED.text()),
+            );
+    } else if app.busy != Busy::InspectDevice && !app.done {
+        details = details.push(detail("/")).push(detail("Версия неизвестна"));
     }
     let mut device = column![
         row![
@@ -56,14 +62,6 @@ pub(super) fn view(app: &App) -> View<'_> {
         .align_y(Center)
     ]
     .spacing(6);
-    if slot.is_none()
-        && app
-            .session
-            .as_ref()
-            .is_some_and(|s| s.check_firmware().is_err())
-    {
-        device = device.push(text("Версия прошивки в бэкапе неизвестна.").style(WARNING.text()));
-    }
     if identity.firstgen {
         device =
             device.push(text("Первое поколение. Полный бэкап невозможен.").style(WARNING.text()));
@@ -71,20 +69,14 @@ pub(super) fn view(app: &App) -> View<'_> {
     for caveat in &identity.caveats {
         device = device.push(text(caveat).size(14).style(WARNING.text()));
     }
-    column![device, row![backups(app, slot), settings(app)].spacing(16),]
+    column![device, row![backups(app), settings(app)].spacing(16),]
         .spacing(14)
         .width(Fill)
         .into()
 }
 
-fn backups(app: &App, slot: Option<BootSlot>) -> View<'_> {
-    let mut heading = row![text("Бэкап колонки").font(BOLD).size(18)].align_y(Center);
-    if let Some(slot) = slot {
-        heading = heading
-            .push(space::horizontal())
-            .push(text(format!("Слот {slot}")).size(14).style(MUTED.text()));
-    }
-    let mut info = column![heading].spacing(6);
+fn backups(app: &App) -> View<'_> {
+    let mut info = column![text("Бэкап колонки").font(BOLD).size(18)].spacing(6);
     match &app.backup {
         None => info = info.push(text("Проверяем каталог…").style(MUTED.text())),
         Some(BackupState::None) => {
@@ -108,7 +100,21 @@ fn backups(app: &App, slot: Option<BootSlot>) -> View<'_> {
                 .push(text(hint).size(14).style(MUTED.text()));
         }
         Some(BackupState::Complete { .. }) => {
-            info = info.push(text("Полный бэкап").style(SUCCESS.text()))
+            let version = match app.session.as_ref().and_then(|s| s.backup_firmware()) {
+                Some(saved) => format!("Версия {} · слот {}", saved.fw_version, saved.active_slot),
+                None if matches!(app.busy, Busy::InspectDevice | Busy::InspectBackup) => {
+                    "Проверка…".into()
+                }
+                None => "Версия неизвестна".into(),
+            };
+            info = info.push(
+                row![
+                    text("Полный бэкап").style(SUCCESS.text()),
+                    space::horizontal(),
+                    text(version).size(14).style(MUTED.text())
+                ]
+                .align_y(Center),
+            )
         }
         Some(BackupState::Partial { why, .. }) => {
             info = info.push(text("Бэкап с ограничениями").style(WARNING.text()));

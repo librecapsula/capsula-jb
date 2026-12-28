@@ -1,4 +1,4 @@
-//! Read only the active Buildroot rootfs from the Mini's NAND capture.
+//! Read only the active Buildroot rootfs from the Mini's NAND or a capture.
 
 use anyhow::{Context, Result, bail, ensure};
 use jb_core::backup_catalog::BackupEntry;
@@ -14,7 +14,7 @@ pub fn read(entry: &BackupEntry) -> Result<FirmwareInfo> {
 
 /// Unlike DTB probing, falling back to the other slot would silently
 /// report a different firmware. Require all available hints to agree.
-fn active_slot(env: &str) -> Result<BootSlot> {
+pub(crate) fn active_slot(env: &str) -> Result<BootSlot> {
     let mut selected = None;
     for line in env.lines() {
         let slot = match line.split_once('=') {
@@ -32,7 +32,7 @@ fn active_slot(env: &str) -> Result<BootSlot> {
     selected.context("нет активного слота в окружении U-Boot")
 }
 
-fn read_devinfo(image: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn read_devinfo(image: &[u8]) -> Result<Vec<u8>> {
     let geom = UbiGeometry::from_peb_size(amlogic::bbt::PEB_SIZE, amlogic::nand::PAGE_SIZE);
     let dump = Dump::parse(image, geom)?;
     let (id, volume) = dump

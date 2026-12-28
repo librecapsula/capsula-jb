@@ -1,7 +1,6 @@
 //! capsula-jb — the VK Capsula userspace jailbreak CLI: backup /
 //! userdata-overlay / monitor. The data partition is not signed and is
-//! freely rewritable — the overlay with adbd goes into it, everything
-//! else stays untouched.
+//! freely rewritable. A stock OTA can precede the overlay write.
 
 mod backend;
 mod logging;
@@ -50,7 +49,7 @@ struct Cli {
     #[arg(long, value_name = "SEC", default_value = "0", global = true)]
     wait: u64,
 
-    /// Do not ask for confirmation before writing userdata (for scripts)
+    /// Confirm writes, including a proposed stock firmware update (for scripts)
     #[arg(long, global = true)]
     yes: bool,
 
@@ -272,8 +271,11 @@ fn run(cli: Cli, wait: Option<Duration>) -> anyhow::Result<()> {
 /// refusal is safe. One wording for all platforms: the partition name,
 /// size and mode description come from the platform's WritePlan.
 fn confirm_write(plan: &WritePlan, yes: bool) -> anyhow::Result<()> {
-    if yes {
-        return Ok(());
+    if let Some(update) = &plan.update {
+        log::warn!(
+            "{} Затем без перезагрузки будет записан образ с оверлеем.",
+            update.description()
+        );
     }
     let verb = if plan.restore {
         "восстановление"
@@ -286,7 +288,14 @@ fn confirm_write(plan: &WritePlan, yes: bool) -> anyhow::Result<()> {
         humansize(plan.size),
         plan.mode
     );
-    log::info!("продолжить? [y/N]");
+    if yes {
+        return Ok(());
+    }
+    if plan.update.is_some() {
+        log::warn!("обновить прошивку и продолжить запись? [y/N]");
+    } else {
+        log::info!("продолжить? [y/N]");
+    }
     ask_yes("записи", "ничего не записано")
 }
 

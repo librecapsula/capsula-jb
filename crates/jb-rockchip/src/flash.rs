@@ -138,3 +138,37 @@ fn write_chunks<T: Transport>(
     });
     Ok(())
 }
+
+/// Firmware must read back byte-for-byte before moving to the next partition.
+pub fn write_verified<T: Transport>(
+    s: &mut LoaderSession<T>,
+    lba: u32,
+    name: &str,
+    data: &[u8],
+    progress: ProgressFn,
+) -> rockusb::Result<()> {
+    write_lba_image(s, lba, name, data, progress)?;
+    let name = format!("проверка {name}");
+    let sectors = (data.len() / 512) as u64;
+    progress(Progress::PartitionStart {
+        name: name.clone(),
+        sectors,
+    });
+    let mut done = 0;
+    let mut buf = vec![0; data.len().min(CHUNK_SECTORS as usize * 512)];
+    for expected in data.chunks(buf.len()) {
+        let actual = &mut buf[..expected.len()];
+        s.read_lba(lba + done as u32, actual)?;
+        if actual != expected {
+            return Err(UsbError::Loader(format!("{name}: данные не совпадают")));
+        }
+        done += (expected.len() / 512) as u64;
+        progress(Progress::PartitionProgress {
+            name: name.clone(),
+            done,
+            total: sectors,
+        });
+    }
+    progress(Progress::PartitionDone { name });
+    Ok(())
+}

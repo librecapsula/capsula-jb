@@ -2,10 +2,12 @@
 
 use super::*;
 use iced::keyboard::{Key, Modifiers, key::Named};
+use jb_core::firmware::{BootSlot, FirmwareInfo};
+use jb_core::ota::Update;
 use jb_core::session::Decision;
 use std::sync::mpsc::{Receiver, channel};
 
-fn pending_write() -> (App, Receiver<Decision>) {
+fn pending_write(update: Option<Update>) -> (App, Receiver<Decision>) {
     let mut app = App::new(|_| panic!("unexpected session"));
     app.on_session_event(Event::DeviceConnected {
         identity: Identity {
@@ -22,8 +24,9 @@ fn pending_write() -> (App, Receiver<Decision>) {
             partition: "data",
             size: 4096,
             fresh: true,
-            no_backup: true,
+            no_backup: update.is_none(),
             restore: false,
+            update,
             mode: String::new(),
         },
         reply,
@@ -33,10 +36,22 @@ fn pending_write() -> (App, Receiver<Decision>) {
 
 #[test]
 fn repeated_enter_cannot_approve_a_write_or_deletion() {
-    let (mut app, answer) = pending_write();
-    app.on_key(Key::Named(Named::Enter), Modifiers::default());
-    assert_eq!(answer.try_recv().unwrap(), Decision::Abort);
+    let update = Update::new(
+        Model::Capsula,
+        FirmwareInfo {
+            active_slot: BootSlot::A,
+            platform: "Capsule-14".into(),
+            fw_version: "41.4".into(),
+        },
+    )
+    .unwrap();
+    for offer in [None, Some(update)] {
+        let (mut app, answer) = pending_write(offer);
+        app.on_key(Key::Named(Named::Enter), Modifiers::default());
+        assert_eq!(answer.try_recv().unwrap(), Decision::Abort);
+    }
 
+    let mut app = App::new(|_| panic!("unexpected session"));
     app.show_prompt(Confirm::DeleteBackup {
         dir: PathBuf::new(),
     });
@@ -45,7 +60,7 @@ fn repeated_enter_cannot_approve_a_write_or_deletion() {
 
 #[test]
 fn confirmed_write_cannot_be_cancelled_during_reconnect() {
-    let (mut app, answer) = pending_write();
+    let (mut app, answer) = pending_write(None);
     app.activate(Focus::ModalOk);
     assert_eq!(answer.try_recv().unwrap(), Decision::Proceed);
 

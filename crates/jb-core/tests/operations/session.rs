@@ -1,7 +1,7 @@
 use super::{Call, Device, SERIAL, catalog};
 use anyhow::{Result, anyhow};
 use jb_core::backend::ConnectError;
-use jb_core::firmware::{FirmwareError, REQUIRED_VERSION};
+use jb_core::firmware::{BootSlot, FirmwareError, REQUIRED_VERSION};
 use jb_core::progress::{DeviceWait, Progress};
 use jb_core::scenario::{BackupState, Params};
 use jb_core::session::{Command, Decision, Event, Session};
@@ -127,70 +127,273 @@ fn declined_or_expired_connection_does_not_run_queued_commands() {
 }
 
 #[test]
-fn manual_backup_allows_flash_but_replacing_the_manifest_invalidates_the_version() {
+fn settings_read_the_device_without_a_backup_and_keep_it_when_the_manifest_changes() {
     let dir = tempdir().unwrap();
     let device = Device {
-        capture: Some((dir.path().to_owned(), REQUIRED_VERSION)),
+        live: Some((BootSlot::B, REQUIRED_VERSION)),
+        capture: Some((dir.path().to_owned(), "32.70")),
         ..Device::default()
     };
+    let trace = device.trace.clone();
     let session = Session::spawn(Box::new(device), None);
+    session.command(Command::InspectDevice);
     assert!(matches!(connected(&session), BackupState::None));
+    finished(&session).unwrap();
+    assert_eq!(trace.take(), [Call::ReadFirmware]);
+    assert!(session.backup_firmware().is_none());
+    let live = session.device_firmware().unwrap();
+    assert_eq!(live.active_slot, BootSlot::B);
+    assert_eq!(live.fw_version, REQUIRED_VERSION);
+
     session.command(Command::Backup);
     finished(&session).unwrap();
-    assert_eq!(session.firmware().unwrap().fw_version, REQUIRED_VERSION);
-
-    session.command(Command::Jailbreak(Params::default()));
-    let Event::ConfirmRequested { reply, .. } = next(&session) else {
-        panic!("no write prompt")
-    };
-    drop(reply); // Losing the UI must never imply consent.
-    finished(&session).unwrap_err();
-
+    assert_eq!(trace.take(), [Call::Backup, Call::Report]);
     // Same directory, timestamp and file length, different image digest.
-    catalog::publish_system(dir.path(), "45.00");
-    session.command(Command::Jailbreak(Params::default()));
-    let error = finished(&session).unwrap_err();
-    assert_eq!(
-        error.downcast::<FirmwareError>().unwrap(),
-        FirmwareError::Incompatible("45.00".into())
-    );
+    for version in ["32.70", "45.00"] {
+        if version == "45.00" {
+            catalog::publish_system(dir.path(), version);
+        }
+        session.command(Command::Jailbreak(Params::default()));
+        let Event::ConfirmRequested { plan, reply } = next(&session) else {
+            panic!("no write prompt")
+        };
+        assert!(plan.update.is_none());
+        assert_eq!(trace.take(), [Call::Backup, Call::Measure]);
+        let saved = session.backup_firmware().unwrap();
+        assert_eq!(saved.active_slot, BootSlot::A);
+        assert_eq!(saved.fw_version, version);
+        drop(reply); // Losing the UI must never imply consent.
+        finished(&session).unwrap_err();
+    }
+    session.forget_backup();
+    assert!(session.backup_firmware().is_none());
+    assert_eq!(session.device_firmware(), Some(live));
 }
 
 #[test]
-fn incompatible_or_unknown_firmware_stops_automatic_flash_before_confirmation() {
-    for (version, reason) in [
-        ("32.7-prod", FirmwareError::Incompatible("32.7-prod".into())),
-        ("invalid", FirmwareError::Unknown),
+fn existing_old_or_unrecognised_backup_does_not_trigger_an_update_on_44_90() {
+    for (saved, no_backup) in [
+        ("32.7-prod", false),
+        ("invalid", false),
+        ("32.7-prod", true),
+    ] {
+        let dir = tempdir().unwrap();
+        let entry = catalog::publish_system(dir.path(), saved);
+        let device = Device {
+            live: Some((BootSlot::A, REQUIRED_VERSION)),
+            capture: Some((dir.path().to_owned(), saved)),
+            ..Device::default()
+        };
+        let trace = device.trace.clone();
+        let session = Session::spawn(Box::new(device), None);
+        connected(&session);
+        session.command(Command::InspectDevice);
+        finished(&session).unwrap();
+        session.command(Command::InspectBackup);
+        finished(&session).unwrap();
+        assert_eq!(trace.take(), [Call::ReadFirmware]);
+        session.command(Command::Jailbreak(Params {
+            no_backup,
+            adbd: false,
+            ..Params::default()
+        }));
+        let Event::ConfirmRequested { plan, reply } = next(&session) else {
+            panic!("no write prompt")
+        };
+        assert!(plan.update.is_none());
+        reply.send(Decision::Proceed).unwrap();
+        finished(&session).unwrap();
+        assert_eq!(
+            trace.take(),
+            [
+                if no_backup {
+                    Call::SkipBackup
+                } else {
+                    Call::Backup
+                },
+                Call::Measure,
+                Call::Build {
+                    base: None,
+                    adbd: false
+                },
+                Call::Write,
+                Call::Reboot
+            ]
+        );
+        assert_eq!(
+            jb_core::backup_catalog::read(dir.path()).unwrap().manifest,
+            entry.manifest
+        );
+    }
+}
+
+#[test]
+fn missing_rollback_image_stops_before_offering_an_update() {
+    let dir = tempdir().unwrap();
+    let mut entry = catalog::publish_system(dir.path(), REQUIRED_VERSION);
+    entry.manifest.images.retain(|i| i.partition != "vbmeta_b");
+    jb_core::backup_catalog::publish(dir.path(), entry.manifest).unwrap();
+    let device = Device {
+        live: Some((BootSlot::B, "41.4")),
+        capture: Some((dir.path().to_owned(), REQUIRED_VERSION)),
+        ..Device::default()
+    };
+    let trace = device.trace.clone();
+    let session = Session::spawn(Box::new(device), None);
+    connected(&session);
+    session.command(Command::Jailbreak(Params::default()));
+    let error = finished(&session).unwrap_err();
+    assert!(format!("{error:#}").contains("vbmeta_b"));
+    assert_eq!(trace.take(), [Call::Backup, Call::ReadFirmware]);
+}
+
+#[test]
+fn update_consent_covers_the_slot_and_userdata_with_one_reboot() {
+    for (decision, fail_update) in [
+        (Decision::Abort, false),
+        (Decision::Proceed, true),
+        (Decision::Proceed, false),
     ] {
         let dir = tempdir().unwrap();
         let device = Device {
-            capture: Some((dir.path().to_owned(), version)),
+            live: Some((BootSlot::B, "32.7-prod")),
+            capture: Some((dir.path().to_owned(), REQUIRED_VERSION)),
+            base: Some("original.img".into()),
+            fail_update,
             ..Device::default()
         };
         let trace = device.trace.clone();
         let session = Session::spawn(Box::new(device), None);
         connected(&session);
         session.command(Command::Jailbreak(Params::default()));
-        let error = finished(&session).unwrap_err();
-        assert_eq!(error.downcast_ref::<FirmwareError>(), Some(&reason));
-        assert_eq!(trace.take(), [Call::Backup]);
+        let Event::ConfirmRequested { plan, reply } = next(&session) else {
+            panic!("no update prompt")
+        };
+        assert_eq!(
+            trace.take(),
+            [Call::Backup, Call::ReadFirmware, Call::Measure]
+        );
+        let update = plan.update.unwrap();
+        assert_eq!(update.slot(), BootSlot::B);
+        assert!(update.description().contains("Capsule-14"));
+        assert!(update.description().contains("32.7-prod"));
+        assert!(!plan.fresh && !plan.restore);
+        reply.send(decision).unwrap();
+        let mut expected = Vec::new();
+        if decision == Decision::Proceed {
+            expected.push(Call::Build {
+                base: Some("original.img".into()),
+                adbd: true,
+            });
+            expected.push(Call::Update(BootSlot::B));
+        }
+        if decision == Decision::Proceed && !fail_update {
+            assert!(matches!(
+                next(&session),
+                Event::Progress(Progress::WaitingForAdb)
+            ));
+            finished(&session).unwrap();
+            expected.extend([Call::Write, Call::Reboot, Call::WaitForAdb]);
+        } else {
+            finished(&session).unwrap_err();
+        }
+        assert_eq!(trace.take(), expected);
+        assert_eq!(
+            session.backup_firmware().unwrap().fw_version,
+            REQUIRED_VERSION
+        );
+        let current = session.device_firmware();
+        if fail_update {
+            assert!(current.is_none());
+        } else {
+            let expected = if decision == Decision::Proceed {
+                REQUIRED_VERSION
+            } else {
+                "32.7-prod"
+            };
+            assert_eq!(current.unwrap().fw_version, expected);
+        }
         jb_core::backup_catalog::read(dir.path())
             .unwrap()
             .verify()
             .unwrap();
+    }
+}
 
-        // Skipping a new dump does not erase a known incompatibility.
+#[test]
+fn a_failed_device_read_is_retried_and_never_replaced_by_backup_metadata() {
+    let dir = tempdir().unwrap();
+    let device = Device {
+        live: Some((BootSlot::B, "invalid")),
+        capture: Some((dir.path().to_owned(), REQUIRED_VERSION)),
+        ..Device::default()
+    };
+    let trace = device.trace.clone();
+    let session = Session::spawn(Box::new(device), None);
+    connected(&session);
+    session.command(Command::InspectDevice);
+    finished(&session).unwrap_err();
+    session.command(Command::Backup);
+    finished(&session).unwrap();
+    assert_eq!(
+        trace.take(),
+        [Call::ReadFirmware, Call::Backup, Call::Report]
+    );
+    for no_backup in [false, true] {
         session.command(Command::Jailbreak(Params {
-            no_backup: true,
+            no_backup,
             ..Params::default()
         }));
         let error = finished(&session).unwrap_err();
-        assert_eq!(error.downcast_ref::<FirmwareError>(), Some(&reason));
-        assert_eq!(trace.take(), [Call::SkipBackup]);
-        session.forget_firmware();
-        assert!(session.firmware().is_none());
-        session.check_firmware().unwrap();
+        assert_eq!(
+            error.downcast_ref::<FirmwareError>(),
+            Some(&FirmwareError::Unknown)
+        );
+        assert_eq!(
+            trace.take(),
+            [
+                if no_backup {
+                    Call::SkipBackup
+                } else {
+                    Call::Backup
+                },
+                Call::ReadFirmware
+            ]
+        );
     }
+}
+
+#[test]
+fn skipping_backup_does_not_authorize_an_update_even_with_a_cached_backup() {
+    let dir = tempdir().unwrap();
+    let device = Device {
+        live: Some((BootSlot::B, "41.4")),
+        capture: Some((dir.path().to_owned(), REQUIRED_VERSION)),
+        ..Device::default()
+    };
+    let trace = device.trace.clone();
+    let session = Session::spawn(Box::new(device), None);
+    connected(&session);
+    session.command(Command::Backup);
+    finished(&session).unwrap();
+    session.command(Command::Jailbreak(Params {
+        no_backup: true,
+        ..Params::default()
+    }));
+    let error = finished(&session).unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<FirmwareError>(),
+        Some(&FirmwareError::Incompatible("41.4".into()))
+    );
+    assert_eq!(
+        trace.take(),
+        [
+            Call::Backup,
+            Call::Report,
+            Call::SkipBackup,
+            Call::ReadFirmware
+        ]
+    );
 }
 
 #[test]
@@ -205,7 +408,7 @@ fn inspecting_an_existing_backup_verifies_the_whole_capture_before_caching() {
     assert!(matches!(connected(&session), BackupState::Complete { .. }));
     session.command(Command::InspectBackup);
     finished(&session).unwrap();
-    assert!(session.firmware().is_some());
+    assert!(session.backup_firmware().is_some());
 
     // The active system image is still readable. Corrupt only the other slot.
     let path = dir.path().join("system_b.img");
@@ -214,7 +417,7 @@ fn inspecting_an_existing_backup_verifies_the_whole_capture_before_caching() {
     std::fs::write(path, bytes).unwrap();
     session.command(Command::InspectBackup);
     finished(&session).unwrap_err();
-    assert!(session.firmware().is_none());
+    assert!(session.backup_firmware().is_none());
 }
 
 #[test]
@@ -224,10 +427,14 @@ fn a_flash_waits_for_explicit_consent_then_reports_the_passive_adb_check() {
     let session = Session::spawn(Box::new(device), None);
     session.command(Command::Jailbreak(Params::default()));
     connected(&session);
-    let Event::ConfirmRequested { reply, .. } = next(&session) else {
+    let Event::ConfirmRequested { plan, reply } = next(&session) else {
         panic!("no write prompt")
     };
-    assert_eq!(trace.take(), [Call::Backup, Call::Measure]);
+    assert!(plan.update.is_none()); // restricted loader
+    assert_eq!(
+        trace.take(),
+        [Call::Backup, Call::ReadFirmware, Call::Measure]
+    );
     reply.send(Decision::Proceed).unwrap();
     assert!(matches!(
         next(&session),

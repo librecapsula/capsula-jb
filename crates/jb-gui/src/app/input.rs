@@ -53,11 +53,21 @@ impl App {
                 && !self.write_confirmed
                 && (self.busy == Busy::None || self.reconnect.is_some());
         }
-        if self.screen != Screen::Main
-            || self.session.is_none()
-            || self.busy != Busy::None
-            || self.done
-        {
+        if self.screen != Screen::Main || self.session.is_none() || self.done {
+            return false;
+        }
+        // Settings are local. Only device and backup actions have to
+        // wait for the initial read and checksum verification.
+        if matches!(
+            focus,
+            Focus::SetAdbd | Focus::SetFormat | Focus::SetNoBackup
+        ) {
+            return matches!(
+                self.busy,
+                Busy::None | Busy::InspectDevice | Busy::InspectBackup
+            );
+        }
+        if self.busy != Busy::None {
             return false;
         }
         match focus {
@@ -67,7 +77,7 @@ impl App {
             ),
             // Only published backups can be restored or deleted.
             Focus::Restore | Focus::DeleteBackup => self.backup_dir().is_some(),
-            Focus::SetAdbd | Focus::SetFormat | Focus::SetNoBackup | Focus::Flash => true,
+            Focus::Flash => true,
             _ => false,
         }
     }
@@ -173,13 +183,7 @@ impl App {
             Focus::SetNoBackup => self.settings.no_backup = !self.settings.no_backup,
             Focus::TakeBackup => self.start(Busy::Backup, Command::Backup),
             Focus::Restore => self.start(Busy::Restore, Command::Restore),
-            Focus::Flash => {
-                if let Err(reason) = self.session().check_firmware() {
-                    self.show_prompt(Confirm::Firmware(reason));
-                    return;
-                }
-                self.start(Busy::Jailbreak, Command::Jailbreak(self.settings));
-            }
+            Focus::Flash => self.start(Busy::Jailbreak, Command::Jailbreak(self.settings)),
             Focus::DeleteBackup => {
                 if let Some(dir) = self.backup_dir() {
                     self.show_prompt(Confirm::DeleteBackup {
@@ -193,7 +197,10 @@ impl App {
     }
 
     pub(super) fn wait_for_device(&mut self) {
-        self.session = Some(Session::spawn((self.for_model)(self.selected_model), None));
+        let session = Session::spawn((self.for_model)(self.selected_model), None);
+        // Runs immediately after DeviceConnected, before any backup verification.
+        session.command(Command::InspectDevice);
+        self.session = Some(session);
         self.identity = None;
         self.backup = None;
         self.screen = Screen::Waiting;
@@ -236,7 +243,7 @@ impl App {
         };
         match jb_core::backup_catalog::delete(&dir, identity.model, &identity.key) {
             Ok(()) => {
-                self.session().forget_firmware();
+                self.session().forget_backup();
                 self.backup = Some(BackupState::None);
                 self.notice = Some(format!("Бэкап удалён. {}", dir.display()));
                 self.focus = Focus::TakeBackup;

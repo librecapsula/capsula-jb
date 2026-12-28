@@ -38,6 +38,7 @@ pub enum Busy {
     Jailbreak,
     /// Writing is over. We can safely exit during this read-only check.
     WaitingForAdb,
+    InspectDevice,
     InspectBackup,
     Backup,
     Restore,
@@ -213,22 +214,13 @@ impl App {
                 // switching.
                 self.identity = Some(identity);
                 self.screen = Screen::Main;
+                self.busy = Busy::InspectDevice;
                 self.focus = Focus::TakeBackup;
                 self.done = false;
                 self.progress = None;
             }
             Event::BackupState(state) => {
-                let inspect = self.backup.is_none()
-                    && matches!(state, BackupState::Complete { .. })
-                    && self.busy == Busy::None;
                 self.backup = Some(state);
-                if inspect {
-                    // The initial catalog lookup only read the manifest.
-                    // Check the existing backup without starting a capture.
-                    self.busy = Busy::InspectBackup;
-                    self.session()
-                        .command(jb_core::session::Command::InspectBackup);
-                }
                 if !self.enabled(self.focus) && !self.done {
                     self.focus = if self.backup_dir().is_some() {
                         Focus::Restore
@@ -276,6 +268,10 @@ impl App {
                     Ok(()) if finished == Busy::Restore => self.done = true,
                     // The following BackupState reports whether the capture is complete.
                     Ok(()) => {}
+                    Err(e) if finished == Busy::InspectDevice && !e.is::<DeviceDisconnected>() => {
+                        // Backup and restore remain available. Flashing will retry the read.
+                        log::warn!(target: SESSION, "{e:#}");
+                    }
                     Err(e) if e.is::<FirmwareError>() => {
                         self.show_prompt(Confirm::Firmware(e.downcast::<FirmwareError>().unwrap()));
                     }
@@ -290,6 +286,13 @@ impl App {
                         self.wait_for_device();
                     }
                     Err(e) => self.report_error(format!("{e:#}")),
+                }
+                if finished == Busy::InspectDevice
+                    && matches!(self.backup, Some(BackupState::Complete { .. }))
+                {
+                    self.busy = Busy::InspectBackup;
+                    self.session()
+                        .command(jb_core::session::Command::InspectBackup);
                 }
             }
         }

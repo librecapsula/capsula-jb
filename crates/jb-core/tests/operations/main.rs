@@ -24,9 +24,11 @@ enum Call {
     SkipBackup,
     Report,
     CheckFirmware,
+    ReadFirmware,
     Measure,
     Confirm,
     Build { base: Option<PathBuf>, adbd: bool },
+    Update(BootSlot),
     Write,
     SelectImages,
     Restore(Vec<String>),
@@ -52,9 +54,11 @@ impl Trace {
 struct Device {
     trace: Trace,
     absent: bool,
+    fail_update: bool,
     connection_errors: VecDeque<ConnectError>,
     // Optional on-disk capture and the devinfo to publish on first backup.
     capture: Option<(PathBuf, &'static str)>,
+    live: Option<(BootSlot, &'static str)>,
     base: Option<PathBuf>,
     restore: Option<RestoreSet>,
 }
@@ -89,6 +93,15 @@ impl Backend for Device {
 }
 
 impl Platform for Device {
+    fn read_firmware(&mut self, _: ProgressFn) -> Result<Option<FirmwareInfo>> {
+        self.trace.push(Call::ReadFirmware);
+        let Some((slot, version)) = self.live else {
+            return Ok(None);
+        };
+        let data = format!("\x7fELF\0Capsule-14\0PLATFORM=%s\n\0{version}\0FW_VERSION=%s\n\0");
+        FirmwareInfo::from_device(slot, data.as_bytes(), |data| Ok(data.to_vec())).map(Some)
+    }
+
     fn ensure_backup(&mut self, no_backup: bool, _: ProgressFn) -> Result<Prepared> {
         self.trace.push(if no_backup {
             Call::SkipBackup
@@ -149,6 +162,12 @@ impl Platform for Device {
             base: base.map(Path::to_owned),
             adbd: files.iter().any(|f| f.path.ends_with("/usr/bin/adbd")),
         });
+        Ok(())
+    }
+
+    fn update_firmware(&mut self, update: &jb_core::ota::Update, _: ProgressFn) -> Result<()> {
+        self.trace.push(Call::Update(update.slot()));
+        anyhow::ensure!(!self.fail_update, "update failed");
         Ok(())
     }
 

@@ -40,6 +40,18 @@ pub(super) fn publish_system(dir: &Path, version: &str) -> BackupEntry {
     let mut m = manifest(Model::Capsula);
     m.images.push(system_image(dir, BootSlot::A, version));
     m.images.push(system_image(dir, BootSlot::B, "28.7-prod"));
+    for partition in ["boot_a", "vbmeta_a", "boot_b", "vbmeta_b"] {
+        let file = format!("{partition}.img");
+        let path = dir.join(&file);
+        fs::write(&path, [1; 512]).unwrap();
+        m.images.push(ImageEntry {
+            partition: partition.into(),
+            file,
+            sha256: file_sha256(&path).unwrap(),
+            size: 512,
+            complete: true,
+        });
+    }
     backup_catalog::publish(dir, m).unwrap()
 }
 

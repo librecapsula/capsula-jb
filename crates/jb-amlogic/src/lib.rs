@@ -20,6 +20,7 @@ pub mod diag;
 pub mod env;
 pub mod firmware;
 pub mod platform;
+mod swupdate;
 pub mod write;
 
 #[cfg(test)]

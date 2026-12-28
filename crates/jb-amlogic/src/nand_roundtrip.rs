@@ -233,6 +233,57 @@ impl Transport for Gadget {
 }
 
 #[test]
+fn live_system_read_resumes_across_a_bad_block_without_touching_flash() -> Result<()> {
+    let mut nand = vec![0xff; 5 * P];
+    nand[2 * P..3 * P].fill(0x21);
+    nand[4 * P..].fill(0x43);
+    let flash = Rc::new(RefCell::new(Flash {
+        nand,
+        bad: vec![3],
+        ranges: vec![],
+        erases: 0,
+        disconnect: Some(4 * P),
+        bl2_headers: false,
+        corrupt: false,
+    }));
+    let gadget = Gadget {
+        flash: flash.clone(),
+        ram: vec![],
+        pos: 0,
+        payload: false,
+        ack: false,
+    };
+    let live = LiveLayout {
+        bbt: BadBlockTable::parse_rsv(&crate::test_support::bbt_raw_with(&[(3, 2)]))?,
+        partitions: vec![ResolvedPartition {
+            name: "system_b".into(),
+            off: (2 * P) as u32,
+            physical_size: (3 * P) as u32,
+            logical_size: (2 * P) as u32,
+        }],
+    };
+    let mut retries = 0;
+    let (_, image) = read_active_system(
+        AmlogicSession::new(gadget, 0x81, 2),
+        &live,
+        BootSlot::B,
+        &|_| {},
+        |s| {
+            retries += 1;
+            // A completed run must not be read again on the next pass.
+            flash.borrow_mut().nand[2 * P..3 * P].fill(0x99);
+            Ok(s)
+        },
+    )?;
+    assert_eq!(retries, 1);
+    assert_eq!(image.len(), 2 * P);
+    assert!(image[..P].iter().all(|&b| b == 0x21));
+    assert!(image[P..].iter().all(|&b| b == 0x43));
+    assert_eq!(flash.borrow().erases, 0);
+    Ok(())
+}
+
+#[test]
 fn backup_modify_fresh_and_restore() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let stock = std::env::var_os("CAPSULA_TEST_STOCK").map(PathBuf::from);

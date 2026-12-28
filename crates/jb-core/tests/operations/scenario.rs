@@ -35,12 +35,13 @@ fn flash_plan_matches_the_image_and_reboot_policy() {
         jailbreak(
             &mut device,
             &params,
-            &|_| {
+            &|_, _| {
                 trace.push(CheckFirmware);
-                Ok(())
+                Ok(None)
             },
             &|plan| {
                 trace.push(Confirm);
+                assert!(plan.update.is_none());
                 assert_eq!(
                     (plan.size, plan.fresh, plan.no_backup),
                     (4096, fresh, params.no_backup)
@@ -154,7 +155,7 @@ fn refusing_a_write_stops_before_build_or_restore() {
     jailbreak(
         &mut device,
         &Params::default(),
-        &|_| Ok(()),
+        &|_, _| Ok(None),
         &refuse,
         &|_| {},
     )

@@ -15,5 +15,6 @@ pub mod flash;
 pub mod gpt;
 pub mod loader;
 pub mod platform;
+mod rkfw;
 pub mod session;
 pub mod userdata;

@@ -16,6 +16,7 @@ use jb_core::backend::{Backend, ConnectError, DeviceDisconnected};
 use jb_core::backup_catalog::{self as catalog, BackupManifest};
 use jb_core::backup_store::dir_name;
 use jb_core::config::Config;
+use jb_core::firmware::FirmwareInfo;
 use jb_core::format::humansize;
 use jb_core::model::Model;
 use jb_core::overlay::OverlayFile;
@@ -232,6 +233,25 @@ impl Backend for Rockchip {
 }
 
 impl Platform for Rockchip {
+    fn read_firmware(&mut self, progress: ProgressFn) -> Result<Option<FirmwareInfo>> {
+        let dev = self.device.as_mut().context(DeviceDisconnected)?;
+        if dev.firstgen {
+            log::info!("стоковый лоадер не позволяет прочитать версию прошивки");
+            return Ok(None);
+        }
+        anyhow::ensure!(dev.usbplug, "для чтения system нужен usbplug");
+        let s = &mut dev.session;
+        crate::backup::patch_read_limit(s, self.config, progress).map_err(device_error)?;
+        crate::backup::cc_guard(s, progress).map_err(device_error)?;
+        let (gpt, _) = crate::session::read_gpt(s, progress).map_err(device_error)?;
+        let (slot, image) = crate::firmware::read_active_system(
+            &gpt,
+            |lba, buf| s.read_lba(lba, buf).map_err(device_error),
+            progress,
+        )?;
+        FirmwareInfo::from_device(slot, &image, crate::firmware::read_devinfo).map(Some)
+    }
+
     fn ensure_backup(&mut self, no_backup: bool, progress: ProgressFn) -> Result<Prepared> {
         let (serial, firstgen) = self
             .device
@@ -370,6 +390,39 @@ impl Platform for Rockchip {
         .context("не удалось собрать образ userdata с оверлеем")
     }
 
+    fn update_firmware(
+        &mut self,
+        update: &jb_core::ota::Update,
+        progress: ProgressFn,
+    ) -> Result<()> {
+        let dev = self.device.as_mut().context(DeviceDisconnected)?;
+        anyhow::ensure!(
+            dev.usbplug && !dev.firstgen,
+            "для обновления нужен полный доступ к разделам"
+        );
+        let gpt = self.gpt.as_ref().context("GPT не прочитан")?;
+        let data = update.download(progress)?;
+        let (misc, images) = crate::rkfw::prepare(&data, update, gpt)?;
+        drop(data);
+
+        // Confirm the live selection again immediately before writing.
+        let s = &mut dev.session;
+        crate::backup::patch_read_limit(s, self.config, progress).map_err(device_error)?;
+        crate::backup::cc_guard(s, progress).map_err(device_error)?;
+        let mut ab = [0; 5 * 512];
+        s.read_lba(misc, &mut ab).map_err(device_error)?;
+        anyhow::ensure!(
+            crate::firmware::active_slot(&ab)? == update.slot(),
+            "активный слот изменился после проверки прошивки, обновление остановлено"
+        );
+        for image in images {
+            crate::flash::write_verified(s, image.lba, image.name, &image.bytes, progress)
+                .map_err(device_error)
+                .with_context(|| format!("обновление {}", image.name))?;
+        }
+        Ok(())
+    }
+
     fn write_data_image(&mut self, image: &Path, progress: ProgressFn) -> Result<()> {
         let dev = self.device.as_mut().context(DeviceDisconnected)?;
         let gpt = self
@@ -436,10 +489,7 @@ impl Platform for Rockchip {
     }
 
     fn wait_for_adb(&self, stable: Duration) -> Result<()> {
-        log::info!(
-            "жду ADB-гаджет 2207:0006 на USB в течение {} с подряд",
-            stable.as_secs()
-        );
+        log::info!("жду ADB-гаджет 2207:0006 на USB");
         rockusb::monitor::wait_gadget_stable(stable, self.wait)
             .context("ADB-гаджет не поднялся (или мигнул и пропал) — проверьте загрузку колонки")
     }

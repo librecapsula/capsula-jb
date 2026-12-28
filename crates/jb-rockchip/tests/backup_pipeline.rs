@@ -8,7 +8,9 @@ use jb_core::config::Config;
 use jb_core::progress::Progress;
 use jb_core::scenario::RestoreItem;
 use jb_rockchip::backup::{CHUNK_SECTORS, GUARD_LBA, backup};
-use jb_rockchip::flash::{write_lba_image, write_partition_padded, write_restore_item};
+use jb_rockchip::flash::{
+    write_lba_image, write_partition_padded, write_restore_item, write_verified,
+};
 use jb_rockchip::gpt::Gpt;
 use rockusb::loader::{LoaderSession, opcode};
 use rockusb::mock::{MockTransport, Step, cbw, csw};
@@ -238,4 +240,20 @@ fn restore_only_writes_the_verified_image() {
     // Neither failed attempt should have consumed the first USB command.
     fs::write(&item.image, [0x11; 512]).unwrap();
     write_restore_item(&mut usb, &gpt, &item, &|_| {}).unwrap();
+}
+
+#[test]
+fn firmware_readback_detects_corruption_after_a_successful_write() {
+    for corrupt in [false, true] {
+        let data = vec![0x71; 1024];
+        let mut usb = Script::default();
+        usb.transfer(opcode::WRITE_LBA, 59599, data.clone());
+        let mut returned = data.clone();
+        if corrupt {
+            returned[1023] ^= 1;
+        }
+        usb.read_lba(59599, returned);
+        let result = write_verified(&mut usb.session(), 59599, "boot_b", &data, &|_| {});
+        assert_eq!(result.is_err(), corrupt);
+    }
 }
