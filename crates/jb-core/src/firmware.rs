@@ -65,9 +65,8 @@ pub enum FirmwareError {
 /// Only a positive hardware and NAND check can turn an unrecognised
 /// installation into an offer. I/O and identity failures are never offers.
 #[derive(Debug, Clone, thiserror::Error)]
-#[error("{reason}")]
+#[error("Не удалось определить разметку или прошивку колонки.")]
 pub struct RecoveryAvailable {
-    pub reason: &'static str,
     pub size: u64,
 }
 

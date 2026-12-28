@@ -190,7 +190,7 @@ pub(crate) fn prepare(
 }
 
 /// Stock 64 MiB rootfs volumes on the Mini reserve 468 LEBs (450 in
-/// the pinned UBIFS). No geometry or erase counters from Alpine survive.
+/// the pinned UBIFS). Recovery builds a new UBI independently of the old one.
 pub(crate) fn stock_slot(
     data: &[u8],
     package: &jb_core::ota::Package,

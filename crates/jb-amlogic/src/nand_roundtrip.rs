@@ -133,6 +133,7 @@ impl Transport for Gadget {
             ["mw.b", _, byte, len] => self.ram = vec![number(byte) as u8; number(len)],
             ["env", "export", "-t", _] => self.ram = f.env.clone(),
             ["setenv", key, ..] => {
+                assert_eq!(*key, "bootcmd");
                 let mut lines: Vec<_> = capture::environment_text(&f.env)
                     .unwrap()
                     .lines()
@@ -276,7 +277,7 @@ fn live_system_read_resumes_across_a_bad_block_without_touching_flash() -> Resul
         ack: false,
     };
     let live = LiveLayout {
-        recovery: None,
+        source: LayoutSource::Device,
         bbt: BadBlockTable::parse_rsv(&crate::test_support::bbt_raw_with(&[(3, 2)]))?,
         partitions: vec![ResolvedPartition {
             name: "system_b".into(),
@@ -448,7 +449,7 @@ fn backup_modify_fresh_and_restore() -> Result<()> {
 
 #[test]
 #[ignore = "real Mini OTA from CAPSULA_TEST_MINI_OTA or VK CDN, simulated NAND, no USB"]
-fn real_stock_recovery_from_alpine() -> Result<()> {
+fn real_stock_layout_recovery() -> Result<()> {
     use crate::test_support::{env_bytes, mini_env};
     use jb_core::ota::Package;
     let tmp = tempfile::tempdir()?;
@@ -457,10 +458,10 @@ fn real_stock_recovery_from_alpine() -> Result<()> {
     device.nand[144 * P..].fill(0x33);
     // Drop the second 8 MiB data verification stage.
     device.disconnect = Some((1426 + 64) * P);
-    let alpine = mini_env(SERIAL, "run kb kf kg ka kc kd");
+    let original_env = mini_env(SERIAL, Some("run custom_boot"));
     let raw = env_bytes(&format!(
-        "{}ba=ubi.mtd=ubi\nbootdelay=5\nkb=nand read\n",
-        capture::environment_text(&alpine)?
+        "{}custom_boot=reset\nbootdelay=5\n",
+        capture::environment_text(&original_env)?
     ));
     device.env = raw.clone();
     let flash = Rc::new(RefCell::new(device));
@@ -475,7 +476,7 @@ fn real_stock_recovery_from_alpine() -> Result<()> {
     let live = live_layout_once_with(&raw, &mut s).map_err(|e| match e {
         PreflightError::Fatal(e) | PreflightError::Window(e) => e,
     })?;
-    assert!(live.recovery.is_some());
+    assert_eq!(live.source, LayoutSource::Recovery);
     let package = Package::new(Model::CapsulaMiniAmlogic, "Capsula-mini-6")?;
     let bytes = match std::env::var_os("CAPSULA_TEST_MINI_OTA") {
         Some(path) => package.receive(std::fs::File::open(path)?, &|_| {})?,
@@ -509,9 +510,8 @@ fn real_stock_recovery_from_alpine() -> Result<()> {
     let env = capture::environment_text(&f.env)?;
     assert_eq!(env::value(env, "bootcmd"), Some("run storeboot"));
     assert_eq!(env::require_mini(&f.env)?, BootSlot::B);
-    for key in ["ba", "bootdelay", "kb"] {
-        assert!(env::value(env, key).is_none());
-    }
+    assert_eq!(env::value(env, "custom_boot"), Some("reset"));
+    assert_eq!(env::value(env, "bootdelay"), Some("5"));
     for slot in [BootSlot::A, BootSlot::B] {
         assert!(f.logical(slot.boot_partition()).starts_with(b"ANDROID!"));
         let system = f.logical(slot.system_partition());
@@ -535,7 +535,7 @@ fn real_stock_recovery_from_alpine() -> Result<()> {
 
 #[test]
 #[ignore = "read-only CAPSULA_TEST_MINI_BACKUP, simulated NAND, no USB"]
-fn real_backup_recovery_from_alpine() -> Result<()> {
+fn real_backup_layout_recovery() -> Result<()> {
     // Derive the fake NAND's independent physical boundaries from the capture.
     #[derive(serde::Deserialize)]
     struct Layout {
@@ -562,8 +562,7 @@ fn real_backup_recovery_from_alpine() -> Result<()> {
     device.disconnect = None;
     let saved = std::fs::read(dir.join("env-export.bin"))?;
     let raw = crate::test_support::env_bytes(
-        &capture::environment_text(&saved)?
-            .replace("bootcmd=run storeboot", "bootcmd=run kb kf kg ka kc kd"),
+        &capture::environment_text(&saved)?.replace("bootcmd=run storeboot", ""),
     );
     let active = env::require_mini(&raw)?;
     device.env = raw.clone();
@@ -579,7 +578,7 @@ fn real_backup_recovery_from_alpine() -> Result<()> {
     let live = live_layout_once_with(&raw, &mut s).map_err(|e| match e {
         PreflightError::Fatal(e) | PreflightError::Window(e) => e,
     })?;
-    assert!(live.recovery.is_some());
+    assert_eq!(live.source, LayoutSource::Recovery);
     let saved_info = crate::firmware::read(&entry)?;
     let mut backend = Amlogic::new();
     backend.env_raw = Some(raw.clone());

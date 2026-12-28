@@ -12,9 +12,12 @@ pub(crate) fn test_env(serial: &str) -> Vec<u8> {
     env_bytes(&format!("bootcmd=run storeboot\ndeviceid={serial}\n"))
 }
 
-pub(crate) fn mini_env(serial: &str, bootcmd: &str) -> Vec<u8> {
+pub(crate) fn mini_env(serial: &str, bootcmd: Option<&str>) -> Vec<u8> {
+    let command = bootcmd
+        .map(|v| format!("bootcmd={v}\n"))
+        .unwrap_or_default();
     env_bytes(&format!(
-        "deviceid={serial}\nbootcmd={bootcmd}\nactive_slot=_b\nboot_part=boot_b\n\
+        "deviceid={serial}\n{command}active_slot=_b\nboot_part=boot_b\n\
         bootloader_version=U-Boot 2015.01\nloadaddr=1080000\n\
         preboot=i2c dev 2;i2c mw 0x15 0x61 0x60;gpio set GPIOZ_4;i2c mw 0x3c 0x00 0x00;run storeargs;\n\
         storeargs=setenv bootargs slot_suffix=${{active_slot}}\n\

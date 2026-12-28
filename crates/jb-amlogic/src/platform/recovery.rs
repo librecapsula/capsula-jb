@@ -1,7 +1,7 @@
-//! Layout recovery has no source system and no usable boot DTB on Alpine.
-//! Only the stock loader, device identity, BBT and store sizes survive.
-//! The pinned boot image restores the DTB in each slot. No raw reserved
-//! area, boot stage or misc is part of the write set.
+//! Restore a known Mini layout without relying on the installed system.
+//! The stock loader, device identity, BBT and store sizes establish the
+//! target. Each boot image restores its own DTB. Raw reserved areas, boot
+//! stages and misc stay intact.
 
 use super::*;
 use anyhow::ensure;
@@ -26,7 +26,7 @@ fn saved_image(entry: &BackupEntry, part: &ResolvedPartition) -> Result<Vec<u8>>
 }
 
 impl LiveLayout {
-    pub(super) fn offer(&self, reason: &'static str) -> RecoveryAvailable {
+    pub(super) fn offer(&self) -> RecoveryAvailable {
         let size = self
             .partitions
             .iter()
@@ -38,7 +38,7 @@ impl LiveLayout {
             })
             .map(|p| u64::from(p.logical_size))
             .sum();
-        RecoveryAvailable { reason, size }
+        RecoveryAvailable { size }
     }
 
     fn target(&self, name: &str) -> Result<&ResolvedPartition> {
@@ -173,7 +173,7 @@ impl Amlogic {
         // identity on re-entry and the entire target map before erasing.
         let live = self.probe_layout(progress)?;
         ensure!(
-            live.recovery == target.recovery,
+            live.source == target.source,
             "состояние загрузочных образов изменилось"
         );
         let s = self.session.take().context(DeviceDisconnected)?;
@@ -221,30 +221,15 @@ pub(super) fn install<T: Transport>(
 }
 
 fn restore_boot<T: Transport>(s: &mut AmlogicSession<T>, original: &[u8]) -> Result<()> {
-    let before = capture::environment_text(original)?;
-    let cmd = env::value(before, "bootcmd");
-    if cmd == Some(env::STOCK_BOOT) {
+    if env::value(capture::environment_text(original)?, "bootcmd") == Some(env::STOCK_BOOT) {
         return Ok(());
     }
 
-    // flasher.sh introduces these names on a stock Mini. Leave unrelated
-    // variables and the loader's actual slot selection alone.
-    let mut remove = vec![];
-    if cmd == Some(env::ALPINE_BOOT) {
-        for key in ["ba", "ka", "kb", "kc", "kd", "kf", "kg", "kp", "bootdelay"] {
-            if env::value(before, key).is_some() {
-                remove.push(key);
-            }
-        }
-    }
-    for key in &remove {
-        s.bulk_cmd(&format!("echo; setenv {key}"))?;
-    }
-    s.bulk_cmd("echo; setenv bootcmd 'run storeboot'")?;
+    // Only switch the entry point. Other variables belong to this board.
+    s.bulk_cmd(&format!("echo; setenv bootcmd '{}'", env::STOCK_BOOT))?;
     env::save_checked(s, original, |now| {
         ensure!(
-            env::value(now, "bootcmd") == Some(env::STOCK_BOOT)
-                && remove.iter().all(|key| env::value(now, key).is_none()),
+            env::value(now, "bootcmd") == Some(env::STOCK_BOOT),
             "не удалось вернуть штатную загрузку U-Boot"
         );
         Ok(())

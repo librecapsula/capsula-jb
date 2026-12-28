@@ -78,7 +78,7 @@ pub(super) fn view(app: &App) -> View<'_> {
         device = device.push(text(caveat).size(14).style(WARNING.text()));
     }
     if let Some(offer) = &app.recovery {
-        device = device.push(text(offer.reason).style(WARNING.text()))
+        device = device.push(text(offer.to_string()).style(WARNING.text()))
             .push(text("Оба варианта вернут штатную разметку и заменят текущую систему и данные на колонке.").size(14));
     }
     let actions = if app.recovery.is_some() {

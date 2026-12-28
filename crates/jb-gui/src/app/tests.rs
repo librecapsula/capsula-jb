@@ -86,11 +86,9 @@ fn only_a_verified_recovery_offer_replaces_the_normal_controls() {
     app.on_session_event(Event::Finished(Err(std::io::Error::other("USB").into())));
     assert!(app.recovery.is_none());
     app.busy = Busy::InspectDevice;
-    app.on_session_event(Event::Finished(Err(RecoveryAvailable {
-        reason: "Alpine",
-        size: 1024,
-    }
-    .into())));
+    app.on_session_event(Event::Finished(
+        Err(RecoveryAvailable { size: 1024 }.into()),
+    ));
     assert_eq!(app.focus, Focus::RestoreStock);
     assert!(app.recovery.is_some());
     assert!(!app.write_confirmed);
@@ -111,10 +109,7 @@ fn stock_restore_unlocks_controls_without_reusing_the_usb_connection() {
     app.on_session_event(Event::DeviceConnected {
         identity: mini("A"),
     });
-    app.recovery = Some(RecoveryAvailable {
-        reason: "unknown",
-        size: 1024,
-    });
+    app.recovery = Some(RecoveryAvailable { size: 1024 });
     app.busy = Busy::RestoreStock;
     app.on_session_event(Event::Finished(Ok(())));
     app.on_session_event(Event::BackupState(BackupState::None));
@@ -169,11 +164,9 @@ fn layout_recovery_prefers_verified_backup_then_unlocks_after_reboot() {
     app.on_session_event(Event::DeviceConnected {
         identity: mini("A"),
     });
-    app.on_session_event(Event::Finished(Err(RecoveryAvailable {
-        reason: "unknown",
-        size: 1024,
-    }
-    .into())));
+    app.on_session_event(Event::Finished(
+        Err(RecoveryAvailable { size: 1024 }.into()),
+    ));
     app.on_session_event(Event::BackupState(BackupState::Complete {
         dir: "test".into(),
     }));
@@ -196,10 +189,7 @@ fn layout_recovery_prefers_verified_backup_then_unlocks_after_reboot() {
 #[test]
 fn an_unreadable_saved_slot_never_offers_a_firmware_update() {
     let mut app = App::new(|_| panic!("unexpected session"));
-    app.recovery = Some(RecoveryAvailable {
-        reason: "unknown",
-        size: 1024,
-    });
+    app.recovery = Some(RecoveryAvailable { size: 1024 });
     app.busy = Busy::InspectBackup;
     app.on_session_event(Event::Finished(Err(FirmwareError::Unknown.into())));
     assert!(app.recovery.is_some());

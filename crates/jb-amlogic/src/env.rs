@@ -37,7 +37,6 @@ pub fn capture_env<T: Transport>(s: &mut AmlogicSession<T>) -> anyhow::Result<St
 }
 
 pub const STOCK_BOOT: &str = "run storeboot";
-pub const ALPINE_BOOT: &str = "run kb kf kg ka kc kd";
 
 pub fn value<'a>(text: &'a str, name: &str) -> Option<&'a str> {
     text.lines().find_map(|line| {
@@ -46,10 +45,9 @@ pub fn value<'a>(text: &'a str, name: &str) -> Option<&'a str> {
     })
 }
 
-/// The USB VID/PID is shared by unrelated boards. Alpine leaves the Mini's
-/// preboot (display and audio init), slot selection and storeboot intact.
-/// Require those independently of the payload, in addition to the BBT and
-/// all seven U-Boot partition sizes. Never synthesize a replacement env.
+/// The USB VID/PID is shared by unrelated boards. Identify the stock Mini
+/// loader by its board initialization, slot selection and boot routines,
+/// independently of the installed system and the current boot command.
 pub fn require_mini(raw: &[u8]) -> anyhow::Result<jb_core::firmware::BootSlot> {
     use anyhow::ensure;
     let serial = crate::capture::serial_number(raw)?;

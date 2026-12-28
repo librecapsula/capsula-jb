@@ -59,16 +59,20 @@ const REBOOT_WAIT: Duration = Duration::from_secs(30);
 /// cable/driver problem, not "too little time".
 const MAX_STALLED_WINDOWS: u32 = 3;
 
-/// Live validated layout: the BBT (as read from this session), the
-/// DTB-resolved physical partitions, and the verified relation between
-/// resolved logical capacities and `store size` for every normal
-/// partition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LayoutSource {
+    /// The active boot image confirms the current partition layout.
+    Device,
+    /// The loader confirms only the target for recovery.
+    Recovery,
+}
+
+/// Both maps are resolved against the live BBT and all store sizes.
 #[derive(Clone, Debug)]
 struct LiveLayout {
     bbt: BadBlockTable,
     partitions: Vec<ResolvedPartition>,
-    /// A target map only. Never use it for capture, patching or a full-device restore.
-    recovery: Option<&'static str>,
+    source: LayoutSource,
 }
 
 enum PreflightError {
@@ -103,6 +107,13 @@ fn classify_anyhow_error(err: anyhow::Error, what: &str) -> PreflightError {
 impl LiveLayout {
     fn partition(&self, name: &str) -> Option<&ResolvedPartition> {
         self.partitions.iter().find(|p| p.name == name)
+    }
+
+    fn require_current(self) -> Result<Self> {
+        match self.source {
+            LayoutSource::Device => Ok(self),
+            LayoutSource::Recovery => Err(self.offer().into()),
+        }
     }
 }
 
@@ -420,7 +431,7 @@ impl Platform for Amlogic {
                 // A full, successful NAND read with an unrecognised payload.
                 // USB/ECC errors above never become a recovery offer.
                 env::require_mini(env)?;
-                return Err(e.context(live.offer("В активном system не найдена штатная прошивка.")));
+                return Err(e.context(live.offer()));
             }
         };
         anyhow::ensure!(
@@ -849,11 +860,8 @@ impl<T: Transport> PreflightSession for AmlogicSession<T> {
     }
 }
 
-/// One preflight attempt: read the live DTB and live BBT, validate the
-/// platform map and resolve the physical partitions, then verify that
-/// every normal partition's `store size` equals its resolved logical
-/// capacity. Transport/window losses are classified separately from
-/// fatal layout/BBT/store-size mismatches.
+/// Resolve the current layout or a recovery target. Transport failures
+/// and conflicting device or NAND information cannot authorize recovery.
 fn live_layout_once_with<S: PreflightSession>(
     env_raw: &[u8],
     s: &mut S,
@@ -866,14 +874,12 @@ fn live_layout_once_with<S: PreflightSession>(
     })?;
     let env_text = capture::environment_text(env_raw)
         .map_err(|e| PreflightError::Fatal(e.context("окружение u-boot")))?;
-    let bootcmd = env::value(env_text, "bootcmd");
-    let mut reason = (bootcmd != Some(env::STOCK_BOOT))
-        .then_some("Не удалось определить текущую разметку разделов.");
     let mut blob = None;
     let mut missing = Vec::new();
-    // Alpine places raw Image bytes at boot_a. Do not feed them to
-    // imgread or interpret its UBI as the stock active system.
-    if bootcmd != Some(env::ALPINE_BOOT) {
+    // Only the stock boot path gives meaning to the boot and system slots.
+    // With an unknown or missing command even an old, readable DTB could
+    // describe a layout that is no longer in use.
+    if env::value(env_text, "bootcmd") == Some(env::STOCK_BOOT) {
         for slot in capture::dtb_slots(Some(env_text)) {
             match s.preflight_dtb(slot) {
                 Ok(b) => {
@@ -881,24 +887,26 @@ fn live_layout_once_with<S: PreflightSession>(
                     blob = Some(b);
                     break;
                 }
-                Err(amlogic::Error::MissingDtb(_)) => {
-                    missing.push(slot);
-                    reason = Some("В загрузочном образе нет штатной таблицы разделов.");
-                }
+                Err(amlogic::Error::MissingDtb(_)) => missing.push(slot),
                 Err(e) => return Err(classify_amlogic_error(e, &format!("чтение DTB {slot}"))),
             }
         }
     }
-    if reason.is_some() {
+    // A DTB from the other slot can rule out a foreign layout, but cannot
+    // establish what the active slot currently boots.
+    let source = if blob.is_some() && missing.is_empty() {
+        LayoutSource::Device
+    } else {
         env::require_mini(env_raw).map_err(PreflightError::Fatal)?;
-    }
+        LayoutSource::Recovery
+    };
     let size = |name: &str, bound| Ok(s.preflight_size(name, bound)?);
     let partitions = match blob {
         // A readable but foreign DTB is never grounds to use the fallback.
         Some(blob) => capture::checked_layout(&blob, &bbt, size),
         None => capture::checked_stock_layout(&bbt, size),
     }
-    .map_err(|e| classify_anyhow_error(e, "проверка разметки по DTB и BBT"))?;
+    .map_err(|e| classify_anyhow_error(e, "проверка разметки NAND"))?;
     // A failed imgread alone might be an ECC error, or a busy loader.
     // Require a successful, independent NAND read showing a non-stock header.
     for slot in missing {
@@ -917,7 +925,7 @@ fn live_layout_once_with<S: PreflightSession>(
     Ok(LiveLayout {
         bbt,
         partitions,
-        recovery: reason,
+        source,
     })
 }
 
@@ -1046,11 +1054,7 @@ impl Amlogic {
     /// Preflight the live layout, retrying after reconnect on
     /// transport/window loss only.
     fn preflight_live_layout(&mut self, progress: ProgressFn) -> Result<LiveLayout> {
-        let live = self.probe_layout(progress)?;
-        if let Some(reason) = live.recovery {
-            return Err(live.offer(reason).into());
-        }
-        Ok(live)
+        self.probe_layout(progress)?.require_current()
     }
 
     fn probe_layout(&mut self, progress: ProgressFn) -> Result<LiveLayout> {
@@ -1388,7 +1392,7 @@ pub fn require_tpl(soc: &amlogic::SocId) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{PARTITIONS, bbt_raw_with, mini_dtb, store_size, test_env};
+    use crate::test_support::{PARTITIONS, bbt_raw_with, mini_dtb, mini_env, store_size, test_env};
     use amlogic::bbt::BLOCK_FACTORY_BAD;
     use sha2::{Digest, Sha256};
     use std::cell::RefCell;
@@ -1397,7 +1401,7 @@ mod tests {
 
     fn test_live() -> LiveLayout {
         LiveLayout {
-            recovery: None,
+            source: LayoutSource::Device,
             bbt: BadBlockTable::empty(),
             partitions: vec![ResolvedPartition {
                 name: "data".into(),
@@ -1544,25 +1548,36 @@ mod tests {
     }
 
     #[test]
-    fn only_a_verified_mini_can_use_the_stock_target_without_a_boot_dtb() {
-        use crate::test_support::mini_env;
-        let raw = mini_env("0306629AC6F0EF55", "run kb kf kg ka kc kd");
+    fn unknown_boot_never_uses_a_stale_dtb_or_allows_normal_operations() {
+        for cmd in [
+            None,
+            Some(""),
+            Some("run custom_boot"),
+            Some("run storeboot; reset"),
+        ] {
+            let raw = mini_env("0123456789ABCDEF", cmd);
+            let mut s = ScriptedSession::new("probe", Rc::default());
+            s.script_layout(&[(219, BLOCK_FACTORY_BAD)], 0x4de_0000);
+            let Ok(live) = live_layout_once_with(&raw, &mut s) else {
+                panic!("expected recovery for {cmd:?}")
+            };
+            assert_eq!(s.dtbs.len(), 1, "unexpected imgread for {cmd:?}");
+            assert!(s.sizes.is_empty());
+            assert_eq!(live.partition("boot_b").unwrap().off, 0x222_0000);
+            let error = live.require_current().unwrap_err();
+            assert!(error.is::<jb_core::firmware::RecoveryAvailable>());
+        }
+    }
+
+    #[test]
+    fn recovery_requires_a_verified_mini_and_consistent_store_sizes() {
+        let raw = mini_env("0123456789ABCDEF", Some("run custom_boot"));
         let probe = |raw: &[u8], data_size| {
             let mut s = ScriptedSession::new("probe", Rc::default());
             s.script_layout(&[(219, BLOCK_FACTORY_BAD)], data_size);
-            // Any imgread on Alpine would panic. Its boot_a contains raw Image.
             s.dtbs.clear();
-            let result = live_layout_once_with(raw, &mut s);
-            if result.is_ok() {
-                assert!(s.sizes.is_empty());
-            }
-            result
+            live_layout_once_with(raw, &mut s)
         };
-        let Ok(live) = probe(&raw, 0x4de_0000) else {
-            panic!("no offer")
-        };
-        assert!(live.recovery.is_some());
-        assert_eq!(live.partition("boot_b").unwrap().off, 0x222_0000);
         assert!(matches!(
             probe(&raw, 0x4e0_0000),
             Err(PreflightError::Fatal(_))
@@ -1577,9 +1592,23 @@ mod tests {
     }
 
     #[test]
+    fn inactive_dtb_does_not_authorize_reading_the_active_system() {
+        let raw = mini_env("0123456789ABCDEF", Some("run storeboot"));
+        let mut s = ScriptedSession::new("probe", Rc::default());
+        s.script_layout(&[], 0x4e0_0000);
+        s.dtbs
+            .push_front(Err(amlogic::Error::MissingDtb("boot_b".into())));
+        s.boot_magic.push_back(Ok(false));
+        let Ok(live) = live_layout_once_with(&raw, &mut s) else {
+            panic!("expected recovery with only an inactive DTB")
+        };
+        assert_eq!(live.source, LayoutSource::Recovery);
+    }
+
+    #[test]
     fn missing_boot_images_are_distinct_from_usb_loss_and_foreign_dtb() {
-        use crate::test_support::{dtb_with_fip_size, mini_env};
-        let raw = mini_env("0306629AC6F0EF55", "run storeboot");
+        use crate::test_support::dtb_with_fip_size;
+        let raw = mini_env("0306629AC6F0EF55", Some("run storeboot"));
         let probe = |first, header| {
             let mut s = ScriptedSession::new("probe", Rc::default());
             s.script_layout(&[], 0x4e0_0000);
@@ -1603,7 +1632,7 @@ mod tests {
         let Ok(target) = probe(missing()) else {
             panic!("no offer")
         };
-        assert!(target.recovery.is_some());
+        assert_eq!(target.source, LayoutSource::Recovery);
         assert!(matches!(
             probe(Err(amlogic::Error::Usb("gone".into()))),
             Err(PreflightError::Window(_))
@@ -1618,7 +1647,10 @@ mod tests {
         ));
         assert!(matches!(
             probe(Ok(mini_dtb())),
-            Ok(LiveLayout { recovery: None, .. })
+            Ok(LiveLayout {
+                source: LayoutSource::Device,
+                ..
+            })
         ));
     }
 
@@ -1790,7 +1822,7 @@ mod tests {
         let env_raw = test_env("0306629AC6F0EF55");
         let old_bbt = BadBlockTable::empty();
         let mut last_live = Some(LiveLayout {
-            recovery: None,
+            source: LayoutSource::Device,
             bbt: old_bbt.clone(),
             partitions: vec![],
         });

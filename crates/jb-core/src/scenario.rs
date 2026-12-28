@@ -393,16 +393,15 @@ pub fn recover_layout(
         RecoverySource::Ota => (
             WriteKind::RestoreStock,
             format!(
-                "{} Программа скачает штатную прошивку Capsula-mini-6 {REQUIRED_VERSION} с vcfw.vkcdn.ru, \
+                "{offer} Программа скачает штатную прошивку Capsula-mini-6 {REQUIRED_VERSION} с vcfw.vkcdn.ru, \
              восстановит разметку и оба слота A/B, создаст чистый data и вернёт штатную загрузку U-Boot. \
-             Текущая система и все пользовательские данные будут удалены. Локальные бэкапы сохранятся.",
-                offer.reason
+             Текущая система и все пользовательские данные будут удалены. Локальные бэкапы сохранятся."
             ),
         ),
         RecoverySource::Backup { entry, version } => (
             WriteKind::RecoverBackup,
             format!(
-                "Бэкап колонки {} от {}. Версия прошивки на момент захвата — {version}. \
+                "{offer} Бэкап колонки {} от {}. Версия прошивки на момент захвата — {version}. \
                  Программа восстановит штатную разметку, оба слота и загрузку U-Boot. \
                  Текущая система и данные будут заменены содержимым бэкапа. Изменения после его создания будут потеряны.",
                 entry.manifest.serial, entry.manifest.created_utc

@@ -104,11 +104,7 @@ impl Platform for Device {
     fn read_firmware(&mut self, _: ProgressFn) -> Result<Option<FirmwareInfo>> {
         self.trace.push(Call::ReadFirmware);
         if self.recovery {
-            return Err(firmware::RecoveryAvailable {
-                reason: "Alpine",
-                size: 5678,
-            }
-            .into());
+            return Err(firmware::RecoveryAvailable { size: 5678 }.into());
         }
         let Some((slot, version)) = self.live else {
             return Ok(None);
