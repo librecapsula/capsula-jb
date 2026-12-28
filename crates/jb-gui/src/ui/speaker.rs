@@ -117,25 +117,3 @@ fn mini(bytes: &[u8]) -> Handle {
             .into_rgba8(),
     )
 }
-
-#[test]
-fn speaker_photos_contrast_with_the_card_in_both_themes() {
-    for &model in Model::ALL {
-        for theme in [Theme::Light, Theme::Dark] {
-            let Handle::Rgba { pixels, .. } = photo(model, &theme) else {
-                panic!("expected decoded photo for {model:?}");
-            };
-            let (rgba, _) = pixels.as_chunks::<4>();
-            assert_eq!(rgba[0][3], 0, "opaque background on {model:?}");
-            let opaque = rgba.iter().filter(|p| p[3] == 255);
-            let count = opaque.clone().count();
-            let bright = opaque.filter(|p| p[1] > 127).count();
-            assert!(count > 0);
-            assert_eq!(
-                bright * 2 > count,
-                theme.extended_palette().is_dark,
-                "{model:?}"
-            );
-        }
-    }
-}

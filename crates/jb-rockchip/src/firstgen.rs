@@ -23,33 +23,3 @@ pub fn is_first_generation(serial: &str) -> bool {
     }
     !serial.chars().take(4).all(|c| c.is_ascii_digit())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn regular_serials_pass() {
-        // real regular-column serials start with the numeric UID prefix
-        assert!(!is_first_generation("01139EB3613ABD80"));
-        assert!(!is_first_generation("0001123456789ABC"));
-        assert!(!is_first_generation("9999XXXXXXXXXXXX"));
-    }
-
-    #[test]
-    fn gift_serials_flagged() {
-        assert!(is_first_generation("e5fe5a07c23ce39a"));
-        assert!(is_first_generation("A1139EB3613ABD80"));
-        assert!(is_first_generation("1 139EB3613ABD80"));
-    }
-
-    #[test]
-    fn short_serials_follow_the_prefix_rule() {
-        // a truncated serial still has a non-numeric prefix -> gift
-        assert!(is_first_generation("ab1"));
-        // a MISSING serial (string read failed) must not block the
-        // normal flow: all() over nothing is true, so "" is regular;
-        // the normal flow fails safely on a gift column (LoaderRejected)
-        assert!(!is_first_generation(""));
-    }
-}

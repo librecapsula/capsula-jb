@@ -6,6 +6,7 @@
 //! plus an arm in the binary's platform dispatch (`for_model`).
 
 use crate::progress::ProgressFn;
+use crate::scenario::Platform;
 use crate::session::Identity;
 use anyhow::Result;
 use std::time::Duration;
@@ -43,15 +44,13 @@ pub enum ConnectError {
 }
 
 /// One supported speaker platform. `Send` because the session worker
-/// owns the backends on its own thread.
-pub trait Backend: Send {
+/// owns the chosen backend on its own thread.
+pub trait Backend: Platform + Send {
     /// Short platform name (for the dispatch log line).
     fn name(&self) -> &'static str;
 
     /// Offline only. Does not use the live USB connection.
-    fn firmware_reader(&self) -> Option<crate::firmware::Reader> {
-        None
-    }
+    fn firmware_reader(&self) -> crate::firmware::Reader;
 
     /// Check an existing catalog entry without starting or resuming a dump.
     fn verify_backup(&self, entry: &crate::backup_catalog::BackupEntry) -> Result<()> {
@@ -59,7 +58,7 @@ pub trait Backend: Send {
     }
 
     /// Is a device of this platform on the bus right now. The session
-    /// worker uses this to pick the backend; the bus enumeration is
+    /// worker waits for the selected model; the bus enumeration is
     /// the platform's business.
     fn present(&self) -> Result<bool>;
 
@@ -82,8 +81,4 @@ pub trait Backend: Send {
         wait: Option<Duration>,
         progress: ProgressFn,
     ) -> Result<Identity, ConnectError>;
-
-    /// The connected device's [`crate::scenario::Platform`] hooks —
-    /// the scenario skeleton runs over them.
-    fn platform(&mut self) -> &mut dyn crate::scenario::Platform;
 }

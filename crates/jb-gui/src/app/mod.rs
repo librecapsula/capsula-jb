@@ -11,7 +11,7 @@ use jb_core::backend::{Backend, DeviceDisconnected};
 use jb_core::firmware::FirmwareError;
 use jb_core::model::Model;
 use jb_core::progress::{DeviceWait, Progress};
-use jb_core::scenario::{Params, WritePlan};
+use jb_core::scenario::{BackupState, Params, WritePlan};
 use jb_core::session::{Event, Identity, Session};
 use journal::Journal;
 use std::path::{Path, PathBuf};
@@ -41,27 +41,6 @@ pub enum Busy {
     InspectBackup,
     Backup,
     Restore,
-}
-
-/// The connected column's backup situation (mirrored from
-/// [`jb_core::scenario::BackupState`] with the directory kept for
-/// delete).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum BackupSnapshot {
-    Unknown,
-    None,
-    Incomplete { resumable: bool },
-    Verified { dir: PathBuf },
-    Unusable { dir: PathBuf, why: Vec<String> },
-}
-
-impl BackupSnapshot {
-    pub fn dir(&self) -> Option<&Path> {
-        match self {
-            BackupSnapshot::Verified { dir } | BackupSnapshot::Unusable { dir, .. } => Some(dir),
-            _ => None,
-        }
-    }
 }
 
 /// The active progress line.
@@ -136,7 +115,8 @@ pub struct App {
     write_confirmed: bool,
 
     pub identity: Option<Identity>,
-    pub backup: BackupSnapshot,
+    /// Pending until the first catalog lookup finishes.
+    pub backup: Option<BackupState>,
     pub settings: Params,
     pub busy: Busy,
     /// A successful flash or restore consumed the device session.
@@ -163,7 +143,7 @@ impl App {
             reconnect: None,
             write_confirmed: false,
             identity: None,
-            backup: BackupSnapshot::Unknown,
+            backup: None,
             settings: Params::default(),
             busy: Busy::None,
             done: false,
@@ -182,6 +162,10 @@ impl App {
         self.session
             .as_ref()
             .expect("команда без запущенной сессии")
+    }
+
+    pub fn backup_dir(&self) -> Option<&Path> {
+        self.backup.as_ref().and_then(BackupState::dir)
     }
 
     pub fn waiting_for_identity(&self) -> bool {
@@ -234,18 +218,10 @@ impl App {
                 self.progress = None;
             }
             Event::BackupState(state) => {
-                use jb_core::scenario::BackupState;
-                let inspect = self.backup == BackupSnapshot::Unknown
-                    && matches!(state, BackupState::Verified { .. })
+                let inspect = self.backup.is_none()
+                    && matches!(state, BackupState::Complete { .. })
                     && self.busy == Busy::None;
-                self.backup = match state {
-                    BackupState::None => BackupSnapshot::None,
-                    BackupState::Incomplete { resumable } => {
-                        BackupSnapshot::Incomplete { resumable }
-                    }
-                    BackupState::Verified { dir } => BackupSnapshot::Verified { dir },
-                    BackupState::Unusable { dir, why } => BackupSnapshot::Unusable { dir, why },
-                };
+                self.backup = Some(state);
                 if inspect {
                     // The initial catalog lookup only read the manifest.
                     // Check the existing backup without starting a capture.
@@ -254,7 +230,7 @@ impl App {
                         .command(jb_core::session::Command::InspectBackup);
                 }
                 if !self.enabled(self.focus) && !self.done {
-                    self.focus = if self.backup.dir().is_some() {
+                    self.focus = if self.backup_dir().is_some() {
                         Focus::Restore
                     } else {
                         Focus::TakeBackup
@@ -263,9 +239,7 @@ impl App {
             }
             Event::Progress(ev) => self.on_progress(ev),
             Event::ConfirmRequested { plan, reply } => {
-                self.confirm = Some(Confirm::Write { plan, reply });
-                // Enter must not approve a write by accident.
-                self.focus = Focus::ModalCancel;
+                self.show_prompt(Confirm::Write { plan, reply });
             }
             Event::AttentionRequested { notice, reply } => {
                 // Degraded flow (first generation): the worker blocks
@@ -273,8 +247,7 @@ impl App {
                 // shows the loader-mode hints — after "continue" the
                 // column has to re-enter 330d.
                 self.screen = Screen::Waiting;
-                self.confirm = Some(Confirm::Firstgen { notice, reply });
-                self.focus = Focus::ModalOk;
+                self.show_prompt(Confirm::Firstgen { notice, reply });
             }
             Event::ConnectFailed { why, reply } => {
                 self.reconnect = None;
@@ -283,8 +256,7 @@ impl App {
                 // waiting screen shows the hints — after "continue"
                 // the worker waits for the column again.
                 self.screen = Screen::Waiting;
-                self.confirm = Some(Confirm::Reconnect { why, reply });
-                self.focus = Focus::ModalOk;
+                self.show_prompt(Confirm::Reconnect { why, reply });
             }
             Event::Finished(result) => {
                 let finished = std::mem::replace(&mut self.busy, Busy::None);
@@ -297,16 +269,15 @@ impl App {
                 match result {
                     Ok(()) if matches!(finished, Busy::Jailbreak | Busy::WaitingForAdb) => {
                         self.done = true;
-                        self.confirm = Some(Confirm::FlashSuccess {
+                        self.show_prompt(Confirm::FlashSuccess {
                             adb_confirmed: finished == Busy::WaitingForAdb,
                         });
-                        self.focus = Focus::ModalOk;
                     }
                     Ok(()) if finished == Busy::Restore => self.done = true,
                     // The following BackupState reports whether the capture is complete.
                     Ok(()) => {}
                     Err(e) if e.is::<FirmwareError>() => {
-                        self.show_firmware_alert(e.downcast::<FirmwareError>().unwrap());
+                        self.show_prompt(Confirm::Firmware(e.downcast::<FirmwareError>().unwrap()));
                     }
                     Err(e) if finished == Busy::WaitingForAdb => {
                         // The write already happened. Never retry it on the stale session.
@@ -324,9 +295,16 @@ impl App {
         }
     }
 
-    fn show_firmware_alert(&mut self, reason: FirmwareError) {
-        self.confirm = Some(Confirm::Firmware(reason));
-        self.focus = Focus::ModalOk;
+    fn show_prompt(&mut self, prompt: Confirm) {
+        // A second Enter must never approve a destructive action.
+        self.focus = match prompt {
+            Confirm::Write { .. } | Confirm::DeleteBackup { .. } => Focus::ModalCancel,
+            Confirm::Firstgen { .. }
+            | Confirm::Reconnect { .. }
+            | Confirm::Firmware(_)
+            | Confirm::FlashSuccess { .. } => Focus::ModalOk,
+        };
+        self.confirm = Some(prompt);
     }
 
     fn on_progress(&mut self, ev: Progress) {

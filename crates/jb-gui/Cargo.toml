@@ -14,7 +14,3 @@ anyhow = { workspace = true }
 log = { workspace = true, features = ["std"] }
 iced = { workspace = true }
 image = { workspace = true }
-
-[dev-dependencies]
-iced_test = "0.14"
-tempfile = { workspace = true }

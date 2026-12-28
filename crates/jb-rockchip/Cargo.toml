@@ -21,3 +21,6 @@ crc32fast = { workspace = true }
 hex = { workspace = true }
 ext4-lwext4 = { workspace = true }
 squinter = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

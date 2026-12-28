@@ -14,13 +14,13 @@
 use anyhow::{Context, Result, anyhow, bail};
 use jb_core::backend::{Backend, ConnectError, DeviceDisconnected};
 use jb_core::backup_catalog::{self as catalog, BackupManifest};
-use jb_core::backup_store::BackupStore;
+use jb_core::backup_store::dir_name;
 use jb_core::config::Config;
 use jb_core::format::humansize;
 use jb_core::model::Model;
 use jb_core::overlay::OverlayFile;
 use jb_core::progress::ProgressFn;
-use jb_core::scenario::{BackupState, Platform, Prepared, RestoreItem};
+use jb_core::scenario::{BackupState, Platform, Prepared, RestoreItem, RestoreSet};
 use jb_core::session::Identity;
 use rockusb::NusbTransport;
 use rockusb::loader::RESET_SUBCODE_NORMAL;
@@ -64,8 +64,6 @@ struct Device {
     /// The session is our usbplug in RAM (readable above the stock
     /// mask) — as opposed to the stock loader persona.
     usbplug: bool,
-    /// A fresh backup was taken this run.
-    dumped: bool,
 }
 
 /// How the next connect must run. `Fresh` is the default: the loader
@@ -85,14 +83,46 @@ enum Prep {
     },
 }
 
+/// Small raw areas outside the GPT partitions. Pin the verified bytes
+/// across the prompt, so a later directory change cannot replace them.
+struct RawArea {
+    role: &'static str,
+    lba: u32,
+    bytes: Vec<u8>,
+}
+
+fn restore_areas(entry: &catalog::BackupEntry) -> Result<Vec<RawArea>> {
+    let mut areas = Vec::new();
+    for (role, file, lba, size) in [
+        ("gpt", ".gpt.bin", 1, 34 * 512),
+        ("idblock", "idblock.bin", 0x40, 4 * 512),
+    ] {
+        let Some(extra) = entry.manifest.extras.iter().find(|e| e.role == role) else {
+            log::warn!("в манифесте нет {file} — пропускаю восстановление {role}");
+            continue;
+        };
+        anyhow::ensure!(
+            extra.file == file && extra.size == size,
+            "некорректный файл {role}"
+        );
+        areas.push(RawArea {
+            role,
+            lba,
+            bytes: entry.read_extra(role, size)?,
+        });
+    }
+    Ok(areas)
+}
+
 /// The rockchip platform. Holds the Windows driver session alive for
 /// the whole scenario: the supervisor must rebind the board to WinUSB
 /// during the userdata write as well.
 pub struct Rockchip {
-    config: Config,
-    drivers: win_drv::Session,
+    config: &'static Config,
+    drivers: Option<win_drv::Session>,
     device: Option<Device>,
     gpt: Option<crate::gpt::Gpt>,
+    restore_areas: Vec<RawArea>,
     wait: Option<Duration>,
     prep: Prep,
 }
@@ -101,9 +131,10 @@ impl Rockchip {
     pub fn new() -> Self {
         Rockchip {
             config: Config::embedded(),
-            drivers: win_drv::Session::new(),
+            drivers: None,
             device: None,
             gpt: None,
+            restore_areas: vec![],
             wait: None,
             prep: Prep::Fresh,
         }
@@ -117,8 +148,8 @@ impl Default for Rockchip {
 }
 
 impl Backend for Rockchip {
-    fn firmware_reader(&self) -> Option<jb_core::firmware::Reader> {
-        Some(crate::firmware::read)
+    fn firmware_reader(&self) -> jb_core::firmware::Reader {
+        crate::firmware::read
     }
 
     fn name(&self) -> &'static str {
@@ -155,6 +186,7 @@ impl Backend for Rockchip {
     ) -> Result<Identity, ConnectError> {
         self.wait = wait;
         self.gpt = None;
+        self.restore_areas.clear();
         let dev = self.connect_device(wait, progress)?;
         let firstgen = crate::firstgen::is_first_generation(&dev.serial);
         if dev.firstgen {
@@ -197,10 +229,6 @@ impl Backend for Rockchip {
         self.device = Some(dev);
         Ok(identity)
     }
-
-    fn platform(&mut self) -> &mut dyn Platform {
-        self
-    }
 }
 
 impl Platform for Rockchip {
@@ -223,40 +251,44 @@ impl Platform for Rockchip {
                 complete: !firstgen,
             });
         }
-        // A verified backup of THIS column exists -> skip the dump and
-        // go straight to the userdata write. The full checksum pass
-        // happens right here, so a broken dump never serves as the
-        // base of the only copy.
-        if let Some(entry) = catalog::read(&dir) {
-            match entry.verify() {
-                Ok(()) => {
-                    log::info!(
-                        "бэкап уже есть в {} — дамп пропускаю (удалите каталог, \
-                         чтобы снять заново)",
-                        dir.display()
-                    );
-                    return Ok(Prepared {
-                        base: if firstgen { None } else { image_base(&dir)? },
-                        dumped: false,
-                        dir: Some(dir),
-                        complete: !firstgen,
-                    });
-                }
-                Err(e) => {
-                    log::warn!("бэкап не прошёл проверку ({e}) — снимаю заново");
-                }
-            }
+        // Never replace another speaker's backup. A damaged capture
+        // of this speaker may be retaken. Verify the files once and
+        // keep the same manifest for selecting the userdata base.
+        let existing = catalog::read(&dir);
+        if let Some(entry) = &existing {
+            entry.ensure_identity(Model::Capsula, &serial)?;
         }
-        let report = self.dump_with_retries(&dir, progress)?;
-        self.seal_backup(&dir, &report)?;
-        // The base of the new userdata image: the verified dump of this
-        // column (regular path), or nothing when building from scratch.
-        // Re-verifies the freshly sealed backup — the same gate as for
-        // a reused capture.
-        let base = if firstgen { None } else { image_base(&dir)? };
+        let existing = existing.filter(|entry| match entry.verify() {
+            Ok(()) => true,
+            Err(e) => {
+                log::warn!("бэкап не прошёл проверку ({e}) — снимаю заново");
+                false
+            }
+        });
+        let (entry, dumped) = if let Some(entry) = existing {
+            log::info!(
+                "бэкап уже есть в {} — дамп пропускаю (удалите каталог, чтобы снять заново)",
+                dir.display()
+            );
+            (entry, false)
+        } else {
+            let report = self.dump_with_retries(&dir, progress)?;
+            let entry = Self::seal_backup(&dir, &report)?;
+            if !firstgen {
+                entry
+                    .verify()
+                    .context("бэкап не прошёл проверку SHA256 — снимите дамп заново")?;
+            }
+            (entry, true)
+        };
+        let base = if firstgen {
+            None
+        } else {
+            Some(entry.patch_base("userdata")?)
+        };
         Ok(Prepared {
             base,
-            dumped: true,
+            dumped,
             dir: Some(dir),
             complete: !firstgen,
         })
@@ -266,23 +298,10 @@ impl Platform for Rockchip {
         let Some(dev) = &self.device else {
             return BackupState::None;
         };
-        let dir = backup_dir(&dev.serial);
-        // Manifest metadata only — the checksum pass runs in
-        // ensure_backup before a capture becomes the base.
-        match catalog::read(&dir) {
-            Some(e) if e.manifest.status == catalog::Status::Complete => {
-                BackupState::Verified { dir }
-            }
-            Some(e) => BackupState::Unusable {
-                dir,
-                why: if e.manifest.notes.is_empty() {
-                    vec!["бэкап снят с оговорками".into()]
-                } else {
-                    e.manifest.notes.clone()
-                },
-            },
-            None => BackupState::None,
-        }
+        // A foreign manifest must not enable restore or deletion.
+        // Full checksum verification runs before use.
+        catalog::open(Path::new("backup"), Model::Capsula, &dev.serial)
+            .map_or(BackupState::None, BackupState::from)
     }
 
     fn data_size(&mut self, progress: ProgressFn) -> Result<u64> {
@@ -362,78 +381,49 @@ impl Platform for Rockchip {
             .with_context(|| format!("колонка {}: запись userdata", dev.serial))
     }
 
-    fn restore_set(&mut self) -> Result<(Vec<RestoreItem>, Vec<String>)> {
+    fn restore_set(&mut self) -> Result<RestoreSet> {
         let dev = self.device.as_ref().context(DeviceDisconnected)?;
-        let dir = backup_dir(&dev.serial);
-        let entry = catalog::read(&dir).ok_or_else(|| {
-            anyhow!(
-                "восстановление невозможно: нет верифицированного захвата {} \
+        let entry =
+            catalog::open(Path::new("backup"), Model::Capsula, &dev.serial).ok_or_else(|| {
+                anyhow!(
+                    "восстановление невозможно: нет верифицированного захвата {} \
                  для этой колонки; сначала снимите его — capsula-jb backup",
-                dev.serial
-            )
-        })?;
+                    dev.serial
+                )
+            })?;
         entry
             .verify()
             .context("бэкап не прошёл проверку SHA256 — снимите дамп заново")?;
-        let mut items = Vec::new();
-        let mut skipped = Vec::new();
-        for img in &entry.manifest.images {
-            if img.complete {
-                items.push(RestoreItem {
-                    partition: img.partition.clone(),
-                    image: dir.join(&img.file),
-                    size: img.size,
-                });
-            } else {
-                skipped.push(img.partition.clone());
-            }
-        }
-        Ok((items, skipped))
+        self.restore_areas = restore_areas(&entry)?;
+        Ok(RestoreSet::from_verified(entry))
     }
 
     fn write_restore(&mut self, items: &[RestoreItem], progress: ProgressFn) -> Result<()> {
-        // The LIVE table places the partitions (an image that no longer
-        // fits — bad blocks grew the map — is an error, see the size
-        // check in write_partition_padded); the GPT itself and the
-        // idblock go LAST, restoring the table over itself is a no-op
-        // when the maps are equal.
+        let dev = self.device.as_mut().context(DeviceDisconnected)?;
+        let serial = &dev.serial;
+        // Restore the table itself only after writing the live partitions.
         if self.gpt.is_none() {
-            let dev = self.device.as_mut().context(DeviceDisconnected)?;
             let (gpt, _) = crate::session::read_gpt(&mut dev.session, progress)
                 .map_err(device_error)
                 .context("не удалось прочитать GPT колонки")?;
             self.gpt = Some(gpt);
         }
-        let serial = self
-            .device
-            .as_ref()
-            .map(|d| d.serial.clone())
-            .context(DeviceDisconnected)?;
+        let gpt = self.gpt.as_ref().expect("прочитан выше");
         for item in items {
-            let dev = self.device.as_mut().context(DeviceDisconnected)?;
-            let gpt = self.gpt.as_ref().expect("прочитан выше");
-            crate::flash::write_partition_padded(
+            crate::flash::write_restore_item(&mut dev.session, gpt, item, progress)
+                .map_err(device_error)
+                .with_context(|| format!("колонка {serial}: восстановление {}", item.partition))?;
+        }
+        for area in &self.restore_areas {
+            crate::flash::write_lba_image(
                 &mut dev.session,
-                gpt,
-                &item.partition,
-                &item.image,
+                area.lba,
+                area.role,
+                &area.bytes,
                 progress,
             )
             .map_err(device_error)
-            .with_context(|| format!("колонка {serial}: восстановление {}", item.partition))?;
-        }
-        // Everything that is not a partition: the GPT (LBA 1) and the
-        // idblock (LBA 0x40), straight from the backup directory.
-        let dir = backup_dir(&serial);
-        let dev = self.device.as_mut().context(DeviceDisconnected)?;
-        for (file, lba, name) in [(".gpt.bin", 1u32, "gpt"), ("idblock.bin", 0x40, "idblock")] {
-            let Ok(data) = std::fs::read(dir.join(file)) else {
-                log::warn!("в бэкапе нет {file} — таблица/idblock не восстановлены");
-                continue;
-            };
-            crate::flash::write_lba_image(&mut dev.session, lba, name, &data, progress)
-                .map_err(device_error)
-                .with_context(|| format!("колонка {serial}: восстановление {name}"))?;
+            .with_context(|| format!("колонка {serial}: восстановление {}", area.role))?;
         }
         Ok(())
     }
@@ -489,7 +479,7 @@ impl Platform for Rockchip {
 fn backup_dir(serial: &str) -> PathBuf {
     Path::new("backup")
         .join(Model::Capsula.name())
-        .join(BackupStore::dir_name(serial))
+        .join(dir_name(serial))
 }
 
 /// The degraded-flow notice: the loader our usbplug needs does not run
@@ -550,7 +540,7 @@ impl Rockchip {
                         return Err(ConnectError::Fatal(e.context(format!(
                             "драйвер WinUSB не установился; лог: {}\n\
                              ручной путь: DRIVER-SETUP.txt (Zadig)",
-                            self.drivers.log_path().display()
+                            self.drivers().log_path().display()
                         ))));
                     }
                     return Err(ConnectError::Fatal(e));
@@ -584,31 +574,30 @@ impl Rockchip {
             } else {
                 crate::session::Goal::UsbPlug
             };
-            let up =
-                crate::session::bring_up(&mut bus, &self.config, &loader, wait, goal, progress)
-                    .map_err(|e| match e {
-                        crate::session::BringUpError::Cancelled
-                        | crate::session::BringUpError::UnknownIdentity => {
-                            ConnectError::WaitEnded(anyhow!(e))
-                        }
-                        // bring_up never surfaces a raw LoaderRejected
-                        // under Goal::UsbPlug — it becomes this variant
-                        // naming the column (first_generation_or).
-                        crate::session::BringUpError::FirstGeneration { serial } => {
-                            // The user decides; on "continue" ONLY this column's
-                            // stock loader (330d re-entry) is accepted.
-                            let by_serial = crate::firstgen::is_first_generation(&serial);
-                            log::warn!(
-                                "полный бэкап невозможен: колонка {serial} не запускает \
+            let up = crate::session::bring_up(&mut bus, self.config, &loader, wait, goal, progress)
+                .map_err(|e| match e {
+                    crate::session::BringUpError::Cancelled
+                    | crate::session::BringUpError::UnknownIdentity => {
+                        ConnectError::WaitEnded(anyhow!(e))
+                    }
+                    // bring_up never surfaces a raw LoaderRejected
+                    // under Goal::UsbPlug — it becomes this variant
+                    // naming the column (first_generation_or).
+                    crate::session::BringUpError::FirstGeneration { serial } => {
+                        // The user decides; on "continue" ONLY this column's
+                        // stock loader (330d re-entry) is accepted.
+                        let by_serial = crate::firstgen::is_first_generation(&serial);
+                        log::warn!(
+                            "полный бэкап невозможен: колонка {serial} не запускает \
                          наш лоадер (первое поколение или несовместимая партия)"
-                            );
-                            self.prep = Prep::StockOnly { serial };
-                            ConnectError::Attention {
-                                notice: degraded_notice(by_serial),
-                            }
+                        );
+                        self.prep = Prep::StockOnly { serial };
+                        ConnectError::Attention {
+                            notice: degraded_notice(by_serial),
                         }
-                        e => ConnectError::Fatal(anyhow!(e)),
-                    })?;
+                    }
+                    e => ConnectError::Fatal(anyhow!(e)),
+                })?;
             if let Prep::StockOnly { serial } = &self.prep
                 && &up.serial != serial
             {
@@ -629,7 +618,6 @@ impl Rockchip {
                 serial: up.serial,
                 firstgen: degraded || up.firstgen,
                 usbplug: !degraded,
-                dumped: false,
             });
         }
     }
@@ -664,7 +652,7 @@ impl Rockchip {
                         return Err(e.context(format!(
                             "драйвер WinUSB не установился; лог: {}\n\
                              ручной путь: DRIVER-SETUP.txt (Zadig)",
-                            self.drivers.log_path().display()
+                            self.drivers().log_path().display()
                         )));
                     }
                     return Err(e);
@@ -692,11 +680,10 @@ impl Rockchip {
             self.ensure_usbplug(progress)?;
         }
         let dev = self.device.as_mut().expect("проверено выше");
-        let report = crate::backup::backup(&mut dev.session, &self.config, dir, progress, firstgen)
+        let report = crate::backup::backup(&mut dev.session, self.config, dir, progress, firstgen)
             .map_err(device_error)
             .with_context(|| format!("колонка {serial}: дамп"))?;
         let _ = std::fs::write(dir.join("serial.txt"), &serial);
-        self.device.as_mut().expect("проверено выше").dumped = true;
         Ok(report)
     }
 
@@ -704,7 +691,6 @@ impl Rockchip {
     /// publish `backup.json` atomically. The image checksums were
     /// streamed during the dump (see [`crate::backup::backup`]).
     fn seal_backup(
-        &self,
         dir: &Path,
         report: &crate::backup::BackupReport,
     ) -> Result<catalog::BackupEntry> {
@@ -773,7 +759,7 @@ impl Rockchip {
         }
         let loader = crate::loader::embedded().context("не удалось разобрать вшитый лоадер")?;
         let mut bus = crate::session::UsbBus;
-        let s = crate::session::reattach(&mut bus, &self.config, &loader, &serial, false, progress)
+        let s = crate::session::reattach(&mut bus, self.config, &loader, &serial, false, progress)
             .map_err(|e| match e {
                 crate::session::BringUpError::Usb(e) => device_error(e),
                 crate::session::BringUpError::LoaderRejected => anyhow!(
@@ -789,20 +775,25 @@ impl Rockchip {
         Ok(())
     }
 
+    // Offline catalog inspection must not create a WinUSB session.
+    fn drivers(&mut self) -> &mut win_drv::Session {
+        self.drivers.get_or_insert_default()
+    }
+
     /// Make sure the driver supervisor is running, then wait for the board
     /// to actually settle on WinUSB. The process is elevated from the very
     /// start (UAC manifest), so this is pure install time: certificates,
     /// the driver package import and the devnode restart take a few seconds
     /// on a first run.
     fn start_or_wait_drivers(&mut self, settle: Duration) {
-        match self.drivers.ensure_supervision() {
+        match self.drivers().ensure_supervision() {
             Ok(()) => {
                 log::info!("ставлю драйвер WinUSB (до {} с)...", settle.as_secs());
                 if !win_drv::wait_until_bound(settle) {
                     log::warn!(
                         "драйвер не установился за {} с (лог: {})",
                         settle.as_secs(),
-                        self.drivers.log_path().display()
+                        self.drivers().log_path().display()
                     );
                 }
             }
@@ -810,33 +801,40 @@ impl Rockchip {
                 log::warn!(
                     "не удалось запустить драйверную сессию: {e}\n  \
                      ручной путь: DRIVER-SETUP.txt (Zadig)\n  лог: {}",
-                    self.drivers.log_path().display()
+                    self.drivers().log_path().display()
                 );
             }
         }
     }
 }
 
-/// The verified v2 backup of this column as the patch base, re-verified
-/// before it becomes the base of the only copy.
-fn image_base(dir: &Path) -> Result<Option<PathBuf>> {
-    let entry = catalog::read(dir).ok_or_else(|| {
-        anyhow!("нет валидного бэкапа этой колонки — запустите инструмент ещё раз")
-    })?;
-    entry
-        .verify()
-        .context("бэкап не прошёл проверку SHA256 — снимите дамп заново")?;
-    Ok(Some(
-        entry
-            .image("userdata")
-            .context("в бэкапе нет раздела userdata")?
-            .0,
-    ))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restore_keeps_verified_raw_areas_and_ignores_unlisted_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let gpt = vec![0x11; 34 * 512];
+        std::fs::write(dir.join(".gpt.bin"), &gpt).unwrap();
+        let report = crate::backup::BackupReport {
+            out_dir: dir.to_owned(),
+            partitions: 0,
+            sectors_total: 0,
+            read_limit_old: None,
+            images: vec![],
+            skipped: vec![],
+        };
+        let entry = Rockchip::seal_backup(dir, &report).unwrap();
+        std::fs::write(dir.join("idblock.bin"), vec![0x22; 4 * 512]).unwrap();
+        let areas = restore_areas(&entry).unwrap();
+        std::fs::write(dir.join(".gpt.bin"), vec![0x33; gpt.len()]).unwrap();
+        assert_eq!(areas.len(), 1);
+        assert_eq!(areas[0].lba, 1);
+        assert_eq!(areas[0].bytes, gpt);
+        assert!(restore_areas(&entry).is_err());
+    }
 
     #[test]
     fn only_a_missing_device_requests_reconnection() {

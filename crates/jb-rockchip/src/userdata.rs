@@ -48,8 +48,8 @@ pub fn build_image(
     files: &[OverlayFile],
     progress: ProgressFn,
 ) -> Result<(), UserDataError> {
-    if out.parent().is_some() {
-        std::fs::create_dir_all(out.parent().unwrap())?;
+    if let Some(parent) = out.parent() {
+        std::fs::create_dir_all(parent)?;
     }
     if !fresh
         && let (Ok(a), Ok(b)) = (std::fs::canonicalize(dump), std::fs::canonicalize(out))
@@ -175,102 +175,48 @@ fn verify(out: &Path, files: &[OverlayFile]) -> Result<(), UserDataError> {
 mod tests {
     use super::*;
     use jb_core::overlay::overlay_files;
-    use std::sync::{Mutex, MutexGuard, OnceLock};
+    use std::sync::Mutex;
 
-    /// lwext4 keeps global state: parallel mounts from different test
-    /// threads conflict. Serialize the tests.
-    static LWEXT4_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    // Parallel mounts conflict inside lwext4.
+    static LWEXT4_LOCK: Mutex<()> = Mutex::new(());
 
-    fn lock_lwext4() -> MutexGuard<'static, ()> {
-        LWEXT4_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap()
-    }
+    #[test]
+    fn fresh_overlay_can_be_repatched_without_modifying_the_backup() {
+        let _guard = LWEXT4_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("base.img");
+        let out = dir.path().join("userdata.img");
+        let size = 4 * 1024 * 1024;
+        let files = overlay_files("original".into(), true);
+        build_image(&out, &base, true, size, &files, &|_| {}).unwrap();
+        assert_eq!(base.metadata().unwrap().len(), size);
+        let before = jb_core::backup_store::file_sha256(&base).unwrap();
 
-    fn tmpdir(tag: &str) -> std::path::PathBuf {
-        let d = std::env::temp_dir().join(format!("jb-userdata-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        d
-    }
-
-    fn files() -> Vec<OverlayFile> {
-        vec![
-            OverlayFile {
-                path: "/overlay/upper/usr/bin/adbd".into(),
-                data: vec![0xa5; 126_768], // size of the bundled adbd build
-                mode: 0o755,
-            },
-            OverlayFile {
-                path: "/overlay/upper/etc/init.d/.usb_config".into(),
-                data: b"usb_adb_en\n".to_vec(),
-                mode: 0o644,
-            },
-            OverlayFile {
-                path: "/overlay/upper/etc/jailbreak".into(),
-                data: b"test-marker\n".to_vec(),
-                mode: 0o644,
-            },
-        ]
+        // Replacing an existing file must also truncate the old contents.
+        let updated = overlay_files("new".into(), true);
+        build_image(&base, &out, false, size, &updated, &|_| {}).unwrap();
+        assert_eq!(jb_core::backup_store::file_sha256(&base).unwrap(), before);
+        let dev = FileBlockDevice::open_read_only(&out).unwrap();
+        let fs = Ext4Fs::mount(dev, true).unwrap();
+        assert!(fs.is_dir("/overlay/work"));
+        assert!(fs.is_file("/overlay/upper/usr/bin/adbd"));
+        let mut marker = String::new();
+        fs.open("/overlay/upper/etc/jailbreak", OpenFlags::READ)
+            .unwrap()
+            .read_to_string(&mut marker)
+            .unwrap();
+        assert_eq!(marker, "new");
+        fs.umount().unwrap();
     }
 
     #[test]
-    fn fresh_image_roundtrip() {
-        let _guard = lock_lwext4();
-        let d = tmpdir("fresh");
-        let out = d.join("userdata.img");
-        build_image(
-            &d.join("nonexistent-dump"),
-            &out,
-            true,
-            4 * 1024 * 1024,
-            &files(),
-            &|_| {},
-        )
-        .expect("fresh build");
-        assert!(out.metadata().unwrap().len() >= 4 * 1024 * 1024);
-        // the upper layer and the empty overlayfs workdir are in place
-        {
-            let dev = FileBlockDevice::open_read_only(&out).unwrap();
-            let fs = Ext4Fs::mount(dev, true).unwrap();
-            assert!(fs.is_dir("/overlay/upper"), "no /overlay/upper");
-            assert!(fs.is_dir("/overlay/work"), "no /overlay/work");
-            assert!(fs.is_file("/overlay/upper/usr/bin/adbd"));
-            let _ = fs.umount();
-        }
-        // re-running over a copy of the image must act as a replace (idempotency)
-        let dump2 = d.join("dump2.img");
-        std::fs::copy(&out, &dump2).unwrap();
-        build_image(&dump2, &out, false, 0, &files(), &|_| {}).expect("re-patch");
-        let _ = std::fs::remove_dir_all(&d);
-    }
-
-    #[test]
-    fn garbage_dump_rejected_with_hint() {
-        let _guard = lock_lwext4();
-        let d = tmpdir("garbage");
-        let dump = d.join("dump.img");
+    fn garbage_dump_is_rejected_without_formatting_it() {
+        let _guard = LWEXT4_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let dump = dir.path().join("dump.img");
         std::fs::write(&dump, vec![0xffu8; 1024 * 1024]).unwrap();
-        let out = d.join("out.img");
-        let err = build_image(&dump, &out, false, 0, &files(), &|_| {})
-            .expect_err("a garbage dump must be rejected");
-        assert!(err.to_string().contains("--format-userdata"), "{err}");
-        let _ = std::fs::remove_dir_all(&d);
-    }
-
-    #[test]
-    fn real_adbd_binary_writes_cleanly() {
-        let _guard = lock_lwext4();
-        let d = tmpdir("real");
-        let out = d.join("userdata.img");
-        build_image(
-            &d.join("dump"),
-            &out,
-            true,
-            8 * 1024 * 1024,
-            &overlay_files("unit-test".into(), true),
-            &|_| {},
-        )
-        .expect("real adbd");
-        assert_eq!(jb_core::overlay::OVERLAY_ADBD.len(), 126_768);
-        let _ = std::fs::remove_dir_all(&d);
+        let out = dir.path().join("out.img");
+        let err = build_image(&dump, &out, false, 0, &[], &|_| {}).unwrap_err();
+        assert!(matches!(err, UserDataError::NotExt(_)), "{err}");
     }
 }

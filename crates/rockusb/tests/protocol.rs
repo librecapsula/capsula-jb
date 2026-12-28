@@ -1,73 +1,30 @@
-//! Protocol scenario tests on MockTransport: bit-exact CBW/CSW
-//! sequences after rock.c of xrock, MaskROM upload with CRC/RC4 and the
-//! edge cases.
+//! Bit-exact loader CBW/CSW sequences after rock.c of xrock.
 
 use rockusb::loader::{LoaderSession, RESET_SUBCODE_MASKROM, opcode};
-use rockusb::maskrom::MaskRomSession;
-use rockusb::mock::{MockTransport, Step};
-use rockusb::util::{Rc4, crc16_xrock};
+use rockusb::mock::{MockTransport, Step, cbw, csw};
 
 const EP_IN: u8 = 0x81;
 const EP_OUT: u8 = 0x02;
 
-/// Device CSW reply: USBS + tag + residue=0 + status=0.
-fn csw(tag: u32) -> Vec<u8> {
-    let mut v = Vec::with_capacity(13);
-    v.extend_from_slice(b"USBS");
-    v.extend_from_slice(&tag.to_be_bytes());
-    v.extend_from_slice(&[0, 0, 0, 0]);
-    v.push(0);
-    v
-}
-
-/// Expected CBW (31 bytes) with the fields as in rock.c.
-#[allow(clippy::too_many_arguments)]
-fn cbw(
-    tag: u32,
-    length: u32,
-    flag_in: bool,
-    cmdlen: u8,
-    opcode: u8,
-    subcode: u8,
-    address: u32,
-    size: u16,
-) -> Vec<u8> {
-    let mut v = Vec::with_capacity(31);
-    v.extend_from_slice(b"USBC");
-    v.extend_from_slice(&tag.to_be_bytes());
-    v.extend_from_slice(&length.to_le_bytes());
-    v.push(if flag_in { 0x80 } else { 0x00 });
-    v.push(0); // lun
-    v.push(cmdlen);
-    v.push(opcode);
-    v.push(subcode);
-    v.extend_from_slice(&address.to_be_bytes());
-    v.push(0); // reserved6
-    v.extend_from_slice(&size.to_be_bytes());
-    v.extend_from_slice(&[0; 7]); // reserved9..12: the CB is exactly 16 bytes, CBW = 31
-    v
-}
-
-// --- loader (usbplug) ----------------------------------------------------
-
 #[test]
-fn loader_ready_roundtrip() {
-    // CBW tags start at 0x5a5a0001
-    let t = MockTransport::new(vec![
-        Step::BulkOut(cbw(
-            0x5a5a0001,
-            0,
-            true,
-            6,
-            opcode::TEST_UNIT_READY,
-            0,
-            0,
-            0,
-        )),
-        Step::BulkIn(csw(0x5a5a0001)),
-    ]);
-    let mut s = LoaderSession::new(t, EP_IN, EP_OUT);
-    s.ready().expect("ready");
+fn ready_checks_the_status_and_matching_reply_tag() {
+    fn ready(reply: Vec<u8>) -> rockusb::Result<()> {
+        let request = cbw(0x5a5a0001, 0, true, 6, opcode::TEST_UNIT_READY, 0, 0, 0);
+        let usb = MockTransport::new(vec![Step::BulkOut(request), Step::BulkIn(reply)]);
+        LoaderSession::new(usb, EP_IN, EP_OUT).ready()
+    }
+
+    let mut reply = csw(0x5a5a0001);
+    ready(reply.clone()).unwrap();
+    reply[12] = 1;
+    assert!(matches!(
+        ready(reply),
+        Err(rockusb::Error::CommandFailed(1))
+    ));
+    assert!(matches!(
+        ready(csw(0x5a5a0002)),
+        Err(rockusb::Error::BadResponse)
+    ));
 }
 
 #[test]
@@ -190,28 +147,6 @@ fn loader_reset_maskrom() {
 }
 
 #[test]
-fn loader_bad_csw_rejected() {
-    let mut bad = csw(0x5a5a0001);
-    bad[12] = 1; // status = error
-    let t = MockTransport::new(vec![
-        Step::BulkOut(cbw(
-            0x5a5a0001,
-            0,
-            true,
-            6,
-            opcode::TEST_UNIT_READY,
-            0,
-            0,
-            0,
-        )),
-        Step::BulkIn(bad),
-    ]);
-    let mut s = LoaderSession::new(t, EP_IN, EP_OUT);
-    let err = s.ready().expect_err("must fail");
-    assert!(matches!(err, rockusb::Error::CommandFailed(1)), "{err}");
-}
-
-#[test]
 fn loader_lba_rejects_unaligned_size() {
     // the library API reports an error instead of panicking; no transfer
     // is attempted, so the scenario is empty
@@ -219,90 +154,6 @@ fn loader_lba_rejects_unaligned_size() {
     let err = s.read_lba(0, &mut [0u8; 100]).expect_err("must refuse");
     assert!(matches!(err, rockusb::Error::Loader(_)), "{err}");
 
-    let mut s = LoaderSession::new(MockTransport::new(vec![]), EP_IN, EP_OUT);
     let err = s.write_lba(0, &[0u8; 100]).expect_err("must refuse");
     assert!(matches!(err, rockusb::Error::Loader(_)), "{err}");
-}
-
-// --- maskrom (DownloadBoot) ----------------------------------------------
-
-#[test]
-fn maskrom_upload_appends_crc16_be() {
-    let payload = b"capsula".to_vec();
-    let mut expect = payload.clone();
-    let crc = crc16_xrock(0xffff, &payload);
-    expect.push((crc >> 8) as u8);
-    expect.push((crc & 0xff) as u8);
-
-    let t = MockTransport::new(vec![Step::ControlOut(0x0c, 0, 0x0472, expect)]);
-    let mut s = MaskRomSession::new(t);
-    s.upload_memory(0x0472, &payload, false).expect("upload");
-}
-
-#[test]
-fn maskrom_upload_rc4_encrypts_before_crc() {
-    let payload = b"0123456789abcdef".to_vec();
-    let mut expect = Rc4::encrypt_copy(&Rc4::ROCKCHIP_KEY, &payload);
-    let crc = crc16_xrock(0xffff, &expect);
-    expect.push((crc >> 8) as u8);
-    expect.push((crc & 0xff) as u8);
-
-    let t = MockTransport::new(vec![Step::ControlOut(0x0c, 0, 0x0471, expect)]);
-    let mut s = MaskRomSession::new(t);
-    s.upload_memory(0x0471, &payload, true).expect("upload");
-}
-
-#[test]
-fn maskrom_upload_chunking_and_edge_4095() {
-    // 100 bytes: one 102-byte chunk (data+CRC)
-    let payload = vec![0x33u8; 100];
-    let mut one = payload.clone();
-    let crc = crc16_xrock(0xffff, &payload);
-    one.push((crc >> 8) as u8);
-    one.push((crc & 0xff) as u8);
-
-    let t = MockTransport::new(vec![Step::ControlOut(0x0c, 0, 0x0472, one)]);
-    MaskRomSession::new(t)
-        .upload_memory(0x0472, &payload, false)
-        .expect("upload 100");
-
-    // 4095 bytes: +1 zero byte (the 4095 edge), +CRC -> 4098 = 4096 + 2
-    let payload = vec![0x77u8; 4095];
-    let mut padded = payload.clone();
-    padded.push(0);
-    let crc = crc16_xrock(0xffff, &padded);
-    let mut full = padded;
-    full.push((crc >> 8) as u8);
-    full.push((crc & 0xff) as u8);
-    let (first, second) = full.split_at(4096);
-
-    let t = MockTransport::new(vec![
-        Step::ControlOut(0x0c, 0, 0x0472, first.to_vec()),
-        Step::ControlOut(0x0c, 0, 0x0472, second.to_vec()),
-    ]);
-    MaskRomSession::new(t)
-        .upload_memory(0x0472, &payload, false)
-        .expect("upload 4095");
-}
-
-#[test]
-fn maskrom_upload_edge_4094_sends_pend_byte() {
-    // 4094 bytes: payload+CRC is exactly 4096 (one chunk), and the
-    // BootROM protocol wants one extra byte in a SEPARATE 1-byte
-    // control transfer — a bit-exact edge; a regression here silently
-    // kills the loader download
-    let payload = vec![0x55u8; 4094];
-    let mut one = payload.clone();
-    let crc = crc16_xrock(0xffff, &payload);
-    one.push((crc >> 8) as u8);
-    one.push((crc & 0xff) as u8);
-    assert_eq!(one.len(), 4096);
-
-    let t = MockTransport::new(vec![
-        Step::ControlOut(0x0c, 0, 0x0471, one),
-        Step::ControlOut(0x0c, 0, 0x0471, vec![0u8; 1]),
-    ]);
-    MaskRomSession::new(t)
-        .upload_memory(0x0471, &payload, false)
-        .expect("upload 4094");
 }

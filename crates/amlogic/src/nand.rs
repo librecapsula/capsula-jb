@@ -298,8 +298,7 @@ impl<T: Transport> AmlogicSession<T> {
             // device-side idle; the vendor tool identifies before every
             // operation, and the nand read below leaves the USB stack
             // untouched for tens of ms.
-            self.identify()?;
-            self.bulk_cmd(&format!("echo; mw.b {RAM_SCRATCH:#x} 0xa5 {file_len:#x}"))?;
+            self.prepare_stage(file_len, 0xa5)?;
             let (operation, count) = if raw {
                 ("read.raw", main / PAGE_SIZE)
             } else {
@@ -317,8 +316,7 @@ impl<T: Transport> AmlogicSession<T> {
                 // anything else is the session dying
                 Err(other) => return Err(other),
             };
-            self.send_bulk_cmd(&format!("upload mem {RAM_SCRATCH:#x} normal {file_len:#x}"))?;
-            self.wait_bulk_status()?;
+            self.bulk_cmd(&format!("upload mem {RAM_SCRATCH:#x} normal {file_len:#x}"))?;
             let mut stage_buf = Vec::with_capacity(file_len);
             let staged = match self.upload_stream(file_len, &mut stage_buf) {
                 Ok(n) => n,

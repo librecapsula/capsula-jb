@@ -1,8 +1,9 @@
 use super::{BLUE, BOLD, DANGER, INK, MUTED, SUCCESS, View, WARNING, action, panel};
-use crate::app::{App, BackupSnapshot, Busy, Focus, Message};
+use crate::app::{App, Busy, Focus, Message};
 use iced::widget::{checkbox, column, container, row, space, text};
 use iced::{Center, Fill, Right};
 use jb_core::firmware::BootSlot;
+use jb_core::scenario::BackupState;
 
 pub(super) fn view(app: &App) -> View<'_> {
     let identity = app.identity.as_ref().expect("connected speaker");
@@ -85,8 +86,8 @@ fn backups(app: &App, slot: Option<BootSlot>) -> View<'_> {
     }
     let mut info = column![heading].spacing(6);
     match &app.backup {
-        BackupSnapshot::Unknown => info = info.push(text("Проверяем каталог…").style(MUTED.text())),
-        BackupSnapshot::None => {
+        None => info = info.push(text("Проверяем каталог…").style(MUTED.text())),
+        Some(BackupState::None) => {
             info = info.push(text("Бэкап пока не создан.").style(MUTED.text()));
             if !app.settings.no_backup {
                 info = info.push(
@@ -96,7 +97,7 @@ fn backups(app: &App, slot: Option<BootSlot>) -> View<'_> {
                 );
             }
         }
-        BackupSnapshot::Incomplete { resumable } => {
+        Some(BackupState::Incomplete { resumable }) => {
             let hint = if *resumable {
                 "При следующей попытке чтение продолжится с места остановки."
             } else {
@@ -106,17 +107,17 @@ fn backups(app: &App, slot: Option<BootSlot>) -> View<'_> {
                 .push(text("Бэкап не создан.").style(WARNING.text()))
                 .push(text(hint).size(14).style(MUTED.text()));
         }
-        BackupSnapshot::Verified { .. } => {
+        Some(BackupState::Complete { .. }) => {
             info = info.push(text("Полный бэкап").style(SUCCESS.text()))
         }
-        BackupSnapshot::Unusable { why, .. } => {
+        Some(BackupState::Partial { why, .. }) => {
             info = info.push(text("Бэкап с ограничениями").style(WARNING.text()));
             for reason in why {
                 info = info.push(text(reason).size(14).style(WARNING.text()));
             }
         }
     }
-    if let Some(dir) = app.backup.dir() {
+    if let Some(dir) = app.backup_dir() {
         info = info.push(text(dir.display().to_string()).size(14).style(MUTED.text()));
     }
     let actions = column![

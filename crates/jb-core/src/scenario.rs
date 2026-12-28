@@ -10,10 +10,11 @@
 //! Only a flash that includes adbd requires a stable USB gadget after
 //! reboot. A restored stock image may have no ADB service.
 
+use crate::backup_catalog::{BackupEntry, Status};
 use crate::overlay::{self, OverlayFile};
 use crate::progress::ProgressFn;
-use anyhow::{Result, bail};
-use std::path::PathBuf;
+use anyhow::{Context, Result, bail};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// Stock firmware can briefly enumerate before the gadget disappears.
@@ -54,17 +55,42 @@ pub enum BackupState {
     Incomplete {
         resumable: bool,
     },
-    /// A capture that opened and passed the checksum verification —
-    /// usable as the patch base and for restore.
-    Verified {
+    /// Listed as complete. Verify checksums before using any images.
+    Complete {
         dir: PathBuf,
     },
     /// A published partial capture cannot serve as a base, but may
     /// still contain intact partitions for restore.
-    Unusable {
+    Partial {
         dir: PathBuf,
         why: Vec<String>,
     },
+}
+
+impl BackupState {
+    /// Only published backups can be restored or deleted.
+    pub fn dir(&self) -> Option<&Path> {
+        match self {
+            Self::Complete { dir } | Self::Partial { dir, .. } => Some(dir),
+            Self::None | Self::Incomplete { .. } => None,
+        }
+    }
+}
+
+impl From<BackupEntry> for BackupState {
+    fn from(entry: BackupEntry) -> Self {
+        let BackupEntry { dir, manifest } = entry;
+        match manifest.status {
+            Status::Complete => Self::Complete { dir },
+            Status::Partial => {
+                let mut why = manifest.notes;
+                if why.is_empty() {
+                    why.push("бэкап снят с оговорками".into());
+                }
+                Self::Partial { dir, why }
+            }
+        }
+    }
 }
 
 /// What [`Platform::ensure_backup`] delivers: the backup decision is
@@ -145,22 +171,22 @@ pub trait Platform {
     /// from scratch otherwise.
     fn build_data_image(
         &self,
-        base: Option<&std::path::Path>,
-        out: &std::path::Path,
+        base: Option<&Path>,
+        out: &Path,
         size: u64,
         files: &[OverlayFile],
         progress: ProgressFn,
     ) -> Result<()>;
 
     /// Write the built image, including platform-specific verification.
-    fn write_data_image(&mut self, image: &std::path::Path, progress: ProgressFn) -> Result<()>;
+    fn write_data_image(&mut self, image: &Path, progress: ProgressFn) -> Result<()>;
 
     /// The full-restore set of the connected column: every INTACT
     /// partition image of the verified capture, with the partitions
     /// whose capture is garbage/short (the first-generation 0xCC mask,
     /// amlogic bad blocks) reported in `skipped` — those must never be
     /// flashed back. An Err means there is no verified capture at all.
-    fn restore_set(&mut self) -> Result<(Vec<RestoreItem>, Vec<String>)>;
+    fn restore_set(&mut self) -> Result<RestoreSet>;
 
     /// Write the restore set back to the device — everything that can
     /// be restored (plus the restorable platform metadata: the GPT and
@@ -180,11 +206,39 @@ pub trait Platform {
     fn report_backup(&self, prepared: &Prepared);
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RestoreItem {
     pub partition: String,
     pub image: PathBuf,
     pub size: u64,
+    pub sha256: String,
+}
+
+/// Intact images in manifest order, plus the omissions for the write prompt.
+pub struct RestoreSet {
+    pub items: Vec<RestoreItem>,
+    pub skipped: Vec<String>,
+}
+
+impl RestoreSet {
+    /// Each platform verifies its capture before selecting the images.
+    pub fn from_verified(entry: BackupEntry) -> Self {
+        let mut items = Vec::new();
+        let mut skipped = Vec::new();
+        for img in entry.manifest.images {
+            if img.complete {
+                items.push(RestoreItem {
+                    partition: img.partition,
+                    image: entry.dir.join(img.file),
+                    size: img.size,
+                    sha256: img.sha256,
+                });
+            } else {
+                skipped.push(img.partition);
+            }
+        }
+        Self { items, skipped }
+    }
 }
 
 /// The jailbreak flow over any platform. The overlay file set (adbd +
@@ -200,7 +254,11 @@ pub fn jailbreak(
     let prepared = platform.ensure_backup(params.no_backup, progress)?;
     check_firmware(&prepared)?;
     let size = platform.data_size(progress)?;
-    let fresh = params.format_userdata || params.no_backup || prepared.base.is_none();
+    let base = prepared
+        .base
+        .as_deref()
+        .filter(|_| !params.format_userdata && !params.no_backup);
+    let fresh = base.is_none();
     let plan = WritePlan {
         partition: platform.data_partition(),
         size,
@@ -212,13 +270,8 @@ pub fn jailbreak(
     // Nothing has been written at this point, so a refusal is safe.
     confirm(&plan)?;
 
-    let base = if fresh {
-        None
-    } else {
-        prepared.base.as_deref()
-    };
     let files = overlay::overlay_files(overlay_marker(), params.adbd);
-    let out = std::path::Path::new("work").join("userdata.img");
+    let out = Path::new("work").join("userdata.img");
     platform.build_data_image(base, &out, size, &files, progress)?;
     platform.write_data_image(&out, progress)?;
     platform.finish(progress)?;
@@ -236,7 +289,7 @@ pub fn jailbreak(
 /// it can create a snapshot of the current device or replace a damaged
 /// backup with it, destroying the very rollback point we need.
 pub fn restore(platform: &mut dyn Platform, confirm: Confirm, progress: ProgressFn) -> Result<()> {
-    let (items, skipped) = platform.restore_set()?;
+    let RestoreSet { items, skipped } = platform.restore_set()?;
     if items.is_empty() {
         bail!(
             "восстановление невозможно: в захвате этой колонки нет ни \
@@ -251,7 +304,10 @@ pub fn restore(platform: &mut dyn Platform, confirm: Confirm, progress: Progress
     // The per-image size sanity (the capture must fit the partition as
     // it is now — bad blocks may have grown it) is the platform's, in
     // write_restore: only it knows the live tables.
-    let total: u64 = items.iter().map(|i| i.size).sum();
+    let total = items
+        .iter()
+        .try_fold(0_u64, |sum, item| sum.checked_add(item.size))
+        .context("суммарный размер образов выходит за допустимые пределы")?;
     let mut mode = platform.describe_restore();
     if !skipped.is_empty() {
         mode.push_str(&format!(
@@ -288,329 +344,4 @@ pub fn backup(platform: &mut dyn Platform, progress: ProgressFn) -> Result<Prepa
 /// time, so a booted column can tell who unlocked it.
 fn overlay_marker() -> String {
     format!("capsula-jb userspace {}\n", crate::format::utc_now_iso())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::progress::Progress;
-    use std::cell::RefCell;
-    use std::path::Path;
-
-    /// A recording platform: every hook appends to `calls`; the
-    /// configurable fields drive the skeleton's branches.
-    struct MockPlatform {
-        base: Option<PathBuf>,
-        size: u64,
-        calls: RefCell<Vec<&'static str>>,
-        /// The base the build hook actually received.
-        got_base: RefCell<Option<PathBuf>>,
-        /// The image the write hook actually received.
-        written_image: RefCell<Option<PathBuf>>,
-        /// What restore_set returns: (items, skipped). An Err in
-        /// `restore_err` short-circuits instead.
-        restore_items: Vec<RestoreItem>,
-        restore_skipped: Vec<String>,
-        restore_err: bool,
-        /// The items write_restore actually received.
-        restored: RefCell<Vec<String>>,
-    }
-
-    impl MockPlatform {
-        fn new(base: Option<PathBuf>) -> Self {
-            MockPlatform {
-                base,
-                size: 4096,
-                calls: RefCell::new(vec![]),
-                got_base: RefCell::new(None),
-                written_image: RefCell::new(None),
-                restore_items: vec![RestoreItem {
-                    partition: "testpart".into(),
-                    image: PathBuf::from("/tmp/never/testpart.img"),
-                    size: 4096,
-                }],
-                restore_skipped: vec![],
-                restore_err: false,
-                restored: RefCell::new(vec![]),
-            }
-        }
-
-        fn mark(&self, what: &'static str) {
-            self.calls.borrow_mut().push(what);
-        }
-    }
-
-    impl Platform for MockPlatform {
-        fn ensure_backup(&mut self, no_backup: bool, _progress: ProgressFn) -> Result<Prepared> {
-            self.mark("prepare");
-            let base = if no_backup { None } else { self.base.clone() };
-            Ok(Prepared {
-                base,
-                dumped: true,
-                dir: self
-                    .base
-                    .as_ref()
-                    .map(|b| b.parent().unwrap().to_path_buf()),
-                complete: true,
-            })
-        }
-
-        fn backup_state(&self) -> BackupState {
-            BackupState::None
-        }
-
-        fn data_size(&mut self, _progress: ProgressFn) -> Result<u64> {
-            self.mark("data_size");
-            Ok(self.size)
-        }
-
-        fn data_partition(&self) -> &'static str {
-            "testpart"
-        }
-
-        fn describe_write(&self, fresh: bool, _no_backup: bool) -> String {
-            if fresh { "fresh" } else { "patch" }.to_string()
-        }
-
-        fn describe_restore(&self) -> String {
-            "restore".to_string()
-        }
-
-        fn build_data_image(
-            &self,
-            base: Option<&Path>,
-            _out: &Path,
-            size: u64,
-            _files: &[OverlayFile],
-            _progress: ProgressFn,
-        ) -> Result<()> {
-            self.mark("build");
-            assert_eq!(size, self.size);
-            *self.got_base.borrow_mut() = base.map(|p| p.to_path_buf());
-            Ok(())
-        }
-
-        fn write_data_image(&mut self, image: &Path, _progress: ProgressFn) -> Result<()> {
-            self.mark("write");
-            *self.written_image.borrow_mut() = Some(image.to_path_buf());
-            Ok(())
-        }
-
-        fn restore_set(&mut self) -> Result<(Vec<RestoreItem>, Vec<String>)> {
-            self.mark("set");
-            if self.restore_err {
-                bail!("восстановление невозможно: нет верифицированного захвата");
-            }
-            Ok((self.restore_items.clone(), self.restore_skipped.clone()))
-        }
-
-        fn write_restore(&mut self, items: &[RestoreItem], _progress: ProgressFn) -> Result<()> {
-            self.mark("restore_write");
-            *self.restored.borrow_mut() = items.iter().map(|i| i.partition.clone()).collect();
-            Ok(())
-        }
-
-        fn finish(&mut self, _progress: ProgressFn) -> Result<()> {
-            self.mark("finish");
-            Ok(())
-        }
-
-        fn wait_for_adb(&self, stable: Duration) -> Result<()> {
-            assert_eq!(stable, Duration::from_secs(10));
-            self.mark("adb");
-            Ok(())
-        }
-
-        fn report_backup(&self, _prepared: &Prepared) {
-            self.mark("report");
-        }
-    }
-
-    fn noop(_ev: Progress) {}
-
-    #[test]
-    fn jailbreak_runs_hooks_in_order_and_confirms_before_any_write() {
-        let base = PathBuf::from("/tmp/never/userdata.img");
-        let mut p = MockPlatform::new(Some(base.clone()));
-        jailbreak(
-            &mut p,
-            &Params::default(),
-            &|_| Ok(()),
-            &|plan| {
-                assert_eq!(
-                    (plan.size, plan.fresh, plan.no_backup),
-                    (4096, false, false)
-                );
-                assert_eq!(plan.mode, "patch");
-                Ok(())
-            },
-            &noop,
-        )
-        .unwrap();
-        assert_eq!(
-            *p.calls.borrow(),
-            vec!["prepare", "data_size", "build", "write", "finish", "adb"]
-        );
-        assert_eq!(p.got_base.borrow().as_deref(), Some(base.as_path()));
-    }
-
-    #[test]
-    fn flash_without_adbd_reboots_without_waiting_for_a_gadget() {
-        let mut p = MockPlatform::new(None);
-        let params = Params {
-            adbd: false,
-            ..Params::default()
-        };
-        jailbreak(&mut p, &params, &|_| Ok(()), &|_| Ok(()), &|ev| {
-            assert!(!matches!(ev, Progress::WaitingForAdb));
-        })
-        .unwrap();
-        assert_eq!(
-            *p.calls.borrow(),
-            ["prepare", "data_size", "build", "write", "finish"]
-        );
-    }
-
-    #[test]
-    fn jailbreak_builds_fresh_when_the_base_is_missing_or_disabled() {
-        // no base at all
-        let mut p = MockPlatform::new(None);
-        jailbreak(&mut p, &Params::default(), &|_| Ok(()), &|_| Ok(()), &noop).unwrap();
-        assert!(p.got_base.borrow().is_none());
-        assert_eq!(
-            *p.calls.borrow(),
-            vec!["prepare", "data_size", "build", "write", "finish", "adb"]
-        );
-
-        // a base exists but --no-backup drops it
-        let mut p = MockPlatform::new(Some(PathBuf::from("/tmp/never/u.img")));
-        jailbreak(
-            &mut p,
-            &Params {
-                no_backup: true,
-                ..Default::default()
-            },
-            &|_| Ok(()),
-            &|plan| {
-                assert!(plan.fresh && plan.no_backup);
-                Ok(())
-            },
-            &noop,
-        )
-        .unwrap();
-        assert!(p.got_base.borrow().is_none());
-    }
-
-    #[test]
-    fn firmware_refusal_follows_backup_and_precedes_confirmation_and_writes() {
-        let mut p = MockPlatform::new(Some("/tmp/never/userdata.img".into()));
-        let err = jailbreak(
-            &mut p,
-            &Params::default(),
-            &|prepared| {
-                assert!(prepared.dumped);
-                Err(crate::firmware::FirmwareError::Incompatible("45.1".into()).into())
-            },
-            &|_| panic!("unexpected write prompt"),
-            &noop,
-        )
-        .unwrap_err();
-        assert!(err.is::<crate::firmware::FirmwareError>());
-        assert_eq!(*p.calls.borrow(), ["prepare"]);
-    }
-
-    #[test]
-    fn jailbreak_stops_when_the_confirmation_refuses() {
-        let mut p = MockPlatform::new(None);
-        let err = jailbreak(
-            &mut p,
-            &Params::default(),
-            &|_| Ok(()),
-            &|_| anyhow::bail!("прервано"),
-            &noop,
-        )
-        .unwrap_err();
-        assert_eq!(err.to_string(), "прервано");
-        // nothing was built or written
-        assert_eq!(*p.calls.borrow(), vec!["prepare", "data_size"]);
-    }
-
-    #[test]
-    fn restore_writes_the_whole_intact_set() {
-        let mut p = MockPlatform::new(None);
-        p.restore_items = vec![
-            RestoreItem {
-                partition: "uboot".into(),
-                image: PathBuf::from("/tmp/never/00_uboot.img"),
-                size: 1024,
-            },
-            RestoreItem {
-                partition: "testpart".into(),
-                image: PathBuf::from("/tmp/never/01_testpart.img"),
-                size: 4096,
-            },
-        ];
-        p.restore_skipped = vec!["boot_b".into()];
-        let confirmed = std::cell::RefCell::new(None);
-        restore(
-            &mut p,
-            &|plan| {
-                assert!(plan.restore);
-                assert_eq!(plan.partition, "все разделы");
-                assert_eq!(plan.size, 1024 + 4096);
-                assert_eq!(plan.mode, "restore; пропущены (захват нецелый): boot_b");
-                *confirmed.borrow_mut() = Some(plan.mode.clone());
-                Ok(())
-            },
-            &noop,
-        )
-        .unwrap();
-        assert_eq!(
-            confirmed.borrow().as_deref(),
-            Some("restore; пропущены (захват нецелый): boot_b")
-        );
-        assert_eq!(*p.calls.borrow(), vec!["set", "restore_write", "finish"]);
-        assert_eq!(*p.restored.borrow(), vec!["uboot", "testpart"]);
-    }
-
-    #[test]
-    fn restore_without_a_capture_refuses() {
-        let mut p = MockPlatform::new(None);
-        p.restore_err = true;
-        let err = restore(&mut p, &|_| Ok(()), &noop).unwrap_err();
-        assert!(
-            err.to_string().contains("восстановление невозможно"),
-            "{err}"
-        );
-        // nothing was written
-        assert_eq!(*p.calls.borrow(), vec!["set"]);
-    }
-
-    #[test]
-    fn restore_with_no_intact_images_refuses() {
-        let mut p = MockPlatform::new(None);
-        p.restore_items = vec![];
-        p.restore_skipped = vec!["userdata".into(), "boot_b".into()];
-        let err = restore(&mut p, &|_| Ok(()), &noop).unwrap_err();
-        assert!(
-            err.to_string().contains("нет ни одного целого образа"),
-            "{err}"
-        );
-        assert_eq!(*p.calls.borrow(), vec!["set"]);
-    }
-
-    #[test]
-    fn restore_stops_when_the_confirmation_refuses() {
-        let mut p = MockPlatform::new(None);
-        let err = restore(&mut p, &|_| anyhow::bail!("прервано"), &noop).unwrap_err();
-        assert_eq!(err.to_string(), "прервано");
-        assert_eq!(*p.calls.borrow(), vec!["set"]);
-    }
-
-    #[test]
-    fn backup_reports_and_never_writes() {
-        let mut p = MockPlatform::new(Some(PathBuf::from("/tmp/never/cap/userdata.img")));
-        backup(&mut p, &noop).unwrap();
-        assert_eq!(*p.calls.borrow(), vec!["prepare", "report"]);
-    }
 }

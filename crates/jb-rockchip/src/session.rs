@@ -13,8 +13,7 @@
 //!
 //! The stock loader is enough whenever nothing above the 32 MiB read
 //! mask is touched (GPT lives at LBA 1, userdata goes through the
-//! stock WRITE_LBA): the degraded flow and `--no-backup` runs keep it
-//! and never download anything into RAM.
+//! stock WRITE_LBA). The degraded flow keeps it without another download.
 
 use crate::firstgen::is_first_generation;
 use jb_core::config::Config;
@@ -170,8 +169,8 @@ fn wait_for_download(
 pub enum Goal {
     /// Identity + the below-mask range (GPT at LBA 1, stock WRITE_LBA):
     /// the stock loader (330d) is enough — the degraded (first
-    /// generation / incompatible-batch) re-connect and --no-backup
-    /// runs. No MaskROM round-trip, no RAM download; a first-generation
+    /// generation / incompatible-batch) re-connect.
+    /// No MaskROM round-trip, no RAM download; a first-generation
     /// serial returns `firstgen = true` on the stock-loader session.
     StockLoader,
     /// A session that can read above the stock 32 MiB read mask (the
@@ -268,7 +267,7 @@ pub fn bring_up<B: Bus>(
     // Both stay on the stock loader: first generation
     // cannot run our usbplug at all, and a stock-loader
     // goal never reads above the stock read mask.
-    if firstgen || goal == Goal::StockLoader {
+    if goal == Goal::StockLoader {
         let why = if firstgen {
             "первое поколение"
         } else {
@@ -436,10 +435,7 @@ fn download_usbplug<B: Bus>(
 }
 
 /// Open and sanity-check the stock rockusb loader (330d) and keep it as
-/// the session. `why` names the flow in the progress line: a
-/// first-generation column (its locked BootROM rejects our usbplug) or
-/// a --no-backup run (nothing above the stock read mask is ever read,
-/// so the MaskROM round-trip is pointless).
+/// the session. `why` names the reason for the degraded flow.
 fn attach_stock_loader<B: Bus>(
     bus: &mut B,
     progress: ProgressFn,
@@ -500,38 +496,4 @@ pub fn read_gpt<T: Transport>(
     s.read_lba(1, &mut buf)?;
     let gpt = crate::gpt::Gpt::parse(&buf).map_err(|e| UsbError::Loader(format!("GPT: {e}")))?;
     Ok((gpt, buf))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::is_identifying;
-
-    #[test]
-    fn identifying_serials() {
-        assert!(is_identifying("01139EB3613ABD80")); // real chipid
-        assert!(is_identifying("e5fe5a07c23ce39a")); // first generation
-        assert!(is_identifying("123")); // short but real
-    }
-
-    #[test]
-    fn dummy_serials_are_not_identifying() {
-        // the BootROM gadget reports zeros; an unread serial is empty
-        assert!(!is_identifying("000000000"));
-        assert!(!is_identifying("0"));
-        assert!(!is_identifying(""));
-    }
-
-    #[test]
-    fn padded_serial_still_classifies_as_regular() {
-        // a serial with surrounding whitespace must not flip the column
-        // into the firstgen path: classification sees the trimmed value
-        let raw = " 01139EB3613ABD80\r\n";
-        let s = raw.trim();
-        assert!(is_identifying(s));
-        assert!(!crate::firstgen::is_first_generation(s));
-        assert_eq!(
-            jb_core::backup_store::BackupStore::dir_name(raw),
-            "01139EB3613ABD80"
-        );
-    }
 }

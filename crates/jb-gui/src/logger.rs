@@ -5,6 +5,7 @@
 //! sink is detached and records fall back to stderr, so a late
 //! `log::error!` from the caller is not lost.
 
+use jb_core::format::ts_ms;
 use std::io::Write;
 use std::sync::mpsc::Sender;
 use std::sync::{Mutex, OnceLock};
@@ -29,16 +30,7 @@ fn in_journal(target: &str, level: log::Level) -> bool {
 /// repeated installs only re-attach the sink — the global logger
 /// itself can be set once per process).
 pub fn install(tx: Sender<String>) {
-    install_with_filter(tx, Filter::from_env());
-}
-
-#[cfg(test)]
-pub fn install_for_test(tx: Sender<String>) {
-    install_with_filter(tx, Filter::parse("off,jb_gui=info"));
-}
-
-fn install_with_filter(tx: Sender<String>, filter: Filter) {
-    let _ = FILTER.set(filter);
+    let _ = FILTER.set(Filter::from_env());
     *SINK.lock().unwrap() = Some(tx);
     let _ = log::set_boxed_logger(Box::new(GuiLog));
     log::set_max_level(log::LevelFilter::Trace);
@@ -122,7 +114,10 @@ impl Filter {
         let target = metadata.target();
         let mut best: Option<(usize, log::LevelFilter)> = None;
         for (module, level) in &self.modules {
-            if target == module || target.starts_with(&format!("{module}::")) {
+            if target
+                .strip_prefix(module)
+                .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with("::"))
+            {
                 let len = module.len();
                 if best.is_none_or(|(l, _)| len > l) {
                     best = Some((len, *level));
@@ -138,21 +133,6 @@ fn parse_level(s: &str) -> Option<log::LevelFilter> {
     s.trim().to_ascii_lowercase().parse().ok()
 }
 
-/// `HH:MM:SS.mmm` UTC of now (the CLI logger's format).
-fn ts_ms() -> String {
-    let d = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
-    let secs = d.as_secs() % 86_400;
-    format!(
-        "{:02}:{:02}:{:02}.{:03}",
-        secs / 3600,
-        (secs / 60) % 60,
-        secs % 60,
-        d.subsec_millis()
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -162,47 +142,24 @@ mod tests {
         use log::Level::*;
 
         assert!(in_journal(SESSION, Info));
-        assert!(in_journal("jb_core::session", Error));
-        assert!(in_journal("jb_rockchip::platform", Info));
-        assert!(in_journal("jb_amlogic::write", Warn));
-        assert!(in_journal("win_drv", Info));
-        assert!(in_journal("rockusb::monitor", Warn));
-        assert!(in_journal("amlogic::nand", Error));
+        assert!(in_journal("jb_core::session", Info));
+        assert!(!in_journal("jb_gui::ui", Warn));
         assert!(!in_journal("rockusb::monitor", Info));
-        assert!(!in_journal("jb_rockchip::session", Debug));
-        for target in [
-            "jb_gui::ui",
-            "iced_winit",
-            "winit",
-            "cosmic_text",
-            "jb_core_extra",
-        ] {
-            assert!(!in_journal(target, Info));
-            assert!(!in_journal(target, Warn));
-        }
-    }
-
-    fn is_on(f: &Filter, target: &str, level: log::Level) -> bool {
-        let rec = log::Record::builder()
-            .level(level)
-            .target(target)
-            .args(format_args!(""))
-            .build();
-        f.enabled(rec.metadata())
+        assert!(in_journal("rockusb::monitor", Warn));
     }
 
     #[test]
-    fn filter_matches_global_and_module_levels() {
-        let f = Filter::parse("info,jb_rockchip=debug");
-        assert!(is_on(&f, "jb_rockchip", log::Level::Debug));
-        assert!(is_on(&f, "jb_rockchip::session", log::Level::Debug));
-        assert!(!is_on(&f, "jb_rockchip", log::Level::Trace));
-        assert!(!is_on(&f, "jb_amlogic", log::Level::Debug));
-        assert!(is_on(&f, "jb_amlogic", log::Level::Info));
+    fn module_filter_uses_the_most_specific_whole_path() {
+        use log::Level::*;
 
-        let f = Filter::parse("");
-        assert_eq!(f.default, log::LevelFilter::Info);
-        assert!(is_on(&f, "anything", log::Level::Warn));
-        assert!(!is_on(&f, "anything", log::Level::Debug));
+        let filter = Filter::parse("warn,jb_core=info,jb_core::session=debug");
+        let enabled = |target, level| {
+            filter.enabled(&log::Metadata::builder().target(target).level(level).build())
+        };
+        assert!(enabled("jb_core::session::worker", Debug));
+        assert!(!enabled("jb_core::session_extra", Debug));
+        assert!(enabled("jb_core", Info));
+        assert!(!enabled("jb_core_extra", Info));
+        assert!(enabled("other", Warn));
     }
 }

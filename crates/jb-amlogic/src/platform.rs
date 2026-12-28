@@ -22,16 +22,16 @@ use amlogic::bbt::{BadBlockTable, ResolvedPartition};
 use amlogic::{AmlogicSession, NusbTransport, Transport};
 use anyhow::{Context, Result, anyhow, bail};
 use jb_core::backend::{Backend, ConnectError, DeviceDisconnected};
+use jb_core::backup_store::read_verified;
 use jb_core::config::Config;
 use jb_core::format::humansize;
 use jb_core::model::Model;
 use jb_core::overlay::OverlayFile;
 use jb_core::progress::{DeviceWait, ProgressFn};
-use jb_core::scenario::{BackupState, Platform, Prepared, RestoreItem};
+use jb_core::scenario::{BackupState, Platform, Prepared, RestoreItem, RestoreSet};
 use jb_core::session::Identity;
-use sha2::{Digest, Sha256};
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -108,43 +108,28 @@ fn is_allowed_partition(name: &str) -> bool {
 /// Keep a snapshot of the verified inputs across the confirmation dialog.
 struct RestorePlan {
     bbt: BadBlockTable,
-    images: BTreeMap<String, (PathBuf, u64, String)>,
+    images: Vec<RestoreItem>,
 }
 
 impl RestorePlan {
     fn prepare(
         entry: jb_core::backup_catalog::BackupEntry,
         deviceid: &str,
-    ) -> Result<(Self, Vec<RestoreItem>, Vec<String>)> {
+    ) -> Result<(Self, RestoreSet)> {
         let bbt = capture::verify_restore(&entry, deviceid)
             .context("проверка колонки, разметки, состава и SHA256 захвата")?;
-        let mut plan = RestorePlan {
-            bbt,
-            images: BTreeMap::new(),
-        };
-        let mut items = Vec::new();
-        let mut skipped = Vec::new();
-        for img in entry.manifest.images {
-            if !img.complete {
-                skipped.push(img.partition);
-                continue;
-            }
-            let image = entry.dir.join(img.file);
-            plan.images
-                .insert(img.partition.clone(), (image.clone(), img.size, img.sha256));
-            items.push(RestoreItem {
-                partition: img.partition,
-                image,
-                size: img.size,
-            });
-        }
+        let mut set = RestoreSet::from_verified(entry);
         // Keep the boot stages intact until all other partitions passed read-back.
-        items.sort_by_key(|i| match i.partition.as_str() {
+        set.items.sort_by_key(|i| match i.partition.as_str() {
             "bootloader" => 2,
             "tpl" => 1,
             _ => 0,
         });
-        Ok((plan, items, skipped))
+        let plan = Self {
+            bbt,
+            images: set.items.clone(),
+        };
+        Ok((plan, set))
     }
 
     /// Pin all sources before the first erase. The total is bounded by the
@@ -159,7 +144,7 @@ impl RestorePlan {
             "BBT колонки отличается от захвата, восстановление остановлено"
         );
         anyhow::ensure!(
-            !items.is_empty() && items.len() == self.images.len(),
+            !items.is_empty() && items == self.images,
             "изменился состав восстановления"
         );
         let mut seen = HashSet::new();
@@ -170,32 +155,15 @@ impl RestorePlan {
                 is_allowed_partition(name) && seen.insert(name),
                 "запрещённый или повторный раздел {name}"
             );
-            let (path, size, digest) = self.images.get(name).context("нет раздела в манифесте")?;
             let rp = live.partition(name).context("нет раздела на устройстве")?;
             anyhow::ensure!(
-                item.image == *path && item.size == *size && *size == u64::from(rp.logical_size),
-                "путь или размер {name} не совпал с manifest.json или ёмкостью раздела"
+                item.size == u64::from(rp.logical_size),
+                "размер образа {name} не совпал с ёмкостью раздела"
             );
-            result.push((rp, read_checked(path, rp, digest)?));
+            result.push((rp, read_verified(&item.image, item.size, &item.sha256)?));
         }
         Ok(result)
     }
-}
-
-fn read_checked(path: &Path, rp: &ResolvedPartition, sha256: &str) -> Result<Vec<u8>> {
-    let meta = std::fs::symlink_metadata(path)?;
-    anyhow::ensure!(
-        meta.is_file() && meta.len() == u64::from(rp.logical_size),
-        "размер образа {} не совпал с ёмкостью раздела",
-        rp.name
-    );
-    let bytes = std::fs::read(path)?;
-    anyhow::ensure!(
-        bytes.len() == rp.logical_size as usize && hex::encode(Sha256::digest(&bytes)) == sha256,
-        "образ {} изменился после проверки SHA256",
-        rp.name
-    );
-    Ok(bytes)
 }
 
 /// Bytes of capture on disk (for the treading-water detection):
@@ -257,34 +225,6 @@ where
                 log::info!("{reason}");
                 s = reconnect(s)?;
             }
-        }
-    }
-}
-
-/// Result of driving an already-opened capture directory.
-enum BackupRun {
-    AlreadyDone(BackupReport),
-    Captured(BackupReport),
-}
-
-/// Continue an opened backup directory: Done leaves the session slot
-/// untouched, Run hands the existing slot to run_capture_loop (never
-/// taking it twice).
-fn drive_opened_capture<S, P, R>(
-    session: &mut Option<S>,
-    opened: OpenedCapture,
-    pass: P,
-    reconnect: R,
-) -> Result<BackupRun>
-where
-    P: FnMut(&mut S, &Path) -> Result<Pass>,
-    R: FnMut(S) -> Result<S>,
-{
-    match opened {
-        OpenedCapture::Done(report) => Ok(BackupRun::AlreadyDone(report)),
-        OpenedCapture::Run(path) => {
-            let report = run_capture_loop(session, &path, pass, reconnect)?;
-            Ok(BackupRun::Captured(report))
         }
     }
 }
@@ -359,7 +299,7 @@ fn manual_reconnect(
 /// directory. A directory holding someone else's environment is
 /// rejected (`capture::open_or_start`).
 pub struct Amlogic {
-    config: Config,
+    config: &'static Config,
     session: Option<AmlogicSession<NusbTransport>>,
     /// The environment bytes read at connect — the identity source and
     /// the input of `capture::open_or_start`.
@@ -397,8 +337,8 @@ impl Default for Amlogic {
 }
 
 impl Backend for Amlogic {
-    fn firmware_reader(&self) -> Option<jb_core::firmware::Reader> {
-        Some(crate::firmware::read)
+    fn firmware_reader(&self) -> jb_core::firmware::Reader {
+        crate::firmware::read
     }
 
     fn verify_backup(&self, entry: &jb_core::backup_catalog::BackupEntry) -> Result<()> {
@@ -452,10 +392,6 @@ impl Backend for Amlogic {
             caveats: vec![],
         })
     }
-
-    fn platform(&mut self) -> &mut dyn Platform {
-        self
-    }
 }
 
 impl Platform for Amlogic {
@@ -484,41 +420,34 @@ impl Platform for Amlogic {
 
         let opened =
             capture::open_or_start(&backup_root(), &env_raw).context("каталог захвата Amlogic")?;
-        let run = drive_opened_capture(
-            &mut self.session,
-            opened,
-            |s, dir| capture::capture_pass(s, dir, progress).context("проход захвата Amlogic"),
-            |s| reconnect_window(s, progress).context("перезаход в окно после исчерпания"),
-        )?;
-        match run {
-            BackupRun::AlreadyDone(report) => {
+        let (report, dumped) = match opened {
+            OpenedCapture::Done(report) => {
                 log::info!(
                     "бэкап уже есть в {} — дамп пропускаю (переместите каталог, \
                      чтобы снять заново)",
                     report.path.display()
                 );
-                let status = report.status;
-                self.capture = Some((report.path.clone(), status));
-                Ok(Prepared {
-                    base: capture_base(&report),
-                    dumped: false,
-                    dir: Some(report.path),
-                    complete: matches!(status, Status::Complete),
-                })
+                (report, false)
             }
-            BackupRun::Captured(report) => {
-                let status = report.status;
-                let path = report.path.clone();
-                let complete = matches!(status, Status::Complete);
-                self.capture = Some((path.clone(), status));
-                Ok(Prepared {
-                    base: capture_base(&report),
-                    dumped: true,
-                    dir: Some(path),
-                    complete,
-                })
+            OpenedCapture::Run(dir) => {
+                let report = run_capture_loop(
+                    &mut self.session,
+                    &dir,
+                    |s, dir| {
+                        capture::capture_pass(s, dir, progress).context("проход захвата Amlogic")
+                    },
+                    |s| reconnect_window(s, progress).context("перезаход в окно после исчерпания"),
+                )?;
+                (report, true)
             }
-        }
+        };
+        self.capture = Some((report.path.clone(), report.status));
+        Ok(Prepared {
+            base: capture_base(&report),
+            dumped,
+            dir: Some(report.path),
+            complete: report.status == Status::Complete,
+        })
     }
 
     fn backup_state(&self) -> BackupState {
@@ -592,7 +521,7 @@ impl Platform for Amlogic {
         self.write_partition_windowed("data", image, progress)
     }
 
-    fn restore_set(&mut self) -> Result<(Vec<RestoreItem>, Vec<String>)> {
+    fn restore_set(&mut self) -> Result<RestoreSet> {
         self.restore = None;
         let env_raw = self.env_raw.clone().context(DeviceDisconnected)?;
         let deviceid = capture::device_id(&env_raw)?;
@@ -608,9 +537,9 @@ impl Platform for Amlogic {
                 deviceid
             )
         })?;
-        let (plan, items, skipped) = RestorePlan::prepare(entry, &deviceid)?;
+        let (plan, set) = RestorePlan::prepare(entry, &deviceid)?;
         self.restore = Some(plan);
-        Ok((items, skipped))
+        Ok(set)
     }
 
     fn write_restore(&mut self, items: &[RestoreItem], progress: ProgressFn) -> Result<()> {
@@ -1054,7 +983,7 @@ impl Amlogic {
             .built_digest
             .take()
             .context("нет проверенного образа data")?;
-        let image = read_checked(image, &rp, &hex::encode(digest))?;
+        let image = read_verified(image, rp.logical_size.into(), &hex::encode(digest))?;
         let s = self.session.take().context(DeviceDisconnected)?;
         let s = self.write_partition_one(s, &live, &rp, &image, progress)?;
         self.session = Some(s);
@@ -1194,7 +1123,12 @@ pub fn require_tpl(soc: &amlogic::SocId) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::capture::NORMAL_PARTITIONS;
+    use crate::test_support::{PARTITIONS, bbt_raw_with, mini_dtb, store_size, test_env};
+    use amlogic::bbt::BLOCK_FACTORY_BAD;
+    use sha2::{Digest, Sha256};
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+    use std::rc::Rc;
 
     fn test_live() -> LiveLayout {
         LiveLayout {
@@ -1216,17 +1150,15 @@ mod tests {
         let bytes = vec![0; live.partitions[0].logical_size as usize];
         std::fs::write(&image, &bytes).unwrap();
         let size = bytes.len() as u64;
-        let plan = RestorePlan {
-            bbt: live.bbt.clone(),
-            images: BTreeMap::from([(
-                "data".into(),
-                (image.clone(), size, hex::encode(Sha256::digest(&bytes))),
-            )]),
-        };
         let mut item = RestoreItem {
             partition: "data".into(),
             image: image.clone(),
             size,
+            sha256: hex::encode(Sha256::digest(&bytes)),
+        };
+        let plan = RestorePlan {
+            bbt: live.bbt.clone(),
+            images: vec![item.clone()],
         };
         let load = |live: &LiveLayout, item: &RestoreItem| {
             plan.load(live, std::slice::from_ref(item)).map(|_| ())
@@ -1238,7 +1170,7 @@ mod tests {
         item.image = dir.path().join("other.img");
         assert!(load(&live, &item).is_err());
         item.image = image.clone();
-        live.bbt = BadBlockTable::parse_rsv(&bbt_with_factory_bad(200)).unwrap();
+        live.bbt = BadBlockTable::parse_rsv(&bbt_raw_with(&[(200, BLOCK_FACTORY_BAD)])).unwrap();
         assert!(load(&live, &item).is_err());
         live.bbt = plan.bbt.clone();
         std::fs::write(&image, vec![42; size as usize]).unwrap();
@@ -1268,10 +1200,6 @@ mod tests {
             PreflightError::Window(_)
         ));
     }
-    use amlogic::bbt::{BBT_RSV_LEN, BLOCK_COUNT, BLOCK_FACTORY_BAD};
-    use std::cell::RefCell;
-    use std::collections::VecDeque;
-    use std::rc::Rc;
 
     struct ScriptedSession {
         name: &'static str,
@@ -1298,15 +1226,11 @@ mod tests {
                 .borrow_mut()
                 .push(format!("{}:{what}", self.name));
         }
-        fn script_layout(&mut self, bbt_raw: Vec<u8>) {
-            let bbt = BadBlockTable::parse_rsv(&bbt_raw).unwrap();
-            let resolved = capture::resolve_device_layout(&mini_dtb(), &bbt).unwrap();
-            self.bbts.push_back(Ok(bbt_raw));
+        fn script_layout(&mut self, bad: &[(u32, u8)], data_size: usize) {
+            self.bbts.push_back(Ok(bbt_raw_with(bad)));
             self.dtbs.push_back(Ok(mini_dtb()));
-            for rp in resolved {
-                if NORMAL_PARTITIONS.contains(&rp.name.as_str()) {
-                    self.sizes.push_back(Ok(rp.logical_size as usize));
-                }
+            for (name, _) in PARTITIONS {
+                self.sizes.push_back(Ok(store_size(name, data_size)));
             }
         }
     }
@@ -1341,111 +1265,6 @@ mod tests {
         }
     }
 
-    fn env_bytes(text: &str) -> Vec<u8> {
-        let mut data = vec![0u8; amlogic::ENV_SIZE];
-        data[..text.len()].copy_from_slice(text.as_bytes());
-        data
-    }
-
-    pub(super) fn test_env(id: &str) -> Vec<u8> {
-        env_bytes(&format!("bootcmd=run storeboot\ndeviceid={id}\n"))
-    }
-
-    fn all_good_bbt() -> Vec<u8> {
-        let mut raw = vec![0xFFu8; BBT_RSV_LEN as usize];
-        raw[..BLOCK_COUNT].fill(0);
-        raw
-    }
-
-    fn bbt_with_factory_bad(peb: u32) -> Vec<u8> {
-        let mut raw = all_good_bbt();
-        raw[peb as usize] = BLOCK_FACTORY_BAD;
-        raw
-    }
-
-    pub(super) fn mini_dtb() -> Vec<u8> {
-        struct B {
-            strings: Vec<u8>,
-            st: Vec<u8>,
-        }
-        impl B {
-            fn u32(&mut self, v: u32) {
-                self.st.extend_from_slice(&v.to_be_bytes());
-            }
-            fn stroff(&mut self, s: &str) -> u32 {
-                let off = self.strings.len() as u32;
-                self.strings.extend_from_slice(s.as_bytes());
-                self.strings.push(0);
-                off
-            }
-            fn prop(&mut self, name: &str, value: &[u8]) {
-                let off = self.stroff(name);
-                self.u32(3);
-                self.u32(value.len() as u32);
-                self.u32(off);
-                self.st.extend_from_slice(value);
-                while !self.st.len().is_multiple_of(4) {
-                    self.st.push(0);
-                }
-            }
-            fn begin(&mut self, name: &str) {
-                self.u32(1);
-                self.st.extend_from_slice(name.as_bytes());
-                self.st.push(0);
-                while !self.st.len().is_multiple_of(4) {
-                    self.st.push(0);
-                }
-            }
-            fn end(&mut self) {
-                self.u32(2);
-            }
-            fn build(mut self) -> Vec<u8> {
-                self.u32(9);
-                let header = 40usize;
-                let struct_off = header + 16;
-                let total = struct_off + self.st.len() + self.strings.len();
-                let mut b = vec![0u8; total];
-                let put = |b: &mut Vec<u8>, n: usize, v: u32| {
-                    b[n..n + 4].copy_from_slice(&v.to_be_bytes())
-                };
-                put(&mut b, 0, 0xd00d_feed);
-                put(&mut b, 4, total as u32);
-                put(&mut b, 8, struct_off as u32);
-                put(&mut b, 12, (struct_off + self.st.len()) as u32);
-                put(&mut b, 16, header as u32);
-                put(&mut b, 20, 17);
-                put(&mut b, 24, 16);
-                put(&mut b, 32, self.strings.len() as u32);
-                put(&mut b, 36, self.st.len() as u32);
-                b[struct_off..struct_off + self.st.len()].copy_from_slice(&self.st);
-                b[struct_off + self.st.len()..].copy_from_slice(&self.strings);
-                b
-            }
-        }
-        let sizes: [u32; 7] = [
-            0, 0x20_0000, 0x100_0000, 0x100_0000, 0x400_0000, 0x400_0000, 0,
-        ];
-        let mut b = B {
-            strings: vec![],
-            st: vec![],
-        };
-        b.begin("");
-        b.prop("compatible", b"amlogic,meson-axg");
-        b.begin("nand-controller@7800");
-        b.prop("compatible", b"amlogic,aml_mtd_nand");
-        b.prop("fip_size", &capture::FIP_SIZE.to_be_bytes());
-        b.begin("nand_partition");
-        for (name, size) in NORMAL_PARTITIONS.iter().zip(sizes) {
-            b.begin(name);
-            b.prop("size", &size.to_be_bytes());
-            b.end();
-        }
-        b.end();
-        b.end();
-        b.end();
-        b.build()
-    }
-
     #[test]
     fn backup_retry_without_a_session_requests_power_cycle_before_usb_access() {
         let mut platform = Amlogic::new();
@@ -1473,7 +1292,7 @@ mod tests {
         let events = Rc::new(RefCell::new(Vec::new()));
         let env = test_env("0306629AC6F0EF55");
         let mut initial = ScriptedSession::new("first", events.clone());
-        initial.script_layout(all_good_bbt());
+        initial.script_layout(&[], 0x4e0_0000);
         let mut last_live = None;
         preflight_live_layout_loop(&mut Some(initial), &env, &mut last_live, &mut || {
             panic!("unexpected reconnect")
@@ -1482,8 +1301,8 @@ mod tests {
         events.borrow_mut().clear();
         let mut fresh = ScriptedSession::new("fresh", events.clone());
         fresh.env.push_back(Ok(env.clone()));
-        fresh.bbts.push_back(Ok(all_good_bbt()));
-        fresh.script_layout(all_good_bbt());
+        fresh.bbts.push_back(Ok(bbt_raw_with(&[])));
+        fresh.script_layout(&[], 0x4e0_0000);
         let mut pending = Some(fresh);
         let mut slot = None;
         preflight_live_layout_loop(&mut slot, &env, &mut last_live, &mut || {
@@ -1513,7 +1332,7 @@ mod tests {
             ))));
         let mut good = ScriptedSession::new("good", events.clone());
         good.env.push_back(Ok(env_raw.clone()));
-        good.script_layout(all_good_bbt());
+        good.script_layout(&[], 0x4e0_0000);
         let mut pending = VecDeque::from([transient, good]);
         let mut reconnects = 0u32;
         let mut reconnect = || -> Result<ScriptedSession> {
@@ -1583,7 +1402,7 @@ mod tests {
         // before any layout read. Never reuse the foreign session.
         let mut original = ScriptedSession::new("original", events.clone());
         original.env.push_back(Ok(env_raw.clone()));
-        original.script_layout(all_good_bbt());
+        original.script_layout(&[], 0x4e0_0000);
         let mut pending = Some(original);
         preflight_live_layout_loop(&mut slot, &env_raw, &mut last_live, &mut || {
             Ok(pending.take().expect("expected one fresh connection"))
@@ -1597,13 +1416,13 @@ mod tests {
     fn preflight_rejects_bbt_change_before_replacing_last_live() {
         let events = Rc::new(RefCell::new(Vec::new()));
         let env_raw = test_env("0306629AC6F0EF55");
-        let old_bbt = BadBlockTable::parse_rsv(&all_good_bbt()).unwrap();
+        let old_bbt = BadBlockTable::empty();
         let mut last_live = Some(LiveLayout {
             bbt: old_bbt.clone(),
             partitions: vec![],
         });
         let mut session = ScriptedSession::new("fresh", events.clone());
-        session.script_layout(bbt_with_factory_bad(290));
+        session.script_layout(&[(290, BLOCK_FACTORY_BAD)], 0x4de_0000);
         let mut slot = Some(session);
         let mut no_reconnect = || -> Result<ScriptedSession> { panic!("unexpected reconnect") };
         let err =
@@ -1616,175 +1435,67 @@ mod tests {
             "last_live must not be replaced on BBT mismatch"
         );
     }
-    struct CaptureFakeSession {
-        name: &'static str,
-        events: Rc<RefCell<Vec<String>>>,
-    }
 
-    impl Drop for CaptureFakeSession {
-        fn drop(&mut self) {
-            self.events.borrow_mut().push(format!("drop:{}", self.name));
-        }
+    #[test]
+    fn capture_progress_resets_stalls_and_returns_the_last_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut slot = Some(1);
+        let report = run_capture_loop(
+            &mut slot,
+            tmp.path(),
+            |window, dir| {
+                match *window {
+                    3 => std::fs::write(dir.join("data.img.partial"), [1])?,
+                    6 => {
+                        return Ok(Pass::Done(BackupReport {
+                            path: dir.to_owned(),
+                            status: Status::Complete,
+                        }));
+                    }
+                    _ => {}
+                }
+                Ok(Pass::Interrupted("window expired".into()))
+            },
+            |previous| Ok(previous + 1),
+        )
+        .unwrap();
+        assert_eq!(report.path, tmp.path());
+        assert_eq!(slot, Some(6));
     }
 
     #[test]
-    fn capture_stall_drops_unverified_session_after_env_read_failure() {
-        let events = Rc::new(RefCell::new(Vec::new()));
-        let dir =
-            std::env::temp_dir().join(format!("jb-amlogic-platform-stall-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let mut slot = Some(CaptureFakeSession {
-            name: "initial",
-            events: events.clone(),
-        });
-        let mut pass_calls = 0u32;
-        let mut reconnect_calls = 0u32;
-        let mut pass = |s: &mut CaptureFakeSession, _dir: &Path| -> Result<Pass> {
-            pass_calls += 1;
-            events
-                .borrow_mut()
-                .push(format!("pass:{pass_calls}:{}", s.name));
-            Ok(Pass::Interrupted(if pass_calls == 3 {
-                "env read failed before deviceid check".into()
-            } else {
-                format!("stalled pass {pass_calls}")
-            }))
+    fn stalled_capture_drops_the_unverified_session_before_the_next_command() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env = test_env("0306629AC6F0EF55");
+        let OpenedCapture::Run(dir) = capture::open_or_start(tmp.path(), &env).unwrap() else {
+            panic!("new capture expected");
         };
-        let mut reconnect = |old: CaptureFakeSession| -> Result<CaptureFakeSession> {
-            reconnect_calls += 1;
-            events.borrow_mut().push(format!("reconnect:{}", old.name));
-            Ok(CaptureFakeSession {
-                name: match reconnect_calls {
-                    1 => "fresh1",
-                    2 => "fresh2",
-                    _ => "fresh3",
-                },
-                events: events.clone(),
-            })
-        };
-        let err = run_capture_loop(&mut slot, &dir, &mut pass, &mut reconnect).unwrap_err();
-        assert!(err.to_string().contains("стоит на месте"), "{err}");
-        assert!(
-            slot.is_none(),
-            "unverified session must not remain in self.session"
-        );
-        assert_eq!(pass_calls, 3);
-        assert_eq!(reconnect_calls, 2);
-        let after_failure = events.borrow().clone();
-        assert!(
-            after_failure.contains(&"drop:fresh2".to_string()),
-            "{after_failure:?}"
-        );
-        // The next command has no session to reuse and runs no pass.
-        let mut reuse_calls = 0u32;
-        let mut unreachable_pass = |_s: &mut CaptureFakeSession, _dir: &Path| -> Result<Pass> {
-            reuse_calls += 1;
-            Ok(Pass::Done(capture::BackupReport {
-                path: dir.clone(),
-                status: Status::Complete,
-            }))
-        };
-        let mut unreachable_reconnect = |s: CaptureFakeSession| -> Result<CaptureFakeSession> {
-            panic!("must not reconnect: {:?}", s.name)
-        };
+        // A dead transport cannot read the environment to confirm deviceid.
+        let expired = || AmlogicSession::new(amlogic::MockTransport::default(), 0x81, 2);
+        let mut slot = Some(expired());
+        let mut reconnects = 0;
         let err = run_capture_loop(
             &mut slot,
             &dir,
-            &mut unreachable_pass,
-            &mut unreachable_reconnect,
+            |s, dir| capture::capture_pass(s, dir, &|_| {}),
+            |_| {
+                reconnects += 1;
+                Ok(expired())
+            },
         )
         .unwrap_err();
-        assert!(err.to_string().contains("не подключено"), "{err}");
-        assert_eq!(reuse_calls, 0);
-        assert_eq!(*events.borrow(), after_failure);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-    #[test]
-    fn opened_capture_run_owns_session_slot_through_capture_pass() {
-        let events = Rc::new(RefCell::new(Vec::new()));
-        let dir =
-            std::env::temp_dir().join(format!("jb-amlogic-platform-opened-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let mut slot = Some(CaptureFakeSession {
-            name: "owned",
-            events: events.clone(),
-        });
-        let mut passes = 0u32;
-        let mut pass = |s: &mut CaptureFakeSession, _dir: &Path| -> Result<Pass> {
-            passes += 1;
-            events
-                .borrow_mut()
-                .push(format!("pass:{}:{}", passes, s.name));
-            Ok(Pass::Done(capture::BackupReport {
-                path: dir.clone(),
-                status: Status::Complete,
-            }))
-        };
-        let mut reconnect = |s: CaptureFakeSession| -> Result<CaptureFakeSession> {
-            panic!("unexpected reconnect: {}", s.name)
-        };
-        let run = drive_opened_capture(
-            &mut slot,
-            OpenedCapture::Run(dir.clone()),
-            &mut pass,
-            &mut reconnect,
-        )
-        .unwrap();
-        let BackupRun::Captured(report) = run else {
-            panic!("Run path must produce Captured");
-        };
-        assert_eq!(report.status, Status::Complete);
-        assert_eq!(passes, 1);
-        let owned = slot
-            .as_ref()
-            .expect("Done capture pass must restore the session slot");
-        assert_eq!(owned.name, "owned");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn opened_capture_run_calls_real_capture_pass_and_stalls_without_session() {
-        let parent = std::env::temp_dir().join(format!(
-            "jb-amlogic-platform-realpass-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&parent);
-        std::fs::create_dir_all(&parent).unwrap();
-        let env_raw = test_env("0306629AC6F0EF55");
-        let opened = capture::open_or_start(&parent, &env_raw).unwrap();
-        assert!(matches!(opened, OpenedCapture::Run(_)));
-        let mut slot = Some(AmlogicSession::new(
-            amlogic::MockTransport::new(vec![]),
-            0x81,
-            0x02,
-        ));
-        let mut reconnects = 0u32;
-        let progress = |_: jb_core::progress::Progress| {};
-        let mut reconnect = |_: AmlogicSession<amlogic::MockTransport>| {
-            reconnects += 1;
-            Ok(AmlogicSession::new(
-                amlogic::MockTransport::new(vec![]),
-                0x81,
-                0x02,
-            ))
-        };
-        let err = drive_opened_capture(
-            &mut slot,
-            opened,
-            |s, dir| capture::capture_pass(s, dir, &progress).context("проход захвата"),
-            &mut reconnect,
-        )
-        .err()
-        .expect("three stalled passes must fail");
         assert!(err.to_string().contains("стоит на месте"), "{err}");
         assert_eq!(reconnects, 2);
-        assert!(
-            slot.is_none(),
-            "stalled real capture_pass must not leave a session behind"
-        );
-        let _ = std::fs::remove_dir_all(&parent);
+        assert!(slot.is_none());
+
+        let err = run_capture_loop(
+            &mut slot,
+            &dir,
+            |_, _| panic!("must not reuse the session"),
+            |_| panic!("no session to reconnect"),
+        )
+        .unwrap_err();
+        assert!(err.is::<DeviceDisconnected>());
     }
 }
 

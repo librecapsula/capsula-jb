@@ -86,6 +86,19 @@ const STATUS_TIMEOUT: Duration = Duration::from_secs(5);
 /// Password authentication is an 8 s request (spec §18).
 const PASSWORD_TIMEOUT: Duration = Duration::from_secs(8);
 
+/// Both burning command channels carry a NUL-terminated 64-byte EP0 frame.
+fn command_payload(cmd: &str) -> Result<[u8; BULKCMD_MAX + 1]> {
+    if cmd.as_bytes().contains(&0) {
+        return Err(Error::InvalidArgument("command contains NUL".into()));
+    }
+    if cmd.len() > BULKCMD_MAX {
+        return Err(Error::CommandTooLong(cmd.to_owned()));
+    }
+    let mut payload = [0; BULKCMD_MAX + 1];
+    payload[..cmd.len()].copy_from_slice(cmd.as_bytes());
+    Ok(payload)
+}
+
 /// A session with an Amlogic SoC in a USB download mode.
 pub struct AmlogicSession<T: Transport> {
     transport: T,
@@ -358,14 +371,7 @@ impl<T: Transport> AmlogicSession<T> {
     /// at 63 chars (the device truncates at 64 silently and then
     /// answers half a command with a syntax error nobody reports).
     pub fn send_bulk_cmd(&mut self, cmd: &str) -> Result<()> {
-        if cmd.as_bytes().contains(&0) {
-            return Err(Error::InvalidArgument("command contains NUL".into()));
-        }
-        if cmd.len() > BULKCMD_MAX {
-            return Err(Error::CommandTooLong(cmd.to_string()));
-        }
-        let mut payload = [0u8; 64];
-        payload[..cmd.len()].copy_from_slice(cmd.as_bytes());
+        let payload = command_payload(cmd)?;
         self.ctrl_out_timeout(req::BULKCMD, 0, 2, &payload, BULK_CMD_TIMEOUT)
     }
 
@@ -398,7 +404,7 @@ impl<T: Transport> AmlogicSession<T> {
     /// Poll the bulk status until the running command finishes.
     /// `Continue:xx` means "still executing". A command may take up to
     /// 50 s before its first status; later polls use the 5 s pipe
-    /// detector. The overall deadline is [`COMMAND_TIMEOUT`].
+    /// detector. The overall deadline is [`BULK_STATUS_DEADLINE`].
     pub fn wait_bulk_status(&mut self) -> Result<String> {
         self.wait_bulk_status_timeout(BULK_CMD_TIMEOUT)
     }
@@ -427,7 +433,7 @@ impl<T: Transport> AmlogicSession<T> {
             .transport
             .bulk_read_upto_timeout(self.ep_in, &mut buf, timeout)?;
         if n == 0 {
-            log::debug!("amlogic: bulkcmd reply 0 — retrying");
+            log::debug!("amlogic: empty bulk reply");
             return Ok(None);
         }
         if n > buf.len() {
@@ -446,36 +452,15 @@ impl<T: Transport> AmlogicSession<T> {
     /// `Continue:34` tick) wedges the pipe — the exact session-killer
     /// of the earlier revisions.
     pub fn read_bulk_reply(&mut self) -> Result<String> {
-        self.read_bulk_reply_timeout(STATUS_TIMEOUT)
-    }
-
-    fn read_bulk_reply_timeout(&mut self, timeout: Duration) -> Result<String> {
-        let mut buf = [0u8; BULK_REPLY_LEN];
-        let n = self
-            .transport
-            .bulk_read_upto_timeout(self.ep_in, &mut buf, timeout)?;
-        if n == 0 || n > buf.len() {
-            return Err(Error::InvalidResponse(format!(
-                "invalid bulk status length: {n}"
-            )));
-        }
-        let text = nul_trim(&buf[..n]);
-        log::debug!("amlogic: bulk reply {n}b: {text}");
-        Ok(text)
+        self.read_bulk_reply_optional(STATUS_TIMEOUT)?
+            .ok_or_else(|| Error::InvalidResponse("invalid bulk status length: 0".into()))
     }
 
     /// Execute a command via AM_REQ_TPL_CMD (subcode 1) and fetch the
     /// result with AM_REQ_TPL_STAT (a 64-byte EP0 reply instead of the
     /// bulk one). The burning tool uses this channel for `download`.
     pub fn tpl_cmd(&mut self, cmd: &str) -> Result<String> {
-        if cmd.as_bytes().contains(&0) {
-            return Err(Error::InvalidArgument("command contains NUL".into()));
-        }
-        let mut payload = [0u8; 64];
-        if cmd.len() + 1 > payload.len() {
-            return Err(Error::CommandTooLong(cmd.to_string()));
-        }
-        payload[..cmd.len()].copy_from_slice(cmd.as_bytes());
+        let payload = command_payload(cmd)?;
         self.ctrl_out_timeout(req::TPL_CMD, 0, 1, &payload, TPL_CMD_TIMEOUT)?;
         self.tpl_stat()
     }
@@ -597,15 +582,7 @@ impl<T: Transport> AmlogicSession<T> {
     /// read_exact. `hint` only feeds the vendor tool's 4 KiB page
     /// accounting in wIndex — wire fidelity, no effect on the device.
     pub fn upload_fetch(&mut self, hint: usize) -> Result<(Vec<u8>, [u8; 16])> {
-        self.upload_fetch_bounded(hint, UPLOAD_SLOT)
-    }
-
-    fn upload_fetch_bounded(
-        &mut self,
-        hint: usize,
-        remaining: usize,
-    ) -> Result<(Vec<u8>, [u8; 16])> {
-        let (head, size) = self.upload_head(hint, remaining)?;
+        let (head, size) = self.upload_head(hint, UPLOAD_SLOT)?;
         let mut data = Vec::with_capacity(size);
         self.read_upload_payload(size, &mut data, &|_| {}, false)?;
         Ok((data, head))
@@ -675,44 +652,24 @@ impl<T: Transport> AmlogicSession<T> {
         Ok(received)
     }
 
-    /// Stream an armed `upload ...` command to completion: sequential
-    /// [`upload_fetch`](Self::upload_fetch) bursts until `total` bytes
-    /// are collected or the device announces an empty burst (the stream
-    /// ended early — bad blocks shorten NAND-backed uploads). Returns
-    /// what arrived; exact callers check the length themselves.
-    pub(crate) fn receive_upload(
-        &mut self,
-        total: usize,
-        stop: &dyn Fn() -> bool,
-        progress: &dyn Fn(usize),
-    ) -> Result<Vec<u8>> {
-        let mut out = Vec::with_capacity(total.min(1 << 20));
-        self.receive_upload_to(total, stop, &mut out, progress, false)?;
-        Ok(out)
-    }
-
     /// Stream the armed `upload mem` transfer straight into a writer
     /// until `total` bytes arrive or the device ends the stream with a
     /// ZLP. Returns the bytes written; a short stream is not an error
     /// (NAND-backed streams end early on staging failure), transport
     /// errors propagate after the received prefix lands in `out`.
     pub(crate) fn upload_stream(&mut self, total: usize, out: &mut dyn Write) -> Result<usize> {
-        self.receive_upload_to(total, &|| false, out, &|_| {}, false)
+        self.receive_upload_to(total, out, &|_| {}, false)
     }
 
     fn receive_upload_to(
         &mut self,
         total: usize,
-        stop: &dyn Fn() -> bool,
         out: &mut dyn Write,
         progress: &dyn Fn(usize),
         allow_short_payload: bool,
     ) -> Result<usize> {
         let mut received = 0;
         while received < total {
-            if stop() {
-                break;
-            }
             let (head, size) = self.upload_head(total - received, total - received)?;
             if size == 0 {
                 break;
@@ -740,18 +697,7 @@ impl<T: Transport> AmlogicSession<T> {
     /// old tree's broken AM_REQ_RD_LARGE_MEM). One arm for the whole
     /// `size`, streamed in device-paced [`UPLOAD_SLOT`] bursts.
     pub fn upload_read(&mut self, addr: u32, size: usize) -> Result<Vec<u8>> {
-        if size == 0 || size > 0x80_0000 {
-            return Err(Error::Usb(format!(
-                "upload mem size {size:#x} out of 1..=0x800000"
-            )));
-        }
-        let cmd = format!("upload mem {addr:#x} normal {size:#x}");
-        self.send_bulk_cmd(&cmd)?;
-        // the command completes once the payload is staged; the data
-        // itself arrives via upload_fetch bursts
-        let status = self.wait_bulk_status()?;
-        log::debug!("upload armed: {status}");
-        self.finish_dram_read(addr, size, &|_| {})
+        self.read_dram(addr, size, &|_| {})
     }
 
     /// Read a DRAM range (one `upload mem` arm + device-paced bursts).
@@ -766,19 +712,10 @@ impl<T: Transport> AmlogicSession<T> {
                 "upload mem size {size:#x} out of 1..=0x800000"
             )));
         }
-        self.send_bulk_cmd(&format!("upload mem {addr:#x} normal {size:#x}"))?;
-        let status = self.wait_bulk_status()?;
+        let status = self.bulk_cmd(&format!("upload mem {addr:#x} normal {size:#x}"))?;
         log::debug!("upload armed: {status}");
-        self.finish_dram_read(addr, size, progress)
-    }
-
-    fn finish_dram_read(
-        &mut self,
-        addr: u32,
-        size: usize,
-        progress: &dyn Fn(usize),
-    ) -> Result<Vec<u8>> {
-        let data = self.receive_upload(size, &|| false, progress)?;
+        let mut data = Vec::with_capacity(size.min(1 << 20));
+        self.receive_upload_to(size, &mut data, progress, false)?;
         if data.len() != size {
             return Err(Error::InvalidResponse(format!(
                 "upload mem {addr:#x}: got {:#x} of {size:#x} bytes",
@@ -862,7 +799,7 @@ impl<T: Transport> AmlogicSession<T> {
             return Ok(0);
         }
         self.bulk_cmd(&format!("upload store {part} normal {total:#x}"))?;
-        let received = self.receive_upload_to(total, &|| false, out, progress, true)?;
+        let received = self.receive_upload_to(total, out, progress, true)?;
         if received < total {
             log::warn!("upload store {part}: stream ended at {received:#x} of {total:#x} bytes");
         }

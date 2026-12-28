@@ -6,7 +6,6 @@
 mod backend;
 mod logging;
 mod progress;
-mod util;
 
 use anyhow::bail;
 use clap::builder::{PossibleValuesParser, TypedValueParser};
@@ -16,6 +15,7 @@ use jb_core::format::humansize;
 use jb_core::model::Model;
 use jb_core::scenario::{Params, WritePlan};
 use jb_core::session::{Command as SessionCommand, Decision, Event, Session};
+use std::sync::mpsc::Sender;
 use std::time::Duration;
 
 /// The `--model` / `backup-delete <model>` value parser over the model
@@ -190,23 +190,11 @@ fn fix_finder_cwd() -> std::io::Result<()> {
 /// The scenario runs on the session worker thread; this loop is the
 /// UI side: progress bars, confirmations, the final result.
 fn run(cli: Cli, wait: Option<Duration>) -> anyhow::Result<()> {
-    let p = progress::CliProgress::new();
-    // The offline commands do not wait for a device and do not build a
-    // driver session.
-    match &cli.command {
+    // Resolve the command and reject conflicting flags before starting USB discovery.
+    let command = match cli.command {
         Some(Command::Monitor) => return monitor_bus(),
-        Some(Command::Backups { verify }) => return list_backups(*verify),
-        Some(Command::BackupDelete { model, key }) => return delete_backup(*model, key, cli.yes),
-        _ => {}
-    }
-    // The model comes first: the session worker polls only its backend,
-    // so a device of the other platform on the bus is not even seen.
-    let model = match cli.model {
-        Some(model) => model,
-        None => bail!("укажите модель: --model {}", Model::names()),
-    };
-    let session = Session::spawn(vec![backend::for_model(model)], wait);
-    session.command(match &cli.command {
+        Some(Command::Backups { verify }) => return list_backups(verify),
+        Some(Command::BackupDelete { model, key }) => return delete_backup(model, &key, cli.yes),
         None => SessionCommand::Jailbreak(Params {
             format_userdata: cli.format_userdata,
             no_backup: cli.no_backup,
@@ -222,19 +210,31 @@ fn run(cli: Cli, wait: Option<Duration>) -> anyhow::Result<()> {
             if cli.no_backup {
                 bail!("--no-backup несовместим с подкомандой restore");
             }
+            if cli.format_userdata {
+                bail!("--format-userdata несовместим с подкомандой restore");
+            }
             SessionCommand::Restore
         }
-        // Handled above (the offline commands return before the
-        // session).
-        Some(Command::Monitor) => unreachable!("monitor handled above"),
-        Some(Command::Backups { .. }) | Some(Command::BackupDelete { .. }) => {
-            unreachable!("offline commands handled above")
-        }
-    });
-    // A refused confirmation with its own actionable error (the
-    // non-interactive stdin message): substituted for the worker's
-    // generic "прервано пользователем" below.
-    let mut abort_reason: Option<anyhow::Error> = None;
+    };
+    let Some(model) = cli.model else {
+        bail!("укажите модель: --model {}", Model::names());
+    };
+    let session = Session::spawn(backend::for_model(model), wait);
+    session.command(command);
+    let p = progress::CliProgress::new();
+    // Keep the actionable prompt error (e.g. non-interactive stdin) while
+    // the worker finishes handling our refusal.
+    let mut abort_reason = None;
+    let mut answer = |reply: Sender<Decision>, result: anyhow::Result<()>| {
+        let decision = match result {
+            Ok(()) => Decision::Proceed,
+            Err(error) => {
+                abort_reason = Some(error);
+                Decision::Abort
+            }
+        };
+        let _ = reply.send(decision);
+    };
     loop {
         match session.events().recv() {
             Ok(Event::WaitingForDevice { hints }) => {
@@ -252,42 +252,15 @@ fn run(cli: Cli, wait: Option<Duration>) -> anyhow::Result<()> {
             // ensure_backup; nothing to add here.
             Ok(Event::BackupState(_)) => {}
             Ok(Event::Progress(ev)) => p.handle(ev),
-            Ok(Event::ConfirmRequested { plan, reply }) => match confirm_write(&plan, cli.yes) {
-                Ok(()) => {
-                    let _ = reply.send(Decision::Proceed);
-                }
-                Err(e) => {
-                    abort_reason = Some(e);
-                    let _ = reply.send(Decision::Abort);
-                }
-            },
-            Ok(Event::AttentionRequested { notice, reply }) => {
-                match confirm_attention(&notice, cli.yes) {
-                    Ok(()) => {
-                        let _ = reply.send(Decision::Proceed);
-                    }
-                    Err(e) => {
-                        abort_reason = Some(e);
-                        let _ = reply.send(Decision::Abort);
-                    }
-                }
+            Ok(Event::ConfirmRequested { plan, reply }) => {
+                answer(reply, confirm_write(&plan, cli.yes))
             }
-            Ok(Event::ConnectFailed { reply, .. }) => match confirm_reconnect(cli.yes) {
-                Ok(()) => {
-                    let _ = reply.send(Decision::Proceed);
-                }
-                Err(e) => {
-                    abort_reason = Some(e);
-                    let _ = reply.send(Decision::Abort);
-                }
-            },
+            Ok(Event::AttentionRequested { notice, reply }) => {
+                answer(reply, confirm_attention(&notice, cli.yes))
+            }
+            Ok(Event::ConnectFailed { reply, .. }) => answer(reply, confirm_reconnect(cli.yes)),
             Ok(Event::Finished(result)) => {
-                return match (result, abort_reason) {
-                    (Err(e), Some(reason)) if e.to_string() == "прервано пользователем" => {
-                        Err(reason)
-                    }
-                    (r, _) => r,
-                };
+                return result.map_err(|err| abort_reason.unwrap_or(err));
             }
             Err(_) => bail!("поток сессии завершился неожиданно"),
         }
@@ -445,18 +418,11 @@ fn list_backups(verify: bool) -> anyhow::Result<()> {
             log::info!("  заметка: {note}");
         }
         if verify {
-            let result = match e.manifest.model {
-                Model::CapsulaMiniAmlogic => jb_amlogic::capture::verify_catalog_entry(e),
-                _ => e.verify().map_err(anyhow::Error::from),
-            };
-            match result {
+            let backend = backend::for_model(e.manifest.model);
+            match backend.verify_backup(e) {
                 Ok(()) => {
                     log::info!("  проверка: ок");
-                    let reader = match e.manifest.model {
-                        Model::Capsula => jb_rockchip::firmware::read,
-                        Model::CapsulaMiniAmlogic => jb_amlogic::firmware::read,
-                    };
-                    if let Some(info) = jb_core::firmware::inspect(e, reader) {
+                    if let Some(info) = jb_core::firmware::inspect(e, backend.firmware_reader()) {
                         log::info!("  {info}");
                     }
                 }
@@ -495,8 +461,7 @@ fn delete_backup(model: Model, key: &str, yes: bool) -> anyhow::Result<()> {
     if !yes {
         ask_yes("удаления", "бэкап не удалён")?;
     }
-    let dir = entry.dir.clone();
-    entry.delete()?;
-    log::info!("удалён: {}", dir.display());
+    jb_core::backup_catalog::delete(&entry.dir, model, key)?;
+    log::info!("удалён: {}", entry.dir.display());
     Ok(())
 }

@@ -1,682 +1,241 @@
-//! Integration test of the full backup pipeline on MockTransport:
-//! the read-limit RAM patch -> the 0xCC guard -> the GPT -> chunked
-//! partition reads -> the directory layout (SHA256SUMS/SUCCESS/tsv) —
-//! no hardware involved.
+//! Rockchip backup and flash operations on a scripted USB loader.
 
+mod common;
+
+use common::synth_gpt;
+use jb_core::backup_store::file_sha256;
 use jb_core::config::Config;
+use jb_core::progress::Progress;
+use jb_core::scenario::RestoreItem;
 use jb_rockchip::backup::{CHUNK_SECTORS, GUARD_LBA, backup};
-use jb_rockchip::gpt;
+use jb_rockchip::flash::{write_lba_image, write_partition_padded, write_restore_item};
+use jb_rockchip::gpt::Gpt;
 use rockusb::loader::{LoaderSession, opcode};
-use rockusb::mock::{MockTransport, Step};
-use std::io::Write as _;
+use rockusb::mock::{MockTransport, Step, cbw, csw};
+use std::cell::RefCell;
+use std::fs;
 
-const EP_IN: u8 = 0x81;
-const EP_OUT: u8 = 0x02;
 const LIMIT_ADDR: u32 = 0x0334_3EC4;
-const READ_LIMIT: u32 = 0x11000; // above GUARD_LBA (0x10000); "flash" of 69632 sectors
+const READ_LIMIT: u32 = 0x11000;
+const CHUNK_BYTES: usize = CHUNK_SECTORS as usize * 512;
 
-#[allow(clippy::too_many_arguments)]
-fn cbw(
+#[derive(Default)]
+struct Script {
+    steps: Vec<Step>,
     tag: u32,
-    length: u32,
-    flag_in: bool,
-    cmdlen: u8,
-    opcode: u8,
-    subcode: u8,
-    address: u32,
-    size: u16,
-) -> Vec<u8> {
-    let mut v = Vec::new();
-    v.extend_from_slice(b"USBC");
-    v.extend_from_slice(&tag.to_be_bytes());
-    v.extend_from_slice(&length.to_le_bytes());
-    v.push(if flag_in { 0x80 } else { 0 });
-    v.push(0);
-    v.push(cmdlen);
-    v.push(opcode);
-    v.push(subcode);
-    v.extend_from_slice(&address.to_be_bytes());
-    v.push(0);
-    v.extend_from_slice(&size.to_be_bytes());
-    v.extend_from_slice(&[0; 7]);
-    v
 }
 
-fn csw(tag: u32) -> Vec<u8> {
-    let mut v = b"USBS".to_vec();
-    v.extend_from_slice(&tag.to_be_bytes());
-    v.extend_from_slice(&[0, 0, 0, 0, 0]);
-    v
+impl Script {
+    /// An exchange includes the command, data and matching status.
+    /// SDRAM sizes are in bytes, LBA sizes in sectors.
+    fn transfer(&mut self, op: u8, address: u32, data: Vec<u8>) {
+        use opcode::*;
+        let bytes = data.len() as u32;
+        let (cmdlen, length, size) = match op {
+            READ_FLASH_INFO | READ_FLASH_ID => (6, bytes, 0),
+            READ_SDRAM | WRITE_SDRAM => (10, 0, bytes),
+            READ_LBA | WRITE_LBA => (10, bytes, bytes / 512),
+            _ => panic!("unexpected loader command {op:#x}"),
+        };
+        let read = !matches!(op, WRITE_SDRAM | WRITE_LBA);
+        self.tag += 1;
+        let tag = 0x5a5a0000 + self.tag;
+        let cmd = cbw(tag, length, read, cmdlen, op, 0, address, size as u16);
+        self.steps.extend([
+            Step::BulkOut(cmd),
+            if read {
+                Step::BulkIn(data)
+            } else {
+                Step::BulkOut(data)
+            },
+            Step::BulkIn(csw(tag)),
+        ]);
+    }
+
+    fn flash_info(&mut self) {
+        let mut info = READ_LIMIT.to_le_bytes().to_vec();
+        info.extend_from_slice(&[0x00, 0x01, 4, 40, 25, 0x98, 0]);
+        self.transfer(opcode::READ_FLASH_INFO, 0, info);
+        self.transfer(opcode::READ_FLASH_ID, 0, vec![0x2c, 0x64, 0x90, 0xa5, 0x76]);
+    }
+
+    fn limit(&mut self, value: u32) {
+        self.transfer(opcode::READ_SDRAM, LIMIT_ADDR, value.to_le_bytes().to_vec());
+    }
+
+    fn read_lba(&mut self, sector: u32, data: Vec<u8>) {
+        self.transfer(opcode::READ_LBA, sector, data);
+    }
+
+    fn session(self) -> LoaderSession<MockTransport> {
+        LoaderSession::new(MockTransport::new(self.steps), 0x81, 0x02)
+    }
 }
 
-fn flash_info_reply(total: u32) -> Vec<u8> {
-    let mut v = total.to_le_bytes().to_vec();
-    v.extend_from_slice(&[0x00, 0x01, 4, 40, 25, 0x98, 0]);
-    v
+#[test]
+fn full_backup_patches_and_verifies_the_limit_and_hashes_whole_partitions() {
+    let gpt = synth_gpt(&[
+        ("misc", 512, 1),
+        ("userdata", 513, CHUNK_SECTORS as u64 + 3),
+    ]);
+    let idblock = vec![0x42; 4 * 512];
+    let mut usb = Script::default();
+    usb.flash_info();
+    usb.limit(0x10000);
+    usb.transfer(
+        opcode::WRITE_SDRAM,
+        LIMIT_ADDR,
+        READ_LIMIT.to_le_bytes().to_vec(),
+    );
+    usb.limit(READ_LIMIT);
+    usb.read_lba(GUARD_LBA, vec![0xa5; 512]);
+    usb.read_lba(1, gpt.clone());
+    usb.read_lba(0x40, idblock.clone());
+    usb.read_lba(512, vec![0x11; 512]);
+    usb.read_lba(513, vec![0x22; CHUNK_BYTES]);
+    usb.read_lba(513 + CHUNK_SECTORS, vec![0x33; 3 * 512]);
+
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path();
+    let report = backup(&mut usb.session(), Config::embedded(), out, &|_| {}, false).unwrap();
+    assert_eq!(report.read_limit_old, Some(0x10000));
+    assert_eq!(report.sectors_total, READ_LIMIT as u64);
+    assert!(report.skipped.is_empty());
+    assert_eq!(fs::read(out.join(".gpt.bin")).unwrap(), gpt);
+    assert_eq!(fs::read(out.join("idblock.bin")).unwrap(), idblock);
+    assert_eq!(
+        fs::read_to_string(out.join("partition_table.tsv")).unwrap(),
+        format!("1\tmisc\t512\t1\n2\tuserdata\t513\t{}\n", CHUNK_SECTORS + 3)
+    );
+    let data = fs::read(out.join("02_userdata.img")).unwrap();
+    assert!(data[..CHUNK_BYTES].iter().all(|&b| b == 0x22));
+    assert_eq!(&data[CHUNK_BYTES..], &[0x33; 3 * 512]);
+    assert_eq!(fs::read(out.join("01_misc.img")).unwrap(), [0x11; 512]);
+    assert_eq!(report.images.len(), 2);
+    for image in &report.images {
+        let path = out.join(&image.file);
+        assert!(image.complete);
+        assert_eq!(image.sha256, file_sha256(&path).unwrap());
+        assert_eq!(image.size, path.metadata().unwrap().len());
+    }
 }
 
-/// Minimal GPT: entries (name, first_lba, last_lba), entries at LBA2..6.
-fn build_gpt_entries(entries: &[(&str, u64, u64)]) -> Vec<u8> {
-    let mut data = vec![0u8; 34 * 512];
-    let mut blob = vec![0u8; entries.len().max(4) * 128];
-    for (i, (name, first, last)) in entries.iter().enumerate() {
-        let e = &mut blob[i * 128..(i + 1) * 128];
-        e[..16].copy_from_slice(&[0xaf; 16]); // type guid != 0
-        e[32..40].copy_from_slice(&first.to_le_bytes());
-        e[40..48].copy_from_slice(&last.to_le_bytes());
-        for (j, ch) in name.encode_utf16().enumerate() {
-            e[56 + j * 2..58 + j * 2].copy_from_slice(&ch.to_le_bytes());
+#[test]
+fn active_mask_stops_backup_before_creating_any_files() {
+    let mut usb = Script::default();
+    usb.flash_info();
+    usb.limit(READ_LIMIT); // already patched, the guard still has to run
+    usb.read_lba(GUARD_LBA, vec![0xcc; 512]);
+
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("capture");
+    let err = backup(&mut usb.session(), Config::embedded(), &out, &|_| {}, false).unwrap_err();
+    assert!(matches!(err, rockusb::Error::WrongMode(_)), "{err}");
+    assert!(!out.exists());
+}
+
+#[test]
+fn stock_loader_stops_at_boot_a_or_the_read_mask_whichever_comes_first() {
+    let guard = GUARD_LBA as u64;
+    for with_boot_a in [true, false] {
+        let mut entries = vec![("low", 512, 3)];
+        if with_boot_a {
+            entries.extend([("boot_a", 1024, 1024), ("later", 2048, 1024)]);
+        }
+        entries.extend([("straddle", guard - 2, 4), ("high", guard + 16, 2)]);
+
+        let mut usb = Script::default();
+        usb.read_lba(1, synth_gpt(&entries));
+        usb.read_lba(0x40, vec![0x42; 4 * 512]);
+        usb.flash_info();
+        usb.read_lba(512, vec![0x11; 3 * 512]);
+
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path();
+        let report = backup(&mut usb.session(), Config::embedded(), out, &|_| {}, true).unwrap();
+        assert_eq!(report.partitions, entries.len());
+        assert_eq!(report.read_limit_old, None);
+        let skipped: Vec<_> = entries[1..].iter().map(|e| e.0).collect();
+        assert_eq!(report.skipped, skipped);
+        assert_eq!(report.images.len(), 1);
+        assert_eq!(report.images[0].partition, "low");
+        assert!(report.images[0].complete);
+        assert_eq!(fs::read(out.join("01_low.img")).unwrap(), [0x11; 3 * 512]);
+        assert_eq!(fs::read(out.join("idblock.bin")).unwrap(), [0x42; 4 * 512]);
+        for (i, name) in skipped.iter().enumerate() {
+            assert!(!out.join(format!("{:02}_{name}.img", i + 2)).exists());
         }
     }
-    let hdr = &mut data[..512];
-    hdr[..8].copy_from_slice(b"EFI PART");
-    hdr[12..16].copy_from_slice(&92u32.to_le_bytes()); // header size
-    hdr[72..80].copy_from_slice(&2u64.to_le_bytes()); // entry lba
-    hdr[80..84].copy_from_slice(&(entries.len().max(4) as u32).to_le_bytes());
-    hdr[84..88].copy_from_slice(&128u32.to_le_bytes());
-    // entries CRC
-    let ecrc = crc32fast::hash(&blob);
-    hdr[88..92].copy_from_slice(&ecrc.to_le_bytes());
-    hdr[40..48].copy_from_slice(&34u64.to_le_bytes()); // first usable
-    hdr[48..56].copy_from_slice(
-        &entries
-            .last()
-            .map(|(_, _, l)| l + 16)
-            .unwrap_or(4000)
-            .to_le_bytes(), // last usable
-    );
-    hdr[16..20].fill(0); // CRC field is zeroed for the header CRC
-    let hcrc = crc32fast::hash(&hdr[..92]);
-    hdr[16..20].copy_from_slice(&hcrc.to_le_bytes());
-    data[512..512 + blob.len()].copy_from_slice(&blob);
-    data
-}
-
-/// Minimal GPT: 2 partitions (sec 512x1, data 513x3), entries at LBA2..6.
-fn build_gpt() -> Vec<u8> {
-    build_gpt_entries(&[("sec", 512, 512), ("data", 513, 515)])
-}
-
-fn test_config() -> Config {
-    Config::embedded()
 }
 
 #[test]
-fn backup_pipeline_on_mock() {
-    let gpt_raw = build_gpt();
-    let mut flash = vec![0xA5u8; READ_LIMIT as usize * 512];
-    // partition contents: distinct patterns
-    for (i, b) in flash[512 * 512..512 * 513].iter_mut().enumerate() {
-        *b = (i % 251) as u8;
-    }
-
-    let mut steps = Vec::new();
-    let mut tag = 0x5a5a0000u32;
-    macro_rules! t {
-        () => {{
-            tag += 1;
-            tag
-        }};
-    }
-
-    // patch_read_limit: flash_detect
-    steps.push(Step::BulkOut(cbw(
-        t!(),
-        11,
-        true,
-        6,
-        opcode::READ_FLASH_INFO,
-        0,
-        0,
-        0,
-    )));
-    steps.push(Step::BulkIn(flash_info_reply(READ_LIMIT)));
-    steps.push(Step::BulkIn(csw(tag)));
-    steps.push(Step::BulkOut(cbw(
-        t!(),
-        5,
-        true,
-        6,
-        opcode::READ_FLASH_ID,
-        0,
-        0,
-        0,
-    )));
-    steps.push(Step::BulkIn(vec![0x2c, 0x64, 0x90, 0xa5, 0x76]));
-    steps.push(Step::BulkIn(csw(tag)));
-    // read_mem(limit, 4): the old value 0x10000
-    steps.push(Step::BulkOut(cbw(
-        t!(),
-        0,
-        true,
-        10,
-        opcode::READ_SDRAM,
-        0,
-        LIMIT_ADDR,
-        4,
-    )));
-    steps.push(Step::BulkIn(0x10000u32.to_le_bytes().to_vec()));
-    steps.push(Step::BulkIn(csw(tag)));
-    // write_mem(limit, 4): the new value
-    steps.push(Step::BulkOut(cbw(
-        t!(),
-        0,
-        false,
-        10,
-        opcode::WRITE_SDRAM,
-        0,
-        LIMIT_ADDR,
-        4,
-    )));
-    steps.push(Step::BulkOut(READ_LIMIT.to_le_bytes().to_vec()));
-    steps.push(Step::BulkIn(csw(tag)));
-    // readback
-    steps.push(Step::BulkOut(cbw(
-        t!(),
-        0,
-        true,
-        10,
-        opcode::READ_SDRAM,
-        0,
-        LIMIT_ADDR,
-        4,
-    )));
-    steps.push(Step::BulkIn(READ_LIMIT.to_le_bytes().to_vec()));
-    steps.push(Step::BulkIn(csw(tag)));
-
-    // cc_guard: read the GUARD_LBA sector (not 0xCC)
-    steps.push(Step::BulkOut(cbw(
-        t!(),
-        512,
-        true,
-        10,
-        opcode::READ_LBA,
-        0,
-        GUARD_LBA,
-        1,
-    )));
-    steps.push(Step::BulkIn(
-        flash[GUARD_LBA as usize * 512..GUARD_LBA as usize * 512 + 512].to_vec(),
-    ));
-    steps.push(Step::BulkIn(csw(tag)));
-
-    // GPT: 34 sectors from LBA1 (a single chunk)
-    steps.push(Step::BulkOut(cbw(
-        t!(),
-        34 * 512,
-        true,
-        10,
-        opcode::READ_LBA,
-        0,
-        1,
-        34,
-    )));
-    steps.push(Step::BulkIn(gpt_raw.clone()));
-    steps.push(Step::BulkIn(csw(tag)));
-
-    // idblock: 4 sectors from LBA 0x40
-    steps.push(Step::BulkOut(cbw(
-        t!(),
-        4 * 512,
-        true,
-        10,
-        opcode::READ_LBA,
-        0,
-        0x40,
-        4,
-    )));
-    steps.push(Step::BulkIn(
-        flash[0x40 * 512..0x40 * 512 + 4 * 512].to_vec(),
-    ));
-    steps.push(Step::BulkIn(csw(tag)));
-
-    // flash_detect again (for the report)
-    steps.push(Step::BulkOut(cbw(
-        t!(),
-        11,
-        true,
-        6,
-        opcode::READ_FLASH_INFO,
-        0,
-        0,
-        0,
-    )));
-    steps.push(Step::BulkIn(flash_info_reply(READ_LIMIT)));
-    steps.push(Step::BulkIn(csw(tag)));
-    steps.push(Step::BulkOut(cbw(
-        t!(),
-        5,
-        true,
-        6,
-        opcode::READ_FLASH_ID,
-        0,
-        0,
-        0,
-    )));
-    steps.push(Step::BulkIn(vec![0x2c, 0x64, 0x90, 0xa5, 0x76]));
-    steps.push(Step::BulkIn(csw(tag)));
-
-    // sec (1 sector)
-    steps.push(Step::BulkOut(cbw(
-        t!(),
-        512,
-        true,
-        10,
-        opcode::READ_LBA,
-        0,
-        512,
-        1,
-    )));
-    steps.push(Step::BulkIn(flash[512 * 512..512 * 513].to_vec()));
-    steps.push(Step::BulkIn(csw(tag)));
-    // data (3 sectors)
-    steps.push(Step::BulkOut(cbw(
-        t!(),
-        3 * 512,
-        true,
-        10,
-        opcode::READ_LBA,
-        0,
-        513,
-        3,
-    )));
-    steps.push(Step::BulkIn(flash[513 * 512..516 * 512].to_vec()));
-    steps.push(Step::BulkIn(csw(tag)));
-
-    let transport = MockTransport::new(steps);
-    let mut s = LoaderSession::new(transport, EP_IN, EP_OUT);
-
-    let out = std::env::temp_dir().join(format!("jb-backup-test-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&out);
-    let report = backup(&mut s, &test_config(), &out, &|_| {}, false).expect("backup pipeline");
-    assert_eq!(report.partitions, 2);
-    assert_eq!(report.sectors_total, READ_LIMIT as u64);
-    assert_eq!(report.read_limit_old, Some(0x10000));
-
-    // the directory layout
-    let sec = std::fs::read(out.join("01_sec.img")).unwrap();
-    assert_eq!(sec, &flash[512 * 512..512 * 513]);
-    let data_img = std::fs::read(out.join("02_data.img")).unwrap();
-    assert_eq!(data_img, &flash[513 * 512..516 * 512]);
-    assert!(out.join(".gpt.bin").is_file());
-    // the idblock: 4 sectors at LBA 0x40, outside the GPT partitions
-    let idb = std::fs::read(out.join("idblock.bin")).unwrap();
-    assert_eq!(idb.len(), 4 * 512);
-    assert_eq!(idb, &flash[0x40 * 512..0x40 * 512 + 4 * 512]);
-    let tsv = std::fs::read_to_string(out.join("partition_table.tsv")).unwrap();
-    assert_eq!(tsv, "1\tsec\t512\t1\n2\tdata\t513\t3\n");
-    // the legacy completion markers are gone (v2-only)
-    assert!(!out.join("SHA256SUMS.txt").exists());
-    assert!(!out.join("SUCCESS.txt").exists());
-
-    // the report carries the streamed checksums of every image
-    assert_eq!(report.images.len(), 2);
-    assert!(report.skipped.is_empty());
-    let expected_sum = {
-        use sha2::{Digest, Sha256};
-        let mut h = Sha256::new();
-        h.update(&sec);
-        hex::encode(h.finalize())
-    };
-    let sec_entry = report.images.iter().find(|i| i.partition == "sec").unwrap();
-    assert_eq!(sec_entry.sha256, expected_sum);
-    assert_eq!(sec_entry.size, 512);
-    assert!(sec_entry.complete);
-
-    // the caller publishes the v2 manifest and it verifies
-    let manifest = jb_core::backup_catalog::BackupManifest {
-        format: jb_core::backup_catalog::FORMAT,
-        model: jb_core::model::Model::Capsula,
-        key: "TESTSERIAL".into(),
-        created_utc: "2026-11-10T00:00:00Z".into(),
-        tool_version: "test".into(),
-        status: jb_core::backup_catalog::Status::Complete,
-        notes: vec![],
-        images: report.images.clone(),
-        extras: vec![],
-    };
-    let entry = jb_core::backup_catalog::publish(&out, manifest).unwrap();
-    entry.verify().expect("verify");
-    assert!(entry.image("data").is_some());
-    // and the catalog reads it back
-    let back = jb_core::backup_catalog::read(&out).unwrap();
-    assert!(back.verify().is_ok());
-
-    // the GPT module parses the saved dump the same way
-    let parsed = gpt::Gpt::parse(&std::fs::read(out.join(".gpt.bin")).unwrap()).unwrap();
-    assert_eq!(parsed.entries.len(), 2);
-
-    let _ = std::fs::remove_dir_all(&out);
-    let _ = std::io::stdout().flush();
-}
-
-#[test]
-fn backup_fails_on_cc_mask() {
-    // usbplug with an unpatched limit: the GUARD_LBA guard reads 0xCC.
-    let mut steps = Vec::new();
-    let mut tag = 0x5a5a0000u32;
-    macro_rules! t {
-        () => {{
-            tag += 1;
-            tag
-        }};
-    }
-    steps.push(Step::BulkOut(cbw(
-        t!(),
-        11,
-        true,
-        6,
-        opcode::READ_FLASH_INFO,
-        0,
-        0,
-        0,
-    )));
-    steps.push(Step::BulkIn(flash_info_reply(READ_LIMIT)));
-    steps.push(Step::BulkIn(csw(tag)));
-    steps.push(Step::BulkOut(cbw(
-        t!(),
-        5,
-        true,
-        6,
-        opcode::READ_FLASH_ID,
-        0,
-        0,
-        0,
-    )));
-    steps.push(Step::BulkIn(vec![1, 2, 3, 4, 5]));
-    steps.push(Step::BulkIn(csw(tag)));
-    // the old limit already equals total -> no patch
-    steps.push(Step::BulkOut(cbw(
-        t!(),
-        0,
-        true,
-        10,
-        opcode::READ_SDRAM,
-        0,
-        LIMIT_ADDR,
-        4,
-    )));
-    steps.push(Step::BulkIn(READ_LIMIT.to_le_bytes().to_vec()));
-    steps.push(Step::BulkIn(csw(tag)));
-    // the guard: the mask
-    steps.push(Step::BulkOut(cbw(
-        t!(),
-        512,
-        true,
-        10,
-        opcode::READ_LBA,
-        0,
-        GUARD_LBA,
-        1,
-    )));
-    steps.push(Step::BulkIn(vec![0xcc; 512]));
-    steps.push(Step::BulkIn(csw(tag)));
-
-    let transport = MockTransport::new(steps);
-    let mut s = LoaderSession::new(transport, EP_IN, EP_OUT);
-    let out = std::env::temp_dir().join(format!("jb-cc-test-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&out);
-    let err =
-        backup(&mut s, &test_config(), &out, &|_| {}, false).expect_err("the mask must be caught");
-    assert!(err.to_string().contains("0xCC"), "{err}");
-    let _ = std::fs::remove_dir_all(&out);
-}
-
-/// The partition write is chunked with progress events per chunk (the
-/// progress bar must move during a long userdata flash).
-#[test]
-fn write_partition_is_chunked_with_progress() {
-    use jb_core::progress::Progress;
-    use jb_rockchip::flash::write_partition_padded;
-    use jb_rockchip::gpt::{Gpt, GptEntry};
-
+fn write_partition_pads_the_tail_and_reports_each_chunk() {
     let total = CHUNK_SECTORS as u64 + 3;
-    let gpt = Gpt {
-        entries: vec![GptEntry {
-            idx: 1,
-            name: "user".into(),
-            first_lba: 512,
-            last_lba: 512 + total - 1,
-            sectors: total,
-        }],
-        first_usable_lba: 34,
-        last_usable_lba: 1_000_000,
-        entries_end_lba: 6,
-    };
+    let gpt = Gpt::parse(&synth_gpt(&[("user", 512, total)])).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let img = dir.path().join("user.img");
+    fs::write(&img, b"payload!!").unwrap();
 
-    // an image smaller than the partition -> zero-padded to psize
-    let dir = std::env::temp_dir().join(format!("jb-flash-test-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let img = dir.join("user.img");
-    std::fs::write(&img, b"payload!!").unwrap();
-    let mut data = vec![0u8; total as usize * 512];
-    data[..9].copy_from_slice(b"payload!!");
+    let mut first = vec![0; CHUNK_BYTES];
+    first[..9].copy_from_slice(b"payload!!");
+    let mut usb = Script::default();
+    usb.transfer(opcode::WRITE_LBA, 512, first);
+    usb.transfer(opcode::WRITE_LBA, 512 + CHUNK_SECTORS, vec![0; 3 * 512]);
 
-    let mut steps = Vec::new();
-    let mut tag = 0x5a5a0000u32;
-    // chunk 1: CHUNK_SECTORS sectors from LBA 512
-    tag += 1;
-    steps.push(Step::BulkOut(cbw(
-        tag,
-        CHUNK_SECTORS * 512,
-        false,
-        10,
-        opcode::WRITE_LBA,
-        0,
-        512,
-        CHUNK_SECTORS as u16,
-    )));
-    steps.push(Step::BulkOut(data[..CHUNK_SECTORS as usize * 512].to_vec()));
-    steps.push(Step::BulkIn(csw(tag)));
-    // chunk 2: the remaining 3 sectors
-    tag += 1;
-    steps.push(Step::BulkOut(cbw(
-        tag,
-        3 * 512,
-        false,
-        10,
-        opcode::WRITE_LBA,
-        0,
-        512 + CHUNK_SECTORS,
-        3,
-    )));
-    steps.push(Step::BulkOut(data[CHUNK_SECTORS as usize * 512..].to_vec()));
-    steps.push(Step::BulkIn(csw(tag)));
-
-    let transport = MockTransport::new(steps);
-    let mut s = LoaderSession::new(transport, EP_IN, EP_OUT);
-
-    let events = std::cell::RefCell::new(Vec::new());
-    let progress = |ev: Progress| events.borrow_mut().push(ev);
-    write_partition_padded(&mut s, &gpt, "user", &img, &progress).expect("write");
-
-    let evs = events.into_inner();
-    assert!(matches!(
-        evs.first(),
-        Some(Progress::PartitionStart { sectors, .. }) if *sectors == total
-    ));
-    let mut prog = evs.iter().filter_map(|e| match e {
-        Progress::PartitionProgress { done, .. } => Some(*done),
-        _ => None,
-    });
-    assert_eq!(prog.next(), Some(CHUNK_SECTORS as u64));
-    assert_eq!(prog.next(), Some(total));
-    assert!(matches!(evs.last(), Some(Progress::PartitionDone { .. })));
-
-    let _ = std::fs::remove_dir_all(&dir);
+    let events = RefCell::new(Vec::new());
+    write_partition_padded(&mut usb.session(), &gpt, "user", &img, &|ev| {
+        events.borrow_mut().push(ev)
+    })
+    .unwrap();
+    assert!(matches!(events.into_inner().as_slice(), [
+        Progress::PartitionStart { sectors, .. },
+        Progress::PartitionProgress { done: first, .. },
+        Progress::PartitionProgress { done, .. },
+        Progress::PartitionDone { .. },
+    ] if *sectors == total && *first == CHUNK_SECTORS as u64 && *done == total));
 }
 
-/// Stock loader (the degraded flow): no RAM patch, no guard — the dump
-/// runs anyway. The capture cuts at boot_a: everything from it up
-/// (INCLUDING boot_a itself, fully below the read mask) and everything
-/// reaching past GUARD_LBA (fully above the mask, or straddling it
-/// like boot_b) is NOT dumped — the names land in the report's
-/// `skipped`, only the partitions before boot_a are imaged, and the
-/// run warns about the partial backup.
 #[test]
-fn backup_on_stock_loader_skips_from_boot_a() {
-    use jb_core::progress::Progress;
+fn invalid_images_are_rejected_before_usb_writes() {
+    let mut usb = Script::default().session(); // a transfer would fail with a USB error
+    let dir = tempfile::tempdir().unwrap();
+    let image = dir.path().join("large.img");
+    fs::write(&image, [0; 513]).unwrap();
+    let gpt = Gpt::parse(&synth_gpt(&[("user", 512, 1)])).unwrap();
+    for result in [
+        write_partition_padded(&mut usb, &gpt, "user", &image, &|_| {}),
+        write_lba_image(&mut usb, 1, "gpt", &[0; 513], &|_| {}),
+        write_lba_image(&mut usb, u32::MAX, "idblock", &[0; 1024], &|_| {}),
+    ] {
+        assert!(
+            matches!(result, Err(rockusb::Error::Loader(_))),
+            "{result:?}"
+        );
+    }
+}
 
-    const GUARD: u64 = GUARD_LBA as u64;
-    let entries = [
-        ("low", 512, 514),                  // fully below the cut — dumped
-        ("boot_a", 1024, 2047),             // below the mask, AT the cut
-        ("straddle", GUARD - 2, GUARD + 1), // crosses GUARD like boot_b
-        ("high", GUARD + 16, GUARD + 17),   // fully above the mask
-    ];
-    let gpt_raw = build_gpt_entries(&entries);
-
-    // real flash content below the mask, 0xCC above it
-    let real = |lba: u64| -> Vec<u8> { (0..512).map(|i| (lba as usize * 7 + i) as u8).collect() };
-    let low_reply = [real(512), real(513), real(514)].concat();
-
-    let mut steps = Vec::new();
-    let mut tag = 0x5a5a0000u32;
-    macro_rules! t {
-        () => {{
-            tag += 1;
-            tag
-        }};
+#[test]
+fn restore_only_writes_the_verified_image() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = dir.path().join("user.img");
+    fs::write(&image, [0x11; 512]).unwrap();
+    let item = RestoreItem {
+        partition: "user".into(),
+        sha256: file_sha256(&image).unwrap(),
+        image,
+        size: 512,
+    };
+    let gpt = Gpt::parse(&synth_gpt(&[("user", 512, 1)])).unwrap();
+    let mut script = Script::default();
+    script.transfer(opcode::WRITE_LBA, 512, vec![0x11; 512]);
+    let mut usb = script.session();
+    for size in [512, 256] {
+        fs::write(&item.image, vec![0x22; size]).unwrap();
+        let err = write_restore_item(&mut usb, &gpt, &item, &|_| {}).unwrap_err();
+        assert!(matches!(err, rockusb::Error::Loader(_)), "{err}");
     }
 
-    // GPT: 34 sectors from LBA1
-    steps.push(Step::BulkOut(cbw(
-        t!(),
-        34 * 512,
-        true,
-        10,
-        opcode::READ_LBA,
-        0,
-        1,
-        34,
-    )));
-    steps.push(Step::BulkIn(gpt_raw.clone()));
-    steps.push(Step::BulkIn(csw(tag)));
-
-    // idblock: 4 sectors from LBA 0x40 (below the mask — real content)
-    steps.push(Step::BulkOut(cbw(
-        t!(),
-        4 * 512,
-        true,
-        10,
-        opcode::READ_LBA,
-        0,
-        0x40,
-        4,
-    )));
-    steps.push(Step::BulkIn(
-        [real(0x40), real(0x41), real(0x42), real(0x43)].concat(),
-    ));
-    steps.push(Step::BulkIn(csw(tag)));
-
-    // flash_detect (for the report)
-    steps.push(Step::BulkOut(cbw(
-        t!(),
-        11,
-        true,
-        6,
-        opcode::READ_FLASH_INFO,
-        0,
-        0,
-        0,
-    )));
-    steps.push(Step::BulkIn(flash_info_reply(READ_LIMIT)));
-    steps.push(Step::BulkIn(csw(tag)));
-    steps.push(Step::BulkOut(cbw(
-        t!(),
-        5,
-        true,
-        6,
-        opcode::READ_FLASH_ID,
-        0,
-        0,
-        0,
-    )));
-    steps.push(Step::BulkIn(vec![0x2c, 0x64, 0x90, 0xa5, 0x76]));
-    steps.push(Step::BulkIn(csw(tag)));
-
-    // low (3 sectors) — the only partition reaching the dump
-    steps.push(Step::BulkOut(cbw(
-        t!(),
-        3 * 512,
-        true,
-        10,
-        opcode::READ_LBA,
-        0,
-        512,
-        3,
-    )));
-    steps.push(Step::BulkIn(low_reply.clone()));
-    steps.push(Step::BulkIn(csw(tag)));
-
-    let transport = MockTransport::new(steps);
-    let mut s = LoaderSession::new(transport, EP_IN, EP_OUT);
-
-    let events = std::cell::RefCell::new(Vec::new());
-    let progress = |ev: Progress| events.borrow_mut().push(ev);
-    let out = std::env::temp_dir().join(format!("jb-stock-test-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&out);
-    let report = backup(&mut s, &test_config(), &out, &progress, true).expect("stock backup");
-    assert_eq!(report.partitions, 4);
-    assert_eq!(report.read_limit_old, None);
-
-    // only the partition before boot_a is dumped; boot_a itself (fully
-    // below the read mask!) and the masked ones are skipped whole — no
-    // waste files
-    assert_eq!(std::fs::read(out.join("01_low.img")).unwrap(), low_reply);
-    assert!(!out.join("02_boot_a.img").exists());
-    assert!(!out.join("03_straddle.img").exists());
-    assert!(!out.join("04_high.img").exists());
-    // the idblock is below the mask — real content even on the stock
-    // loader
-    assert_eq!(
-        std::fs::read(out.join("idblock.bin")).unwrap(),
-        [real(0x40), real(0x41), real(0x42), real(0x43)].concat()
-    );
-    // the report names the skipped partitions; what was dumped is
-    // intact (the caller seals that into a partial v2 manifest)
-    assert_eq!(
-        report.skipped,
-        vec![
-            "boot_a".to_string(),
-            "straddle".to_string(),
-            "high".to_string()
-        ]
-    );
-    assert_eq!(report.images.len(), 1);
-    let img = report.images.iter().find(|i| i.partition == "low").unwrap();
-    assert!(img.complete);
-    assert_eq!(img.size, 3 * 512);
-
-    // each masked skip got its mask step; boot_a got the cut reason;
-    // the run ends with the partial-backup warning naming all three
-    let evs = events.into_inner();
-    let step_msgs: Vec<&str> = evs
-        .iter()
-        .filter_map(|e| match e {
-            Progress::Step(m) => Some(m.as_str()),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(
-        step_msgs
-            .iter()
-            .filter(|m| m.contains("выше маски чтения"))
-            .count(),
-        2
-    );
-    assert_eq!(
-        step_msgs
-            .iter()
-            .filter(|m| m.contains("от boot_a") && m.contains("пропускаю"))
-            .count(),
-        1
-    );
-    assert!(step_msgs.iter().any(|m| m.contains("частичный")
-        && m.contains("boot_a")
-        && m.contains("straddle")
-        && m.contains("high")));
-
-    let _ = std::fs::remove_dir_all(&out);
+    // Neither failed attempt should have consumed the first USB command.
+    fs::write(&item.image, [0x11; 512]).unwrap();
+    write_restore_item(&mut usb, &gpt, &item, &|_| {}).unwrap();
 }

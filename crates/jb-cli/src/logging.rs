@@ -7,7 +7,7 @@
 //! RUST_LOG (info by default).
 
 use crate::progress;
-use crate::util::ts_ms;
+use jb_core::format::ts_ms;
 use log::{Log, Metadata, Record};
 use std::io::Write;
 

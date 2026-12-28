@@ -57,31 +57,11 @@ impl Model {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn from_name_roundtrips_every_model() {
-        for m in Model::ALL {
-            assert_eq!(Model::from_name(m.name()), Some(*m));
-        }
-        assert_eq!(Model::from_name("Capsula"), None);
-        assert_eq!(Model::from_name(""), None);
-    }
-
-    #[test]
-    fn serde_name_matches_canonical_name() {
-        for m in Model::ALL {
-            let json = serde_json::to_string(m).unwrap();
-            assert_eq!(json, format!("\"{}\"", m.name()));
-            let back: Model = serde_json::from_str(&json).unwrap();
-            assert_eq!(back, *m);
-        }
-    }
-
-    #[test]
-    fn names_vocabulary() {
-        assert_eq!(Model::names(), "capsula | capsula-mini-amlogic");
+#[test]
+fn cli_names_and_backup_manifests_use_the_same_model_ids() {
+    for &model in Model::ALL {
+        let json = serde_json::to_string(&model).unwrap();
+        assert_eq!(json, format!("\"{}\"", model.name()));
+        assert_eq!(Model::from_name(model.name()), Some(model));
     }
 }

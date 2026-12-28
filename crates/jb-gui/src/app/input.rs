@@ -1,10 +1,11 @@
 //! Keyboard focus and Iced controls share action guards. A stale
 //! click cannot make a second request or bypass a confirmation.
 
-use super::{App, BackupSnapshot, Busy, Confirm, Screen};
+use super::{App, Busy, Confirm, Screen};
 use iced::keyboard::{Key, Modifiers, key::Named};
 use iced::widget::text_editor;
 use jb_core::model::Model;
+use jb_core::scenario::BackupState;
 use jb_core::session::{Command, Decision, Session};
 
 #[derive(Debug, Clone)]
@@ -62,10 +63,10 @@ impl App {
         match focus {
             Focus::TakeBackup => matches!(
                 self.backup,
-                BackupSnapshot::None | BackupSnapshot::Incomplete { .. }
+                Some(BackupState::None | BackupState::Incomplete { .. })
             ),
             // Only published backups can be restored or deleted.
-            Focus::Restore | Focus::DeleteBackup => self.backup.dir().is_some(),
+            Focus::Restore | Focus::DeleteBackup => self.backup_dir().is_some(),
             Focus::SetAdbd | Focus::SetFormat | Focus::SetNoBackup | Focus::Flash => true,
             _ => false,
         }
@@ -174,17 +175,16 @@ impl App {
             Focus::Restore => self.start(Busy::Restore, Command::Restore),
             Focus::Flash => {
                 if let Err(reason) = self.session().check_firmware() {
-                    self.show_firmware_alert(reason);
+                    self.show_prompt(Confirm::Firmware(reason));
                     return;
                 }
                 self.start(Busy::Jailbreak, Command::Jailbreak(self.settings));
             }
             Focus::DeleteBackup => {
-                if let Some(dir) = self.backup.dir() {
-                    self.confirm = Some(Confirm::DeleteBackup {
+                if let Some(dir) = self.backup_dir() {
+                    self.show_prompt(Confirm::DeleteBackup {
                         dir: dir.to_owned(),
                     });
-                    self.focus = Focus::ModalCancel;
                 }
             }
             Focus::ModalCancel => self.answer(Decision::Abort),
@@ -193,12 +193,9 @@ impl App {
     }
 
     pub(super) fn wait_for_device(&mut self) {
-        self.session = Some(Session::spawn(
-            vec![(self.for_model)(self.selected_model)],
-            None,
-        ));
+        self.session = Some(Session::spawn((self.for_model)(self.selected_model), None));
         self.identity = None;
-        self.backup = BackupSnapshot::Unknown;
+        self.backup = None;
         self.screen = Screen::Waiting;
         self.focus = Focus::BackToModels;
         self.hints = vec![crate::hint_text(self.selected_model)];
@@ -234,10 +231,13 @@ impl App {
         }
         self.error = None;
         self.notice = None;
-        match std::fs::remove_dir_all(&dir) {
+        let Some(identity) = &self.identity else {
+            return;
+        };
+        match jb_core::backup_catalog::delete(&dir, identity.model, &identity.key) {
             Ok(()) => {
                 self.session().forget_firmware();
-                self.backup = BackupSnapshot::None;
+                self.backup = Some(BackupState::None);
                 self.notice = Some(format!("Бэкап удалён. {}", dir.display()));
                 self.focus = Focus::TakeBackup;
             }

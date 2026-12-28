@@ -12,7 +12,7 @@
 //! the device streams into a pipe nobody drains), so the run stops
 //! there on purpose — power-cycle the board afterwards to recover.
 //!
-//!   cargo run -p jb-core --example readsize --release
+//!   cargo run -p jb-rockchip --example readsize --release
 
 use jb_core::config::Config;
 use jb_rockchip::backup::patch_read_limit;
@@ -24,7 +24,7 @@ fn main() -> anyhow::Result<()> {
     let mut bus = UsbBus;
     let up = match bring_up(
         &mut bus,
-        &config,
+        config,
         &loader,
         None,
         jb_rockchip::session::Goal::UsbPlug,
@@ -48,7 +48,7 @@ fn main() -> anyhow::Result<()> {
         info.sector_total / 2 / 1024,
         info.block_size
     );
-    patch_read_limit(&mut s, &config, &|_| {})?;
+    patch_read_limit(&mut s, config, &|_| {})?;
 
     let lba = 0x2000u32; // inside the first partitions, below the stock limit
     for sectors in [1u32, 64, 512, 1024, 2048, 3072, 4096, 6144, 8192, 16384] {

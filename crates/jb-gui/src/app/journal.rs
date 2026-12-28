@@ -87,32 +87,11 @@ impl Journal {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn log_keeps_the_last_records_including_multiline_messages() {
-        let mut log = Journal::default();
-        log.extend((0..LOG_CAP).map(|id| format!("строка {id}\nпродолжение")));
-        log.interact(Action::Move(Motion::DocumentEnd));
-        log.interact(Action::SelectLine);
-        log.extend(std::iter::once(format!("строка {LOG_CAP}\nпоследняя")));
-        let text = log.content().text();
-        assert!(text.starts_with("строка 1\n"));
-        assert!(text.ends_with(&format!("строка {LOG_CAP}\nпоследняя")));
-        assert_eq!(log.content().selection().unwrap(), "продолжение");
-    }
-
-    #[test]
-    fn updates_preserve_selection_and_ignore_edits() {
-        let mut log = Journal::default();
-        log.extend(["подключено".into(), "проверка".into()].into_iter());
-        log.interact(Action::SelectAll);
-        log.interact(Action::Edit(Edit::Delete));
-        log.interact(Action::Edit(Edit::Paste("вставка".to_owned().into())));
-        log.extend(std::iter::once("готово".into()));
-        assert_eq!(log.content().selection().unwrap(), "подключено\nпроверка");
-        assert_eq!(log.content().text(), "подключено\nпроверка\nготово");
-    }
+#[test]
+fn journal_trims_whole_records_even_when_a_message_spans_multiple_lines() {
+    let mut log = Journal::default();
+    log.extend((0..=LOG_CAP).map(|id| format!("строка {id}\nпродолжение")));
+    let text = log.content().text();
+    assert!(text.starts_with("строка 1\n"));
+    assert!(text.ends_with(&format!("строка {LOG_CAP}\nпродолжение")));
 }

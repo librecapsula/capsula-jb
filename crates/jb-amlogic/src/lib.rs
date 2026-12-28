@@ -21,3 +21,6 @@ pub mod env;
 pub mod firmware;
 pub mod platform;
 pub mod write;
+
+#[cfg(test)]
+mod test_support;

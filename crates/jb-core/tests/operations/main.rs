@@ -1,0 +1,186 @@
+//! Exercise the public workflow contracts without USB or a user interface.
+
+mod catalog;
+mod scenario;
+mod session;
+
+use anyhow::{Context, Result};
+use jb_core::backend::{Backend, ConnectError};
+use jb_core::backup_catalog;
+use jb_core::firmware::{self, BootSlot, FirmwareInfo};
+use jb_core::model::Model;
+use jb_core::overlay::OverlayFile;
+use jb_core::progress::ProgressFn;
+use jb_core::scenario::{BackupState, Platform, Prepared, RestoreItem, RestoreSet};
+use jb_core::session::Identity;
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+#[derive(Debug, PartialEq)]
+enum Call {
+    Backup,
+    SkipBackup,
+    Report,
+    CheckFirmware,
+    Measure,
+    Confirm,
+    Build { base: Option<PathBuf>, adbd: bool },
+    Write,
+    SelectImages,
+    Restore(Vec<String>),
+    Reboot,
+    WaitForAdb,
+}
+
+/// The same recorder works with synchronous scenarios and the session worker.
+#[derive(Clone, Default)]
+struct Trace(Arc<Mutex<Vec<Call>>>);
+
+impl Trace {
+    fn push(&self, call: Call) {
+        self.0.lock().unwrap().push(call);
+    }
+
+    fn take(&self) -> Vec<Call> {
+        std::mem::take(&mut *self.0.lock().unwrap())
+    }
+}
+
+#[derive(Default)]
+struct Device {
+    trace: Trace,
+    absent: bool,
+    connection_errors: VecDeque<ConnectError>,
+    // Optional on-disk capture and the devinfo to publish on first backup.
+    capture: Option<(PathBuf, &'static str)>,
+    base: Option<PathBuf>,
+    restore: Option<RestoreSet>,
+}
+
+const SERIAL: &str = "TESTSERIAL";
+
+impl Backend for Device {
+    fn name(&self) -> &'static str {
+        "test"
+    }
+
+    fn present(&self) -> Result<bool> {
+        Ok(!self.absent)
+    }
+
+    fn connect(&mut self, _: Option<Duration>, _: ProgressFn) -> Result<Identity, ConnectError> {
+        if let Some(error) = self.connection_errors.pop_front() {
+            return Err(error);
+        }
+        Ok(Identity {
+            model: Model::Capsula,
+            key: SERIAL.into(),
+            firstgen: false,
+            caveats: vec![],
+        })
+    }
+
+    fn firmware_reader(&self) -> firmware::Reader {
+        // The entire synthetic system image is the devinfo payload.
+        |entry| FirmwareInfo::from_backup(entry, BootSlot::A, |data| Ok(data.to_vec()))
+    }
+}
+
+impl Platform for Device {
+    fn ensure_backup(&mut self, no_backup: bool, _: ProgressFn) -> Result<Prepared> {
+        self.trace.push(if no_backup {
+            Call::SkipBackup
+        } else {
+            Call::Backup
+        });
+        let mut dumped = false;
+        let mut dir = None;
+        if !no_backup && let Some((path, version)) = &self.capture {
+            if backup_catalog::read(path).is_none() {
+                catalog::publish_system(path, version);
+                dumped = true;
+            }
+            dir = Some(path.clone());
+        }
+        Ok(Prepared {
+            base: if no_backup { None } else { self.base.clone() },
+            dumped,
+            dir,
+            complete: !no_backup,
+        })
+    }
+
+    fn backup_state(&self) -> BackupState {
+        self.capture
+            .as_ref()
+            .and_then(|(path, _)| backup_catalog::read(path))
+            .map_or(BackupState::None, BackupState::from)
+    }
+
+    fn data_size(&mut self, _: ProgressFn) -> Result<u64> {
+        self.trace.push(Call::Measure);
+        Ok(4096)
+    }
+
+    fn data_partition(&self) -> &'static str {
+        "data"
+    }
+
+    fn describe_write(&self, fresh: bool, _: bool) -> String {
+        if fresh { "fresh" } else { "patch" }.into()
+    }
+
+    fn describe_restore(&self) -> String {
+        "restore".into()
+    }
+
+    fn build_data_image(
+        &self,
+        base: Option<&Path>,
+        _: &Path,
+        size: u64,
+        files: &[OverlayFile],
+        _: ProgressFn,
+    ) -> Result<()> {
+        assert_eq!(size, 4096);
+        self.trace.push(Call::Build {
+            base: base.map(Path::to_owned),
+            adbd: files.iter().any(|f| f.path.ends_with("/usr/bin/adbd")),
+        });
+        Ok(())
+    }
+
+    fn write_data_image(&mut self, _: &Path, _: ProgressFn) -> Result<()> {
+        self.trace.push(Call::Write);
+        Ok(())
+    }
+
+    fn restore_set(&mut self) -> Result<RestoreSet> {
+        self.trace.push(Call::SelectImages);
+        self.restore.take().context("missing capture")
+    }
+
+    fn write_restore(&mut self, items: &[RestoreItem], _: ProgressFn) -> Result<()> {
+        self.trace.push(Call::Restore(
+            items.iter().map(|item| item.partition.clone()).collect(),
+        ));
+        Ok(())
+    }
+
+    fn finish(&mut self, _: ProgressFn) -> Result<()> {
+        self.trace.push(Call::Reboot);
+        Ok(())
+    }
+
+    fn wait_for_adb(&self, stable: Duration) -> Result<()> {
+        assert_eq!(stable, Duration::from_secs(10));
+        self.trace.push(Call::WaitForAdb);
+        Ok(())
+    }
+
+    fn report_backup(&self, _: &Prepared) {
+        self.trace.push(Call::Report);
+    }
+}

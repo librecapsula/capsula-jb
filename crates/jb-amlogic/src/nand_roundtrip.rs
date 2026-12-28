@@ -1,7 +1,9 @@
 //! Exercise the real transport commands and disk formats against a physical
 //! NAND array. The reference placement below is independent of good_runs.
 use super::*;
+use crate::test_support::{mini_dtb, test_env};
 use amlogic::{Error, Result as UsbResult, req};
+use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -125,9 +127,9 @@ impl Transport for Gadget {
         let mut f = self.flash.borrow_mut();
         match cmd.as_slice() {
             ["mw.b", _, byte, len] => self.ram = vec![number(byte) as u8; number(len)],
-            ["env", "export", "-t", _] => self.ram = tests::test_env(ID),
+            ["env", "export", "-t", _] => self.ram = test_env(ID),
             ["imgread", "dtb", _, _] => {
-                self.ram = tests::mini_dtb();
+                self.ram = mini_dtb();
                 self.ram.resize(65536, 0);
             }
             ["store", "size", name, _] => {
@@ -244,7 +246,7 @@ fn backup_modify_fresh_and_restore() -> Result<()> {
         ack: false,
     };
     let mut s = AmlogicSession::new(gadget(), 0x81, 2);
-    let env = tests::test_env(ID);
+    let env = test_env(ID);
     let live = live_layout_once_with(&env, &mut s).map_err(|e| match e {
         PreflightError::Fatal(e) | PreflightError::Window(e) => e,
     })?;
@@ -262,7 +264,7 @@ fn backup_modify_fresh_and_restore() -> Result<()> {
         Pass::Done(_)
     ));
     let entry = jb_core::backup_catalog::read(&dir).unwrap();
-    let (plan, items, skipped) = RestorePlan::prepare(entry, ID)?;
+    let (plan, RestoreSet { items, skipped }) = RestorePlan::prepare(entry, ID)?;
     assert!(skipped.is_empty());
     assert_eq!(items.len(), 8);
     assert_eq!(items.last().unwrap().partition, "bootloader");
@@ -287,7 +289,11 @@ fn backup_modify_fresh_and_restore() -> Result<()> {
         let out = tmp.path().join(name);
         let app = Amlogic::new();
         app.build_data_image(input, &out, data.logical_size.into(), &files, &|_| {})?;
-        let image = read_checked(&out, data, &hex::encode(app.built_digest.take().unwrap()))?;
+        let image = read_verified(
+            &out,
+            data.logical_size.into(),
+            &hex::encode(app.built_digest.take().unwrap()),
+        )?;
         flash.borrow_mut().disconnect = Some(data.off as usize + 64 * P);
         let before = flash.borrow().erases;
         let mut retries = 0;

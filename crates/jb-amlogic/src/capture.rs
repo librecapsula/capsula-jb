@@ -39,7 +39,7 @@
 use amlogic::bbt::{self, BadBlockTable};
 use amlogic::{AmlogicSession, Transport, fdt, nand};
 use anyhow::{Context, bail, ensure};
-use jb_core::backup_store::{BackupStore, CaptureDirectory, file_sha256, safe_capture_name};
+use jb_core::backup_store::{CaptureDirectory, file_sha256, image_name, safe_capture_name};
 use jb_core::progress::{Progress, ProgressFn};
 use jb_core::scenario::BackupState;
 use serde::{Deserialize, Serialize};
@@ -63,7 +63,7 @@ pub fn image_file(partition: &str) -> String {
         .position(|(n, _, _)| *n == partition)
         .unwrap_or_else(|| panic!("неизвестный раздел {partition}")) as u32
         + 1;
-    BackupStore::image_name(idx, partition)
+    image_name(idx, partition)
 }
 
 /// The human-readable partition table in the rockchip GPT tsv shape:
@@ -317,16 +317,6 @@ pub(crate) fn checked_layout(
     Ok(maps.remove(0))
 }
 
-#[cfg(test)]
-pub(crate) fn resolve_device_layout(
-    blob: &[u8],
-    bbt: &BadBlockTable,
-) -> anyhow::Result<Vec<bbt::ResolvedPartition>> {
-    let nominal = layout_from_dtb(blob, PLATFORM_TPL_START, nand::NAND_SIZE)?;
-    ensure_platform(&nominal)?;
-    Ok(bbt.resolve_partitions(&nominal, nand::NAND_SIZE)?)
-}
-
 impl Layout {
     fn to_records(&self) -> Vec<PartitionRecord> {
         self.partitions
@@ -501,15 +491,7 @@ pub(crate) fn peek_backup_state(parent: &Path, deviceid: &str) -> BackupState {
     if check_catalog(&m, &entry).is_err() {
         return BackupState::None;
     }
-    if m.status == Status::Complete {
-        BackupState::Verified { dir }
-    } else {
-        let mut why = entry.manifest.notes;
-        if why.is_empty() {
-            why.push("захват снят с оговорками".into());
-        }
-        BackupState::Unusable { dir, why }
-    }
+    BackupState::from(entry)
 }
 
 /// The v2 role of a non-partition capture file.
@@ -783,6 +765,14 @@ pub fn capture_pass<T: Transport>(
     dir_path: &Path,
     progress: ProgressFn,
 ) -> anyhow::Result<Pass> {
+    run_pass(session, dir_path, progress)
+}
+
+fn run_pass(
+    session: &mut impl Device,
+    dir_path: &Path,
+    progress: ProgressFn,
+) -> anyhow::Result<Pass> {
     let dir = CaptureDirectory::open(dir_path)?;
     let mut m: Manifest = serde_json::from_slice(&std::fs::read(dir_path.join("manifest.json"))?)
         .context("манифест захвата не читается")?;
@@ -794,8 +784,7 @@ pub fn capture_pass<T: Transport>(
         m.status == Status::Running,
         "захват уже завершён, продолжать нечего"
     );
-    let outcome = drive(session, &dir, &mut m, progress);
-    match outcome {
+    match drive(session, &dir, &mut m, progress) {
         Ok(()) => {
             m.status = if m.files.iter().any(|f| f.actual != f.expected) {
                 Status::Warnings
@@ -1747,44 +1736,13 @@ fn save_manifest(dir: &CaptureDirectory, m: &Manifest) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use amlogic::bbt::{BBT_RSV_LEN, BLOCK_COUNT, BLOCK_FACTORY_BAD};
-    use std::cell::RefCell;
-    use std::path::Path;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use crate::test_support::{
+        bbt_raw_with, dtb_with_fip_size, env_bytes, mini_dtb, store_size, test_env,
+    };
+    use amlogic::bbt::BLOCK_FACTORY_BAD;
+    use tempfile::tempdir;
 
-    static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
-
-    fn tmpdir(tag: &str) -> PathBuf {
-        let n = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
-        let d = std::env::temp_dir().join(format!(
-            "jb-amlogic-capture-{tag}-{}-{n}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        d
-    }
-
-    fn env_bytes(text: &str) -> Vec<u8> {
-        let mut data = vec![0u8; amlogic::ENV_SIZE];
-        data[..text.len()].copy_from_slice(text.as_bytes());
-        data
-    }
-
-    fn test_env(id: &str) -> Vec<u8> {
-        env_bytes(&format!("bootcmd=run storeboot\ndeviceid={id}\n"))
-    }
-
-    fn bbt_raw_with(entries: &[(u32, u8)]) -> Vec<u8> {
-        let mut table = vec![0u8; BLOCK_COUNT];
-        for &(peb, status) in entries {
-            table[peb as usize] = status;
-        }
-        let mut raw = vec![0xFFu8; BBT_RSV_LEN as usize];
-        raw[..BLOCK_COUNT].copy_from_slice(&table);
-        raw
-    }
-
+    const ID: &str = "0306629AC6F0EF55";
     const SIX_BAD: &[(u32, u8)] = &[
         (290, BLOCK_FACTORY_BAD),
         (1373, BLOCK_FACTORY_BAD),
@@ -1794,97 +1752,9 @@ mod tests {
         (1912, BLOCK_FACTORY_BAD),
     ];
 
-    /// FDT builder for the real Mini map and the small synthetic DTBs.
-    struct MiniBuilder {
-        strings: Vec<u8>,
-        st: Vec<u8>,
-    }
-    impl MiniBuilder {
-        fn new() -> Self {
-            MiniBuilder {
-                strings: vec![],
-                st: vec![],
-            }
-        }
-        fn u32(&mut self, v: u32) {
-            self.st.extend_from_slice(&v.to_be_bytes());
-        }
-        fn stroff(&mut self, s: &str) -> u32 {
-            let off = self.strings.len() as u32;
-            self.strings.extend_from_slice(s.as_bytes());
-            self.strings.push(0);
-            off
-        }
-        fn prop(&mut self, name: &str, value: &[u8]) {
-            let off = self.stroff(name);
-            self.u32(3);
-            self.u32(value.len() as u32);
-            self.u32(off);
-            self.st.extend_from_slice(value);
-            while !self.st.len().is_multiple_of(4) {
-                self.st.push(0);
-            }
-        }
-        fn begin(&mut self, name: &str) {
-            self.u32(1);
-            self.st.extend_from_slice(name.as_bytes());
-            self.st.push(0);
-            while !self.st.len().is_multiple_of(4) {
-                self.st.push(0);
-            }
-        }
-        fn end(&mut self) {
-            self.u32(2);
-        }
-        fn build(mut self) -> Vec<u8> {
-            self.u32(9);
-            let header = 40usize;
-            let struct_off = header + 16;
-            let total = struct_off + self.st.len() + self.strings.len();
-            let mut b = vec![0u8; total];
-            let put =
-                |b: &mut Vec<u8>, n: usize, v: u32| b[n..n + 4].copy_from_slice(&v.to_be_bytes());
-            put(&mut b, 0, 0xd00d_feed);
-            put(&mut b, 4, total as u32);
-            put(&mut b, 8, struct_off as u32);
-            put(&mut b, 12, (struct_off + self.st.len()) as u32);
-            put(&mut b, 16, header as u32);
-            put(&mut b, 20, 17);
-            put(&mut b, 24, 16);
-            put(&mut b, 32, self.strings.len() as u32);
-            put(&mut b, 36, self.st.len() as u32);
-            b[struct_off..struct_off + self.st.len()].copy_from_slice(&self.st);
-            b[struct_off + self.st.len()..].copy_from_slice(&self.strings);
-            b
-        }
-    }
-
-    fn mini_dtb() -> Vec<u8> {
-        let sizes: [u32; 7] = [
-            0, 0x20_0000, 0x100_0000, 0x100_0000, 0x400_0000, 0x400_0000, 0,
-        ];
-        let mut b = MiniBuilder::new();
-        b.begin("");
-        b.prop("compatible", b"amlogic,meson-axg");
-        b.begin("nand-controller@7800");
-        b.prop("compatible", b"amlogic,aml_mtd_nand");
-        b.prop("fip_size", &FIP_SIZE.to_be_bytes());
-        b.begin("nand_partition");
-        for (name, size) in NORMAL_PARTITIONS.iter().zip(sizes) {
-            b.begin(name);
-            b.prop("size", &size.to_be_bytes());
-            b.end();
-        }
-        b.end();
-        b.end();
-        b.end();
-        b.build()
-    }
-
     struct Fake {
-        calls: RefCell<Vec<String>>,
+        calls: Vec<String>,
         bbt_raw: Vec<u8>,
-        blob: Vec<u8>,
         fail: bool,
         environment: Option<Vec<u8>>,
         /// Maximum bytes returned by one read call (simulates a window
@@ -1893,53 +1763,39 @@ mod tests {
         size_override: Option<(String, usize)>,
     }
     impl Fake {
-        fn new(bbt_raw: Vec<u8>) -> Self {
+        fn mini() -> Self {
             Fake {
-                calls: RefCell::new(Vec::new()),
-                bbt_raw,
-                blob: mini_dtb(),
+                calls: Vec::new(),
+                bbt_raw: bbt_raw_with(SIX_BAD),
                 fail: false,
                 environment: None,
                 chunk: usize::MAX,
                 size_override: None,
             }
         }
-        fn resolved(&self) -> Vec<bbt::ResolvedPartition> {
-            let bbt = BadBlockTable::parse_rsv(&self.bbt_raw).unwrap();
-            resolve_device_layout(&self.blob, &bbt).unwrap()
-        }
     }
     impl Device for Fake {
         fn partition_size(&mut self, name: &str, max_physical: u32) -> anyhow::Result<usize> {
-            self.calls
-                .borrow_mut()
-                .push(format!("size:{name}:{max_physical:#x}"));
+            self.calls.push(format!("size:{name}:{max_physical:#x}"));
             if let Some((n, v)) = &self.size_override
                 && n == name
             {
                 return Ok(*v);
             }
-            let resolved = self.resolved();
-            let p = resolved
-                .iter()
-                .find(|p| p.name == name)
-                .with_context(|| format!("unknown partition {name}"))?;
-            Ok(p.logical_size as usize)
+            // Six factory-bad blocks reduce the last partition by six PEBs.
+            Ok(store_size(name, 81_002_496))
         }
         fn env(&mut self) -> anyhow::Result<Vec<u8>> {
-            self.calls.borrow_mut().push("env".into());
-            Ok(self
-                .environment
-                .clone()
-                .unwrap_or_else(|| test_env("0306629AC6F0EF55")))
+            self.calls.push("env".into());
+            Ok(self.environment.clone().unwrap_or_else(|| test_env(ID)))
         }
         fn bbt(&mut self) -> anyhow::Result<Vec<u8>> {
-            self.calls.borrow_mut().push("bbt".into());
+            self.calls.push("bbt".into());
             Ok(self.bbt_raw.clone())
         }
         fn dtb(&mut self, slot: &str) -> anyhow::Result<Vec<u8>> {
-            self.calls.borrow_mut().push(format!("dtb:{slot}"));
-            Ok(self.blob.clone())
+            self.calls.push(format!("dtb:{slot}"));
+            Ok(mini_dtb())
         }
         #[allow(clippy::too_many_arguments)]
         fn read_partition(
@@ -1952,176 +1808,112 @@ mod tests {
             out: &mut dyn Write,
             _: &dyn Fn(usize),
         ) -> anyhow::Result<usize> {
-            self.calls.borrow_mut().push(format!(
+            self.calls.push(format!(
                 "part:{part_off:#x}:{part_phys_len:#x}:{logical_start:#x}:{logical_len:#x}"
             ));
             anyhow::ensure!(!self.fail, "device rejected the command: failed:");
             let n = (logical_len as usize).min(self.chunk);
-            write_zeros(out, n)?;
+            use std::io::Read;
+            std::io::copy(&mut std::io::repeat(0).take(n as u64), out)?;
             Ok(n)
         }
     }
 
-    fn write_zeros(out: &mut dyn Write, mut n: usize) -> anyhow::Result<()> {
-        let buf = [0u8; 64 * 1024];
-        while n > 0 {
-            let k = n.min(buf.len());
-            out.write_all(&buf[..k])?;
-            n -= k;
-        }
-        Ok(())
-    }
-
-    fn run_pass(dev: &mut impl Device, dir_path: &Path) -> anyhow::Result<Pass> {
-        let dir = CaptureDirectory::open(dir_path)?;
-        let mut m: Manifest =
-            serde_json::from_slice(&std::fs::read(dir_path.join("manifest.json"))?)?;
-        ensure!(m.status == Status::Running, "захват уже завершён");
-        match drive(dev, &dir, &mut m, &|_| {}) {
-            Ok(()) => {
-                m.status = if m.files.iter().any(|f| f.actual != f.expected) {
-                    Status::Warnings
-                } else {
-                    Status::Complete
-                };
-                validate(dir_path, &m)?;
-                let sums = m
-                    .files
-                    .iter()
-                    .map(|f| format!("{}  {}\n", f.sha256, f.name))
-                    .collect::<String>();
-                dir.write_file("SHA256SUMS.txt", sums.as_bytes())?;
-                save_manifest(&dir, &m)?;
-                Ok(Pass::Done(BackupReport {
-                    path: dir.path().into(),
-                    status: m.status,
-                }))
-            }
-            Err(DriveError::Window(reason)) => {
-                save_manifest(&dir, &m)?;
-                Ok(Pass::Interrupted(reason))
-            }
-            Err(DriveError::Fatal(error)) => {
-                m.status = Status::Failed;
-                m.error = Some(format!("{error:#}"));
-                save_manifest(&dir, &m)?;
-                Err(error)
-            }
-        }
+    fn start(parent: &Path) -> PathBuf {
+        let OpenedCapture::Run(dir) = open_or_start(parent, &test_env(ID)).unwrap() else {
+            panic!("new capture expected");
+        };
+        dir
     }
 
     #[test]
     fn incomplete_capture_resumes_or_preserves_failed_attempt_before_retry() {
-        let root = tempfile::tempdir().unwrap();
-        let parent = root.path();
-        let id = "0306629AC6F0EF55";
-        let env = test_env(id);
-        let OpenedCapture::Run(dir) = open_or_start(parent, &env).unwrap() else {
-            panic!("new capture expected");
-        };
-        let mut dev = Fake::new(bbt_raw_with(SIX_BAD));
+        let parent = tempdir().unwrap();
+        let env = test_env(ID);
+        let dir = start(parent.path());
+        let mut dev = Fake::mini();
         dev.chunk = 4096;
         assert!(matches!(
-            run_pass(&mut dev, &dir).unwrap(),
+            run_pass(&mut dev, &dir, &|_| {}).unwrap(),
             Pass::Interrupted(_)
         ));
         assert!(matches!(
-            peek_backup_state(parent, id),
+            peek_backup_state(parent.path(), ID),
             BackupState::Incomplete { resumable: true }
         ));
         let partial = format!("{}.partial", image_file("bootloader"));
-        assert!(matches!(open_or_start(parent, &env).unwrap(), OpenedCapture::Run(p) if p == dir));
+        assert!(
+            matches!(open_or_start(parent.path(), &env).unwrap(), OpenedCapture::Run(p) if p == dir)
+        );
         assert_eq!(std::fs::metadata(dir.join(&partial)).unwrap().len(), 4096);
 
         dev.fail = true;
-        let err = run_pass(&mut dev, &dir).unwrap_err();
+        let err = run_pass(&mut dev, &dir, &|_| {}).unwrap_err();
         assert!(
             err.to_string().contains("bootloader: чтение прервано"),
             "{err:#}"
         );
         assert!(matches!(
-            peek_backup_state(parent, id),
+            peek_backup_state(parent.path(), ID),
             BackupState::Incomplete { resumable: false }
         ));
         assert!(!dir.join("backup.json").exists());
         assert!(verify(&dir).is_err());
         let failed = std::fs::read(dir.join("manifest.json")).unwrap();
-        assert!(matches!(open_or_start(parent, &env).unwrap(), OpenedCapture::Run(p) if p == dir));
+        assert!(
+            matches!(open_or_start(parent.path(), &env).unwrap(), OpenedCapture::Run(p) if p == dir)
+        );
         assert!(!dir.join(&partial).exists());
         assert_eq!(
-            peek_status(parent, id),
+            peek_status(parent.path(), ID),
             Some((dir.clone(), Status::Running))
         );
-        let saved = std::fs::read_dir(parent)
+        let saved = std::fs::read_dir(parent.path())
             .unwrap()
             .map(|e| e.unwrap().path())
             .find(|p| p != &dir)
             .unwrap()
-            .join(id);
+            .join(ID);
         assert_eq!(std::fs::read(saved.join("manifest.json")).unwrap(), failed);
         assert_eq!(std::fs::metadata(saved.join(partial)).unwrap().len(), 4096);
     }
 
     #[test]
     fn incomplete_capture_never_moves_a_conflicting_published_backup() {
-        let root = tempfile::tempdir().unwrap();
-        let parent = root.path();
-        let id = "0306629AC6F0EF55";
-        let env = test_env(id);
-        let OpenedCapture::Run(dir) = open_or_start(parent, &env).unwrap() else {
-            panic!("new capture expected");
-        };
-        let mut dev = Fake::new(bbt_raw_with(SIX_BAD));
+        let parent = tempdir().unwrap();
+        let env = test_env(ID);
+        let dir = start(parent.path());
+        let mut dev = Fake::mini();
         dev.fail = true;
-        run_pass(&mut dev, &dir).unwrap_err();
+        run_pass(&mut dev, &dir, &|_| {}).unwrap_err();
         std::fs::write(dir.join("backup.json"), b"reserved").unwrap();
-        assert!(open_or_start(parent, &env).is_err());
+        assert!(open_or_start(parent.path(), &env).is_err());
         assert_eq!(std::fs::read(dir.join("backup.json")).unwrap(), b"reserved");
-        assert_eq!(peek_status(parent, id), Some((dir, Status::Failed)));
+        assert_eq!(peek_status(parent.path(), ID), Some((dir, Status::Failed)));
     }
 
     #[test]
     fn schema3_capture_with_bad_blocks_verifies_with_shifted_layout() {
-        let parent = tmpdir("full");
-        let env_raw = test_env("0306629AC6F0EF55");
-        let dir = match open_or_start(&parent, &env_raw).unwrap() {
-            OpenedCapture::Run(p) => p,
-            OpenedCapture::Done(_) => panic!("новый каталог не Run"),
-        };
-        let mut dev = Fake::new(bbt_raw_with(SIX_BAD));
-        let report = match run_pass(&mut dev, &dir).unwrap() {
+        let parent = tempdir().unwrap();
+        let dir = start(parent.path());
+        let mut dev = Fake::mini();
+        let report = match run_pass(&mut dev, &dir, &|_| {}).unwrap() {
             Pass::Done(r) => r,
             Pass::Interrupted(r) => panic!("захват прервался: {r}"),
         };
         assert_eq!(report.status, Status::Complete);
-        let m: Manifest =
-            serde_json::from_slice(&std::fs::read(dir.join("manifest.json")).unwrap()).unwrap();
+        let m = peek_manifest(&dir).unwrap();
         assert_eq!(m.schema, 3);
-        let rec = |name: &str| m.layout.iter().find(|r| r.name == name).unwrap();
-        assert_eq!(
-            (rec("boot_b").off, rec("boot_b").physical_size),
-            (0x0220_0000, 0x0102_0000)
-        );
-        assert_eq!(
-            (rec("system_a").off, rec("system_a").physical_size),
-            (0x0322_0000, 0x0400_0000)
-        );
-        assert_eq!(
-            (rec("system_b").off, rec("system_b").physical_size),
-            (0x0722_0000, 0x0402_0000)
-        );
-        assert_eq!(
-            (rec("data").off, rec("data").physical_size),
-            (0x0b24_0000, 0x04dc_0000)
-        );
+        // The v3 manifest stores physical geometry separately from image bytes.
+        let data = m.layout.iter().find(|r| r.name == "data").unwrap();
+        assert_eq!((data.off, data.physical_size), (0x0b24_0000, 0x04dc_0000));
         let data_file = m.files.iter().find(|f| f.name == "08_data.img").unwrap();
         assert_eq!(data_file.expected, 81_002_496);
         assert_eq!(data_file.actual, 81_002_496);
         assert_eq!(data_file.physical_size, Some(0x04dc_0000));
         assert!(m.files.iter().all(|f| f.actual == f.expected));
-        let calls = dev.calls.borrow().clone();
-        assert!(calls.contains(&"bbt".to_string()));
-        assert!(calls.iter().any(|c| c == "dtb:boot_a"));
+        let calls = &dev.calls;
+        assert_eq!(&calls[..3], ["env", "bbt", "dtb:boot_a"]);
         // Every normal partition's store size was checked against BBT.
         for name in NORMAL_PARTITIONS {
             assert!(
@@ -2134,11 +1926,9 @@ mod tests {
         // verify re-derives the physical layout/BBT and checks all sums.
         let verified = verify(&report.path).unwrap();
         assert_eq!(verified.status, Status::Complete);
-        let id = device_id(&env_raw).unwrap();
-        assert!(matches!(peek_backup_state(&parent, &id), BackupState::None));
-        let mut entry = publish_v2_after_verify(&dir, &m).unwrap().unwrap();
+        let mut entry = jb_core::backup_catalog::read(&dir).expect("capture must publish v2");
         assert!(
-            matches!(peek_backup_state(&parent, &id), BackupState::Verified { dir: p } if p == dir)
+            matches!(peek_backup_state(parent.path(), ID), BackupState::Complete { dir: p } if p == dir)
         );
         check_catalog(&m, &entry).unwrap();
         let image = entry.manifest.images.pop().unwrap();
@@ -2149,13 +1939,12 @@ mod tests {
         entry.manifest.images[0].complete = true;
         entry.manifest.key = "other".into();
         assert!(check_catalog(&m, &entry).is_err());
-        std::fs::remove_dir_all(&parent).unwrap();
     }
 
     #[test]
     fn schema3_resume_truncates_partial_pages_before_reading() {
-        let parent = tmpdir("trunc");
-        let dir = CaptureDirectory::create(&parent, "trunc").unwrap();
+        let parent = tempdir().unwrap();
+        let dir = CaptureDirectory::create(parent.path(), "trunc").unwrap();
         let mut m = fresh_manifest();
         // main (non-raw): 2500 bytes -> truncate to one 2048-byte page,
         // then read the remaining two pages from off+2048.
@@ -2172,7 +1961,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let mut dev = Fake::new(bbt_raw_with(&[]));
+        let mut dev = Fake::mini();
         let off = 0x30_0000;
         capture_item(
             &mut dev,
@@ -2191,7 +1980,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            *dev.calls.borrow(),
+            dev.calls,
             vec![format!(
                 "part:{off:#x}:{:#x}:{:#x}:{:#x}",
                 bbt::PEB_SIZE,
@@ -2203,8 +1992,6 @@ mod tests {
         assert_eq!(data.len(), 3 * nand::PAGE_SIZE as usize);
         assert!(data[..nand::PAGE_SIZE as usize].iter().all(|&b| b == 0xAA));
         assert!(data[nand::PAGE_SIZE as usize..].iter().all(|&b| b == 0));
-
-        std::fs::remove_dir_all(&parent).unwrap();
     }
 
     #[test]
@@ -2219,7 +2006,7 @@ mod tests {
             record(&dir, &mut m, base, 4096, None).unwrap();
             let path = dir.path().join(&m.files[0].name);
             std::fs::write(&path, vec![2; changed]).unwrap();
-            let mut dev = Fake::new(bbt_raw_with(&[]));
+            let mut dev = Fake::mini();
             let res = capture_item(
                 &mut dev,
                 &dir,
@@ -2236,7 +2023,7 @@ mod tests {
                 },
             );
             assert!(matches!(res, Err(DriveError::Fatal(_))));
-            assert!(dev.calls.borrow().is_empty());
+            assert!(dev.calls.is_empty());
         }
     }
 
@@ -2272,46 +2059,28 @@ mod tests {
 
     #[test]
     fn schema3_store_size_mismatch_is_fatal_and_never_retried_as_window() {
-        let parent = tmpdir("mismatch");
-        let env_raw = test_env("0306629AC6F0EF55");
-        let dir = match open_or_start(&parent, &env_raw).unwrap() {
-            OpenedCapture::Run(p) => p,
-            OpenedCapture::Done(_) => panic!("новый каталог не Run"),
-        };
-        let mut dev = Fake::new(bbt_raw_with(SIX_BAD));
-        let tpl = dev
-            .resolved()
-            .into_iter()
-            .find(|p| p.name == "tpl")
-            .unwrap();
-        dev.size_override = Some((
-            "tpl".into(),
-            tpl.logical_size as usize - nand::PAGE_SIZE as usize,
-        ));
-        let err = run_pass(&mut dev, &dir).expect_err("mismatch must be fatal");
+        let parent = tempdir().unwrap();
+        let dir = start(parent.path());
+        let mut dev = Fake::mini();
+        dev.size_override = Some(("tpl".into(), 0x80_0000 - nand::PAGE_SIZE as usize));
+        let err = run_pass(&mut dev, &dir, &|_| {}).expect_err("mismatch must be fatal");
         assert!(err.to_string().contains("store size"), "{err}");
         assert!(err.to_string().contains("tpl"), "{err}");
-        let m: Manifest =
-            serde_json::from_slice(&std::fs::read(dir.join("manifest.json")).unwrap()).unwrap();
+        let m = peek_manifest(&dir).unwrap();
         assert_eq!(m.status, Status::Failed);
-        let calls = dev.calls.borrow().clone();
+        let calls = &dev.calls;
         assert!(calls.iter().any(|c| c.starts_with("size:tpl:")));
         assert!(!calls.iter().any(|c| c.starts_with("size:misc:")));
-        std::fs::remove_dir_all(&parent).unwrap();
     }
 
     #[test]
     fn schema3_bbt_change_across_reconnect_is_fatal() {
-        let parent = tmpdir("bbtchange");
-        let env_raw = test_env("0306629AC6F0EF55");
-        let dir = match open_or_start(&parent, &env_raw).unwrap() {
-            OpenedCapture::Run(p) => p,
-            OpenedCapture::Done(_) => panic!("новый каталог не Run"),
-        };
+        let parent = tempdir().unwrap();
+        let dir = start(parent.path());
         // First window: stop after 1024 bytes of bootloader.
-        let mut dev = Fake::new(bbt_raw_with(SIX_BAD));
+        let mut dev = Fake::mini();
         dev.chunk = 1024;
-        match run_pass(&mut dev, &dir).unwrap() {
+        match run_pass(&mut dev, &dir, &|_| {}).unwrap() {
             Pass::Interrupted(_) => {}
             Pass::Done(_) => panic!("короткое чтение не прервало проход"),
         }
@@ -2320,52 +2089,42 @@ mod tests {
         // Second window: the BBT changed (a new factory bad block).
         let mut changed = SIX_BAD.to_vec();
         changed.push((400, BLOCK_FACTORY_BAD));
-        let mut dev = Fake::new(bbt_raw_with(&changed));
-        let err = run_pass(&mut dev, &dir).expect_err("changed BBT must be fatal");
+        let mut dev = Fake::mini();
+        dev.bbt_raw = bbt_raw_with(&changed);
+        let err = run_pass(&mut dev, &dir, &|_| {}).expect_err("changed BBT must be fatal");
         assert!(err.to_string().contains("BBT изменился"), "{err}");
-        assert_eq!(
-            *dev.calls.borrow(),
-            vec!["env".to_string(), "bbt".to_string()]
-        );
-        let m: Manifest =
-            serde_json::from_slice(&std::fs::read(dir.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(dev.calls, ["env", "bbt"]);
+        let m = peek_manifest(&dir).unwrap();
         assert_eq!(m.status, Status::Failed);
-        std::fs::remove_dir_all(&parent).unwrap();
     }
 
     #[test]
     fn schema3_reconnect_with_another_deviceid_is_fatal() {
-        let parent = tmpdir("devchange");
-        let env_raw = test_env("0306629AC6F0EF55");
-        let dir = match open_or_start(&parent, &env_raw).unwrap() {
-            OpenedCapture::Run(p) => p,
-            OpenedCapture::Done(_) => panic!("новый каталог не Run"),
-        };
-        let mut dev = Fake::new(bbt_raw_with(SIX_BAD));
+        let parent = tempdir().unwrap();
+        let dir = start(parent.path());
+        let mut dev = Fake::mini();
         dev.chunk = 1024;
-        match run_pass(&mut dev, &dir).unwrap() {
+        match run_pass(&mut dev, &dir, &|_| {}).unwrap() {
             Pass::Interrupted(_) => {}
             Pass::Done(_) => panic!("короткое чтение не прервало проход"),
         }
-        let mut dev = Fake::new(bbt_raw_with(SIX_BAD));
+        let mut dev = Fake::mini();
         dev.environment = Some(test_env("FFFFFFFFFFFFFFFF"));
-        let err = run_pass(&mut dev, &dir).expect_err("another board must be fatal");
+        let err = run_pass(&mut dev, &dir, &|_| {}).expect_err("another board must be fatal");
         assert!(err.to_string().contains("другая колонка"), "{err}");
-        assert_eq!(*dev.calls.borrow(), vec!["env".to_string()]);
-        let m: Manifest =
-            serde_json::from_slice(&std::fs::read(dir.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(dev.calls, ["env"]);
+        let m = peek_manifest(&dir).unwrap();
         assert_eq!(m.status, Status::Failed);
-        std::fs::remove_dir_all(&parent).unwrap();
     }
 
     #[test]
     fn empty_partial_without_manifest_record_resumes_without_create_new_failure() {
-        let parent = tmpdir("emptypartial");
-        let dir = CaptureDirectory::create(&parent, "emptypartial").unwrap();
+        let parent = tempdir().unwrap();
+        let dir = CaptureDirectory::create(parent.path(), "emptypartial").unwrap();
         let mut m = fresh_manifest();
         // Simulate a crash after create_file(".partial") and before record().
         dir.create_file("reserved-empty.bin.partial").unwrap();
-        let mut dev = Fake::new(bbt_raw_with(&[]));
+        let mut dev = Fake::mini();
         let off = 0x30_0000;
         capture_item(
             &mut dev,
@@ -2384,7 +2143,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            *dev.calls.borrow(),
+            dev.calls,
             vec![format!(
                 "part:{off:#x}:{:#x}:0x0:{:#x}",
                 bbt::PEB_SIZE,
@@ -2393,7 +2152,6 @@ mod tests {
         );
         let data = std::fs::read(dir.path().join("reserved-empty.bin")).unwrap();
         assert_eq!(data.len(), nand::PAGE_SIZE as usize);
-        std::fs::remove_dir_all(&parent).unwrap();
     }
 
     fn add_file(
@@ -2520,8 +2278,8 @@ mod tests {
 
     #[test]
     fn legacy_schema2_with_bad_blocks_is_rejected_with_a_clear_message() {
-        let parent = tmpdir("legacybad");
-        let (dir, _) = legacy_capture(&parent, SIX_BAD, "AABBCCDDEEFF0011", false);
+        let parent = tempdir().unwrap();
+        let (dir, _) = legacy_capture(parent.path(), SIX_BAD, "AABBCCDDEEFF0011", false);
         let err = verify(&dir).expect_err("legacy bad-block capture must not verify");
         let msg = err.to_string();
         assert!(msg.contains("схемы 2"), "{msg}");
@@ -2529,24 +2287,26 @@ mod tests {
         assert!(msg.contains("Переместите каталог"), "{msg}");
         // publish_v2 must verify manifest.json and never publish it.
         assert!(publish_v2(&dir).is_err());
-        std::fs::remove_dir_all(&parent).unwrap();
     }
 
     #[test]
     fn legacy_schema2_short_images_are_rejected() {
-        let parent = tmpdir("legacyshort");
-        let (dir, _) = legacy_capture(&parent, &[], "AABBCCDDEEFF0011", false);
+        let parent = tempdir().unwrap();
+        let (dir, _) = legacy_capture(parent.path(), &[], "AABBCCDDEEFF0011", false);
         let err = verify(&dir).expect_err("short schema-2 images must not verify");
         assert!(err.to_string().contains("неожиданный размер"), "{err}");
-        std::fs::remove_dir_all(&parent).unwrap();
     }
 
     #[test]
     fn legacy_schema2_without_bad_blocks_verifies_and_publishes_v2() {
-        let parent = tmpdir("legacyok");
+        let parent = tempdir().unwrap();
         let id = "AABBCCDDEEFF0011";
-        let (dir, env_raw) = legacy_capture(&parent, &[], id, true);
-        let opened = open_or_start(&parent, &env_raw).unwrap();
+        let (dir, env_raw) = legacy_capture(parent.path(), &[], id, true);
+        assert!(matches!(
+            peek_backup_state(parent.path(), id),
+            BackupState::None
+        ));
+        let opened = open_or_start(parent.path(), &env_raw).unwrap();
         let OpenedCapture::Done(report) = opened else {
             panic!("legacy clean capture must be Done");
         };
@@ -2556,19 +2316,17 @@ mod tests {
         // corrupting a recorded file must make it fail.
         std::fs::write(dir.join("env.txt"), b"corrupted").unwrap();
         assert!(publish_v2(&dir).is_err());
-        std::fs::remove_dir_all(&parent).unwrap();
     }
 
     #[test]
     fn open_or_start_done_rejects_a_renamed_foreign_capture() {
-        let parent = tmpdir("legacyforeign");
+        let parent = tempdir().unwrap();
         let id = "AABBCCDDEEFF0011";
-        let (dir, env_raw) = legacy_capture(&parent, &[], id, false);
+        let (dir, env_raw) = legacy_capture(parent.path(), &[], id, false);
         // Same directory key (id), but stored environment is another board.
         std::fs::write(dir.join("env-export.bin"), test_env("FFFFFFFFFFFFFFFF")).unwrap();
-        let err = open_or_start(&parent, &env_raw).unwrap_err();
+        let err = open_or_start(parent.path(), &env_raw).unwrap_err();
         assert!(err.to_string().contains("принадлежит колонке"), "{err}");
-        std::fs::remove_dir_all(&parent).unwrap();
     }
 
     /// The layout from the real platform's DTB: cumulative offsets,
@@ -2583,15 +2341,10 @@ mod tests {
         assert_eq!(partitions[1], ("tpl".into(), 0x80_0000, TPL_SIZE));
         assert_eq!(partitions[7], ("data".into(), 0xb20_0000, 0x4e0_0000));
         assert_eq!(partitions[7].1 + partitions[7].2, nand::NAND_SIZE);
-        let resolved = resolve_device_layout(&blob, &BadBlockTable::empty()).unwrap();
-        assert_eq!(resolved.len(), 8);
-        assert_eq!(resolved[0].off, 0);
-        assert_eq!(resolved[0].logical_size, FIP_SIZE);
-        // the platform gate rejects someone else's DTB
-        let mut wrong = blob.clone();
-        let n = wrong.len() - 1;
-        wrong[n] ^= 0xff;
-        assert!(resolve_device_layout(&wrong, &BadBlockTable::empty()).is_err());
+        // A well-formed DTB with different partition sizes must fail the platform gate.
+        let wrong = dtb_with_fip_size(FIP_SIZE / 2);
+        let partitions = layout_from_dtb(&wrong, PLATFORM_TPL_START, nand::NAND_SIZE).unwrap();
+        assert!(ensure_platform(&partitions).is_err());
     }
 
     #[test]
@@ -2619,46 +2372,34 @@ mod tests {
             device_id(&env_bytes("bootcmd=x\n")).is_err(),
             "нет deviceid"
         );
-        assert!(device_id(&test_env("short")).is_err(), "слишком короткий");
+        assert!(device_id(&test_env("ABCDE")).is_err(), "слишком короткий");
         assert!(device_id(&test_env("0394A722CE66891!")).is_err(), "не hex");
         assert!(
             device_id(&test_env(&"A".repeat(33))).is_err(),
             "слишком длинный"
         );
         assert!(
-            device_id(&env_bytes("garbage without nul")).is_err(),
+            device_id(&env_bytes("garbage")).is_err(),
             "некорректное окружение"
         );
     }
 
     #[test]
     fn open_or_start_refuses_foreign_running_and_failed_directories() {
-        let parent = tmpdir("openstart");
-        let env_raw = test_env("0394A722CE668914");
-        let dir = match open_or_start(&parent, &env_raw).unwrap() {
-            OpenedCapture::Run(p) => p,
-            OpenedCapture::Done(_) => panic!("новый каталог не Done"),
-        };
+        let parent = tempdir().unwrap();
+        let env_raw = test_env(ID);
+        let dir = start(parent.path());
         // a directory with someone else's environment is refused when
         // resumed
         let other = test_env("FFFFFFFFFFFFFFFF");
-        let mp = dir.join("manifest.json");
-        let mut m: Manifest = serde_json::from_slice(&std::fs::read(&mp).unwrap()).unwrap();
-        m.schema = 3;
-        std::fs::write(&mp, serde_json::to_vec_pretty(&m).unwrap()).unwrap();
-        std::fs::write(
-            dir.join("env-export.bin"),
-            env_bytes("deviceid=FFFFFFFFFFFFFFFF\n"),
-        )
-        .unwrap();
-        assert!(
-            open_or_start(&parent, &other).is_err() || open_or_start(&parent, &env_raw).is_err()
-        );
-        // A failed attempt belonging to another device must not be moved.
-        m.status = Status::Failed;
-        m.error = Some("test".into());
-        std::fs::write(&mp, serde_json::to_vec_pretty(&m).unwrap()).unwrap();
-        assert!(open_or_start(&parent, &env_raw).is_err());
-        std::fs::remove_dir_all(&parent).unwrap();
+        std::fs::write(dir.join("env-export.bin"), &other).unwrap();
+        let mut m = peek_manifest(&dir).unwrap();
+        for status in [Status::Running, Status::Failed] {
+            m.status = status;
+            std::fs::write(dir.join("manifest.json"), serde_json::to_vec(&m).unwrap()).unwrap();
+            let err = open_or_start(parent.path(), &env_raw).unwrap_err();
+            assert!(err.to_string().contains("принадлежит колонке"), "{err}");
+            assert_eq!(std::fs::read(dir.join("env-export.bin")).unwrap(), other);
+        }
     }
 }

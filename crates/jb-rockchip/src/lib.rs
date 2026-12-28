@@ -4,10 +4,9 @@
 //! and [`jb_core::scenario::Platform`] implementations that drive the
 //! shared scenario skeleton over this hardware.
 //!
-//! First-generation columns (their locked BootROM rejects our loader)
-//! and `--no-backup` runs work over the stock loader; on first
-//! generation the dump is NOT intact (0xCC above the 32 MiB read mask)
-//! and userdata is always built from scratch.
+//! Speakers that cannot launch our RAM loader use the stock loader
+//! after explicit consent. Their dump is partial (0xCC above the
+//! 32 MiB read mask) and userdata is always built from scratch.
 
 pub mod backup;
 pub mod firmware;

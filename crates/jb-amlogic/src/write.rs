@@ -124,8 +124,7 @@ pub fn write_data_pass<T: Transport>(
                 return Err(e.into());
             }
             log::warn!("amlogic: nand erase {off:#x}+{erase_len:#x} не дожился (окно?): {e}");
-            st.need_erase = true;
-            st.written = 0;
+            *st = WriteState::fresh();
             return Ok(false);
         }
         st.need_erase = false;
@@ -161,8 +160,7 @@ pub fn write_data_pass<T: Transport>(
                 return Err(e.into());
             }
             log::warn!("amlogic: identify не дожился (окно?): {e}");
-            st.need_erase = true;
-            st.written = 0;
+            *st = WriteState::fresh();
             return Ok(false);
         }
         image.seek(SeekFrom::Start(start as u64))?;
@@ -178,8 +176,7 @@ pub fn write_data_pass<T: Transport>(
             );
             // the chunk's flash state is undefined — the retry erases
             // the whole partition and starts over
-            st.need_erase = true;
-            st.written = 0;
+            *st = WriteState::fresh();
             return Ok(false);
         }
         st.written = start + len;
@@ -249,10 +246,6 @@ mod tests {
     use amlogic::req;
     use amlogic::{MockTransport, Step};
 
-    fn empty_bbt() -> BadBlockTable {
-        BadBlockTable::empty()
-    }
-
     fn command(text: &str) -> Vec<u8> {
         let mut payload = vec![0; 64];
         payload[..text.len()].copy_from_slice(text.as_bytes());
@@ -293,8 +286,10 @@ mod tests {
         Step::ControlIn(req::IDENTIFY_HOST, 0, 0, vec![0, 7, 0, 16])
     }
 
-    fn chunk_steps(image: &[u8], off: u32, total: usize) -> Vec<Step> {
+    fn run_steps(payload: &[u8], phys_off: u32, final_status: &[u8]) -> Vec<Step> {
+        let total = payload.len();
         let mut steps = vec![
+            identify_step(),
             Step::ControlOut(
                 req::TPL_CMD,
                 0,
@@ -303,13 +298,12 @@ mod tests {
             ),
             Step::ControlIn(req::TPL_STAT, 0, 0, ok_64()),
         ];
-        for seq in 0..(total / amlogic::MEDIA_CHUNK) {
-            let part = &image[seq * amlogic::MEDIA_CHUNK..(seq + 1) * amlogic::MEDIA_CHUNK];
+        for (seq, part) in payload.chunks(amlogic::MEDIA_CHUNK).enumerate() {
             steps.push(Step::ControlOut(
                 req::WRITE_MEDIA,
                 1,
                 0xffff,
-                media_head(amlogic::MEDIA_CHUNK, seq as u32, amlogic::add_sum(part)),
+                media_head(part.len(), seq as u32, amlogic::add_sum(part)),
             ));
             steps.push(Step::BulkOut(part.to_vec()));
             steps.push(Step::BulkIn(b"OK!!\0".to_vec()));
@@ -325,9 +319,11 @@ mod tests {
             req::BULKCMD,
             0,
             2,
-            command(&format!("echo; nand write 0x1080000 {off:#x} {total:#x}")),
+            command(&format!(
+                "echo; nand write 0x1080000 {phys_off:#x} {total:#x}"
+            )),
         ));
-        steps.push(Step::BulkIn(ok_512()));
+        steps.push(Step::BulkIn(final_status.to_vec()));
         steps
     }
 
@@ -397,38 +393,11 @@ mod tests {
             ERASE_LEN,
             TOTAL,
             &mut WriteState::fresh(),
-            &empty_bbt(),
+            &BadBlockTable::empty(),
             &|_| {},
         )
         .unwrap_err();
         assert!(err.to_string().contains("BBT"));
-        assert_eq!(s.transport().pos, s.transport().steps.len());
-    }
-
-    /// Полный проход: erase всего физического диапазона + keepalive +
-    /// кусок (TPL arm + media-пакеты + get_status + nand write).
-    #[test]
-    fn write_data_pass_completes_a_range() {
-        let image = vec![0x5au8; TOTAL];
-        let mut steps = erase_step();
-        steps.push(identify_step());
-        steps.extend(chunk_steps(&image, OFF, TOTAL));
-        let mut s = AmlogicSession::new(MockTransport::new(steps), 0x81, 0x02);
-        let mut src = std::io::Cursor::new(image);
-        let mut st = WriteState::fresh();
-        let done = write_data_pass(
-            &mut s,
-            &mut src,
-            OFF,
-            ERASE_LEN,
-            TOTAL,
-            &mut st,
-            &empty_bbt(),
-            &|_| {},
-        )
-        .unwrap();
-        assert!(done);
-        assert_eq!((st.written, st.need_erase), (TOTAL, false));
         assert_eq!(s.transport().pos, s.transport().steps.len());
     }
 
@@ -450,7 +419,7 @@ mod tests {
         ));
         steps.push(Step::ControlIn(req::TPL_STAT, 0, 0, ok_64()));
         let mut s = AmlogicSession::new(MockTransport::new(steps), 0x81, 0x02);
-        let mut src = std::io::Cursor::new(image.clone());
+        let mut src = std::io::Cursor::new(&image);
         let mut st = WriteState::fresh();
         let done = write_data_pass(
             &mut s,
@@ -459,7 +428,7 @@ mod tests {
             ERASE_LEN,
             TOTAL,
             &mut st,
-            &empty_bbt(),
+            &BadBlockTable::empty(),
             &|_| {},
         )
         .unwrap();
@@ -468,10 +437,8 @@ mod tests {
 
         // проход 2: полный erase ещё раз, писать с нуля
         steps = erase_step();
-        steps.push(identify_step());
-        steps.extend(chunk_steps(&image, OFF, TOTAL));
+        steps.extend(run_steps(&image, OFF, &ok_512()));
         let mut s = AmlogicSession::new(MockTransport::new(steps), 0x81, 0x02);
-        let mut src = std::io::Cursor::new(image);
         let done = write_data_pass(
             &mut s,
             &mut src,
@@ -479,12 +446,12 @@ mod tests {
             ERASE_LEN,
             TOTAL,
             &mut st,
-            &empty_bbt(),
+            &BadBlockTable::empty(),
             &|_| {},
         )
         .unwrap();
         assert!(done);
-        assert_eq!(st.written, TOTAL);
+        assert_eq!((st.written, st.need_erase), (TOTAL, false));
         assert_eq!(s.transport().pos, s.transport().steps.len());
     }
 
@@ -502,53 +469,13 @@ mod tests {
             (TOTAL - 2048) as u32,
             TOTAL,
             &mut st,
-            &empty_bbt(),
+            &BadBlockTable::empty(),
             &|_| {},
         )
         .expect_err("short erase range must be rejected");
         assert!(err.to_string().contains("erase-диапазон"), "{err}");
         assert_eq!(s.transport().pos, 0);
     }
-    fn run_steps(payload: &[u8], phys_off: u32, final_status: &[u8]) -> Vec<Step> {
-        let total = payload.len();
-        let mut steps = vec![
-            Step::ControlOut(
-                req::TPL_CMD,
-                0,
-                1,
-                command(&format!("download mem 0x1080000 normal {total:#x}")),
-            ),
-            Step::ControlIn(req::TPL_STAT, 0, 0, ok_64()),
-        ];
-        for (seq, part) in payload.chunks(amlogic::MEDIA_CHUNK).enumerate() {
-            steps.push(Step::ControlOut(
-                req::WRITE_MEDIA,
-                1,
-                0xffff,
-                media_head(part.len(), seq as u32, amlogic::add_sum(part)),
-            ));
-            steps.push(Step::BulkOut(part.to_vec()));
-            steps.push(Step::BulkIn(b"OK!!\0".to_vec()));
-        }
-        steps.push(Step::ControlOut(
-            req::BULKCMD,
-            0,
-            2,
-            command("download get_status"),
-        ));
-        steps.push(Step::BulkIn(ok_512()));
-        steps.push(Step::ControlOut(
-            req::BULKCMD,
-            0,
-            2,
-            command(&format!(
-                "echo; nand write 0x1080000 {phys_off:#x} {total:#x}"
-            )),
-        ));
-        steps.push(Step::BulkIn(final_status.to_vec()));
-        steps
-    }
-
     fn bbt_with(bad: &[u32]) -> BadBlockTable {
         let mut entries = vec![0u8; amlogic::bbt::BLOCK_COUNT];
         for &peb in bad {
@@ -559,7 +486,7 @@ mod tests {
 
     /// Bad blocks inside the partition: every chunk goes to the physical
     /// good-run offset (never to `off + logical_offset`), the full range
-    /// is erased once, and no neighbor PE B is touched.
+    /// is erased once, and no neighbor PEB is touched.
     #[test]
     fn write_data_pass_writes_good_runs_at_physical_offsets() {
         const BASE_PEB: u32 = 1500;
@@ -576,11 +503,10 @@ mod tests {
             (&image[..2 * PEB as usize], base),
             (&image[2 * PEB as usize..], (BASE_PEB + 4) * PEB),
         ] {
-            steps.push(identify_step());
             steps.extend(run_steps(payload, phys_off, b"success\0"));
         }
         let mut s = AmlogicSession::new(MockTransport::new(steps), 0x81, 0x02);
-        let mut src = std::io::Cursor::new(image.clone());
+        let mut src = std::io::Cursor::new(&image);
         let mut st = WriteState::fresh();
         let progress = std::cell::RefCell::new(Vec::new());
         let done = write_data_pass(
@@ -612,9 +538,7 @@ mod tests {
         let bbt = bbt_with(&[BASE_PEB + 1]);
         let image = vec![0x44u8; TOTAL];
         let mut steps = erase_with_bbt(base, erase_len, &[BASE_PEB + 1]);
-        steps.push(identify_step());
         steps.extend(run_steps(&image[..PEB as usize], base, b"success\0"));
-        steps.push(identify_step());
         steps.extend(run_steps(
             &image[PEB as usize..],
             (BASE_PEB + 2) * PEB,

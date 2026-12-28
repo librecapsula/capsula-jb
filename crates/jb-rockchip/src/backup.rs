@@ -43,8 +43,16 @@ pub fn patch_read_limit<T: Transport>(
     config: &Config,
     progress: ProgressFn,
 ) -> rockusb::Result<u32> {
-    let info = s.flash_detect()?;
-    let total = info.sector_total;
+    let total = s.flash_detect()?.sector_total;
+    set_read_limit(s, config, total, progress)
+}
+
+fn set_read_limit<T: Transport>(
+    s: &mut LoaderSession<T>,
+    config: &Config,
+    total: u32,
+    progress: ProgressFn,
+) -> rockusb::Result<u32> {
     if total <= 34 {
         return Err(UsbError::WrongMode(format!(
             "usbplug отдал бредовый размер флеша: {total} секторов"
@@ -112,12 +120,15 @@ pub fn backup<T: Transport>(
     progress: ProgressFn,
     stock_loader: bool,
 ) -> rockusb::Result<BackupReport> {
-    let old_limit = if stock_loader {
+    // The full dump already needs flash geometry for the RAM patch.
+    // Reuse it for the report instead of probing the device twice.
+    let patch = if stock_loader {
         None
     } else {
-        let old = patch_read_limit(s, config, progress)?;
+        let total = s.flash_detect()?.sector_total;
+        let old = set_read_limit(s, config, total, progress)?;
         cc_guard(s, progress)?;
-        Some(old)
+        Some((old, total))
     };
 
     let (gpt, gpt_raw) = read_gpt(s, progress)?;
@@ -130,7 +141,7 @@ pub fn backup<T: Transport>(
     // and the first partition), so the GPT-driven dump never sees it;
     // read it separately. 4 sectors, far below the stock read mask —
     // works on both the usbplug and the stock loader (first
-    // generation). Documentation-grade: nothing flashes it back.
+    // generation). A restore writes it back after the partition images.
     progress(Progress::Step(
         "служебная таблица загрузки (idblock)".into(),
     ));
@@ -144,11 +155,14 @@ pub fn backup<T: Transport>(
     let _ =
         std::fs::remove_file(out_dir.join(format!("{}.tmp", jb_core::backup_catalog::MANIFEST)));
 
-    let info = s.flash_detect()?;
+    let (old_limit, sectors_total) = match patch {
+        Some((old, total)) => (Some(old), total),
+        None => (None, s.flash_detect()?.sector_total),
+    };
     progress(Progress::Step(format!(
         "разделов: {}, флеш: {} секторов",
         gpt.entries.len(),
-        info.sector_total
+        sectors_total
     )));
 
     let mut images: Vec<ImageEntry> = Vec::new();
@@ -160,6 +174,8 @@ pub fn backup<T: Transport>(
         .iter()
         .find(|e| e.name == "boot_a")
         .map(|e| e.first_lba);
+    // Reuse one buffer for all partitions; the final chunk can be short.
+    let mut chunk = vec![0u8; CHUNK_SECTORS as usize * 512];
     for e in &gpt.entries {
         if stock_loader {
             // On the stock loader everything from GUARD_LBA up reads
@@ -167,7 +183,7 @@ pub fn backup<T: Transport>(
             // above it or straddling it, like boot_b) is garbage for
             // the part the mask covers — skip it whole instead of
             // dumping 0xCC waste.
-            let above_mask = e.first_lba + e.sectors > GUARD_LBA as u64;
+            let above_mask = e.last_lba >= GUARD_LBA as u64;
             let past_boot_a = cut_lba.is_some_and(|lba| e.first_lba >= lba);
             if above_mask || past_boot_a {
                 skipped.push(e.name.clone());
@@ -183,7 +199,7 @@ pub fn backup<T: Transport>(
                 continue;
             }
         }
-        let file_name = jb_core::backup_store::BackupStore::image_name(e.idx, &e.name);
+        let file_name = jb_core::backup_store::image_name(e.idx, &e.name);
         let path = out_dir.join(&file_name);
         progress(Progress::PartitionStart {
             name: e.name.clone(),
@@ -191,9 +207,6 @@ pub fn backup<T: Transport>(
         });
         let mut out = std::fs::File::create(&path)?;
         let mut hasher = Sha256::new();
-        // one reusable full-chunk buffer; the last chunk of a partition
-        // is a prefix slice
-        let mut chunk = vec![0u8; CHUNK_SECTORS as usize * 512];
         let mut done: u64 = 0;
         while done < e.sectors {
             let n = (e.sectors - done).min(CHUNK_SECTORS as u64) as usize;
@@ -262,7 +275,7 @@ pub fn backup<T: Transport>(
     Ok(BackupReport {
         out_dir: out_dir.to_path_buf(),
         partitions: gpt.entries.len(),
-        sectors_total: info.sector_total as u64,
+        sectors_total: sectors_total as u64,
         read_limit_old: old_limit,
         images,
         skipped,
