@@ -1,5 +1,4 @@
-//! Capturing the u-boot environment of the Mini — the device identity
-//! (the `deviceid` key) and the boot state live there.
+//! The Mini's U-Boot environment holds its serial number and boot state.
 
 use amlogic::{AmlogicSession, Transport};
 use anyhow::{Context, anyhow};
@@ -35,4 +34,67 @@ pub fn capture_env<T: Transport>(s: &mut AmlogicSession<T>) -> anyhow::Result<St
         .trim_matches('\u{55}')
         .trim_end()
         .to_string())
+}
+
+pub const STOCK_BOOT: &str = "run storeboot";
+pub const ALPINE_BOOT: &str = "run kb kf kg ka kc kd";
+
+pub fn value<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    text.lines().find_map(|line| {
+        let (key, value) = line.split_once('=')?;
+        (key == name).then_some(value)
+    })
+}
+
+/// The USB VID/PID is shared by unrelated boards. Alpine leaves the Mini's
+/// preboot (display and audio init), slot selection and storeboot intact.
+/// Require those independently of the payload, in addition to the BBT and
+/// all seven U-Boot partition sizes. Never synthesize a replacement env.
+pub fn require_mini(raw: &[u8]) -> anyhow::Result<jb_core::firmware::BootSlot> {
+    use anyhow::ensure;
+    let serial = crate::capture::serial_number(raw)?;
+    let text = crate::capture::environment_text(raw)?;
+    let slot = crate::firmware::active_slot(text)?;
+    let preboot = value(text, "preboot").unwrap_or_default();
+    let boot = value(text, "storeboot").unwrap_or_default();
+    ensure!(
+        serial.len() == 16
+            && !serial.bytes().all(|b| b == b'0')
+            && !serial.bytes().all(|b| b == b'F')
+            && value(text, "bootloader_version") == Some("U-Boot 2015.01")
+            && value(text, "loadaddr") == Some("1080000")
+            && value(text, "boot_part") == Some(slot.boot_partition())
+            && value(text, "active_slot").is_some()
+            && preboot.contains("i2c dev 2;i2c mw 0x15 0x61 0x60;")
+            && preboot.contains("gpio set GPIOZ_4;i2c mw 0x3c 0x00 0x00;")
+            && preboot.contains("run storeargs;")
+            && value(text, "storeargs").is_some_and(|s| s.contains("slot_suffix=${active_slot}"))
+            && boot.contains(
+                "if imgread kernel ${boot_part} ${loadaddr}; then bootm ${loadaddr}; fi;"
+            ),
+        "окружение U-Boot не подтверждает штатный загрузчик Капсулы Мини A113X"
+    );
+    Ok(slot)
+}
+
+/// Validate the RAM edits before committing, and re-export the environment
+/// after saveenv. Never copy another speaker's environment or raw reserved area.
+pub fn save_checked<T: Transport>(
+    s: &mut AmlogicSession<T>,
+    original: &[u8],
+    check: impl Fn(&str) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let verify = |s: &mut AmlogicSession<T>| -> anyhow::Result<()> {
+        let current = capture_env_raw(s)?;
+        anyhow::ensure!(
+            crate::capture::serial_number(&current)? == crate::capture::serial_number(original)?
+                && require_mini(&current)? == require_mini(original)?,
+            "изменился серийный номер колонки или слот U-Boot"
+        );
+        check(crate::capture::environment_text(&current)?)
+    };
+    verify(s)?;
+    s.bulk_cmd("echo; saveenv")
+        .context("не удалось сохранить окружение U-Boot")?;
+    verify(s)
 }

@@ -109,7 +109,10 @@ fn restore_confirms_only_intact_images_without_taking_a_new_backup() {
         &mut device,
         &|plan| {
             trace.push(Confirm);
-            assert!(plan.restore && plan.mode.contains("boot_b"));
+            assert!(
+                plan.kind == jb_core::scenario::WriteKind::RestoreBackup
+                    && plan.mode.contains("boot_b")
+            );
             assert_eq!(plan.size, 5120);
             Ok(())
         },

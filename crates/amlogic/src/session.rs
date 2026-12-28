@@ -740,7 +740,13 @@ impl<T: Transport> AmlogicSession<T> {
     /// copies must match (the reference tool's DRAM stability check);
     /// the blob is truncated to the FDT header's total size.
     pub fn read_dtb(&mut self, slot: &str) -> Result<Vec<u8>> {
-        self.bulk_cmd(&format!("echo; imgread dtb {slot} {:#x}", crate::DTB_ADDR))?;
+        // Never mistake a previous slot's tree for a fresh imgread result.
+        self.bulk_cmd(&format!("echo; mw.b {:#x} 0 0x10000", crate::DTB_ADDR))?;
+        self.bulk_cmd(&format!("echo; imgread dtb {slot} {:#x}", crate::DTB_ADDR))
+            .map_err(|e| match e {
+                Error::CommandFailed(_) => Error::MissingDtb(slot.to_owned()),
+                other => other,
+            })?;
         let a = self.read_dram(crate::DTB_ADDR, 0x1_0000, &|_| {})?;
         let b = self.read_dram(crate::DTB_ADDR, 0x1_0000, &|_| {})?;
         if a != b {
@@ -749,7 +755,7 @@ impl<T: Transport> AmlogicSession<T> {
             ));
         }
         if a.len() < 40 || u32::from_be_bytes(a[0..4].try_into().unwrap()) != 0xd00d_feed {
-            return Err(Error::InvalidResponse("нет FDT на DTB-адресе".into()));
+            return Err(Error::MissingDtb(slot.to_owned()));
         }
         let total = u32::from_be_bytes(a[4..8].try_into().unwrap()) as usize;
         if total < 40 || total > a.len() {

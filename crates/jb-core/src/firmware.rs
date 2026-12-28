@@ -62,6 +62,15 @@ pub enum FirmwareError {
     Unknown,
 }
 
+/// Only a positive hardware and NAND check can turn an unrecognised
+/// installation into an offer. I/O and identity failures are never offers.
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("{reason}")]
+pub struct RecoveryAvailable {
+    pub reason: &'static str,
+    pub size: u64,
+}
+
 /// A pure disk reader, independent of the connected backend and USB.
 pub type Reader = fn(&BackupEntry) -> Result<FirmwareInfo>;
 

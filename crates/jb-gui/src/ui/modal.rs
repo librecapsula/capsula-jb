@@ -3,6 +3,7 @@ use crate::app::{App, Confirm, Focus};
 use iced::Fill;
 use iced::widget::{column, container, row, scrollable, text};
 use jb_core::format::humansize;
+use jb_core::scenario::WriteKind;
 
 pub(super) fn view<'a>(app: &App, prompt: &'a Confirm) -> View<'a> {
     let (title, body, accept, accent) = match prompt {
@@ -41,7 +42,7 @@ pub(super) fn view<'a>(app: &App, prompt: &'a Confirm) -> View<'a> {
             body = body
                 .push(text(format!("{} · {}", plan.partition, humansize(plan.size))).font(BOLD))
                 .push(text(&plan.mode));
-            if plan.fresh && !plan.restore {
+            if plan.fresh && plan.kind == WriteKind::Jailbreak {
                 body =
                     body.push(text("Текущие данные раздела будут удалены.").style(DANGER.text()));
             }
@@ -57,7 +58,21 @@ pub(super) fn view<'a>(app: &App, prompt: &'a Confirm) -> View<'a> {
                     "Обновить и записать",
                     DANGER,
                 )
-            } else if plan.restore {
+            } else if plan.kind == WriteKind::RestoreStock {
+                (
+                    "Вернуть штатную прошивку?",
+                    body,
+                    "Стереть и восстановить",
+                    DANGER,
+                )
+            } else if plan.kind == WriteKind::RecoverBackup {
+                (
+                    "Вернуть разметку и данные из бэкапа?",
+                    body,
+                    "Стереть и восстановить",
+                    DANGER,
+                )
+            } else if plan.kind == WriteKind::RestoreBackup {
                 ("Восстановить из бэкапа?", body, "Восстановить", DANGER)
             } else {
                 ("Записать образ на колонку?", body, "Записать", DANGER)

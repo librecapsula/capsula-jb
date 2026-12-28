@@ -11,15 +11,16 @@ pub(super) fn view(app: &App) -> View<'_> {
         Busy::InspectBackup => "Проверяем бэкап…",
         Busy::Backup => "Снимаем бэкап…",
         Busy::Jailbreak => "Выполняем прошивку…",
+        Busy::RestoreStock => "Восстанавливаем из OTA…",
         Busy::Restore => "Восстанавливаем…",
         Busy::WaitingForAdb => "Ждём стабильного подключения ADB…",
-        Busy::None if app.done => "Готово",
+        Busy::None if app.needs_reconnect => "Готово",
         Busy::None if app.session.is_none() => "Сессия завершена",
         Busy::None => "Подключено",
     };
     let firmware = app.session.as_ref().and_then(|s| s.device_firmware());
     let detail = |value| text(value).size(14).style(MUTED.text());
-    let mut details = row![detail(identity.key.as_str())]
+    let mut details = row![detail("S/N"), detail(identity.serial.as_str())]
         .spacing(6)
         .align_y(Center);
     if let Some(info) = firmware {
@@ -38,7 +39,7 @@ pub(super) fn view(app: &App) -> View<'_> {
                     .size(14)
                     .style(MUTED.text()),
             );
-    } else if app.busy != Busy::InspectDevice && !app.done {
+    } else if app.busy != Busy::InspectDevice && !app.needs_reconnect {
         details = details.push(detail("/")).push(detail("Версия неизвестна"));
     }
     let mut device = column![
@@ -62,6 +63,13 @@ pub(super) fn view(app: &App) -> View<'_> {
         .align_y(Center)
     ]
     .spacing(6);
+    if app.needs_reconnect {
+        device = device.push(
+            text("Выберите следующее действие. Если потребуется подключение по USB, появится инструкция.")
+                .size(14)
+                .style(MUTED.text()),
+        );
+    }
     if identity.firstgen {
         device =
             device.push(text("Первое поколение. Полный бэкап невозможен.").style(WARNING.text()));
@@ -69,10 +77,53 @@ pub(super) fn view(app: &App) -> View<'_> {
     for caveat in &identity.caveats {
         device = device.push(text(caveat).size(14).style(WARNING.text()));
     }
-    column![device, row![backups(app), settings(app)].spacing(16),]
-        .spacing(14)
+    if let Some(offer) = &app.recovery {
+        device = device.push(text(offer.reason).style(WARNING.text()))
+            .push(text("Оба варианта вернут штатную разметку и заменят текущую систему и данные на колонке.").size(14));
+    }
+    let actions = if app.recovery.is_some() {
+        recovery(app)
+    } else {
+        row![backups(app), settings(app)].spacing(16).into()
+    };
+    column![device, actions].spacing(14).width(Fill).into()
+}
+
+fn recovery(app: &App) -> View<'_> {
+    let details = match (&app.backup, &app.recovery_backup_version) {
+        (Some(BackupState::Complete { .. }), Some(version)) => {
+            format!(
+                "Версия прошивки в бэкапе — {version}. Вернутся оба слота и данные на момент захвата."
+            )
+        }
+        (Some(BackupState::Complete { .. }), None) if app.busy == Busy::InspectBackup => {
+            "Проверяем образы, разметку и контрольные суммы…".into()
+        }
+        (Some(BackupState::Complete { .. }), None) => {
+            "Бэкап не прошёл проверку для восстановления обоих слотов.".into()
+        }
+        _ => "Полного бэкапа этой колонки нет.".into(),
+    };
+    let choice = |title, description: String, focus, label, color| {
+        container(
+            column![
+                text(title).font(BOLD).size(18),
+                text(description).size(15),
+                action(app, focus, label, color),
+            ]
+            .spacing(14),
+        )
         .width(Fill)
-        .into()
+        .padding(20)
+        .style(panel)
+    };
+    row![
+        choice("Система и данные из бэкапа", details,
+            Focus::Restore, "Восстановить из бэкапа…", BLUE),
+        choice("Чистая система из OTA",
+            format!("Прошивка {} в обоих слотах. Данные на колонке будут удалены. Локальный бэкап сохранится.", jb_core::firmware::REQUIRED_VERSION),
+            Focus::RestoreStock, "Восстановить из OTA…", DANGER),
+    ].spacing(16).into()
 }
 
 fn backups(app: &App) -> View<'_> {

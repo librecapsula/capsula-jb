@@ -12,7 +12,7 @@ fn pending_write(update: Option<Update>) -> (App, Receiver<Decision>) {
     app.on_session_event(Event::DeviceConnected {
         identity: Identity {
             model: Model::Capsula,
-            key: "TEST".into(),
+            serial: "TEST".into(),
             firstgen: false,
             caveats: vec![],
         },
@@ -25,7 +25,7 @@ fn pending_write(update: Option<Update>) -> (App, Receiver<Decision>) {
             size: 4096,
             fresh: true,
             no_backup: update.is_none(),
-            restore: false,
+            kind: jb_core::scenario::WriteKind::Jailbreak,
             update,
             mode: String::new(),
         },
@@ -77,4 +77,132 @@ fn confirmed_write_cannot_be_cancelled_during_reconnect() {
     app.on_session_event(Event::Progress(Progress::WaitingForAdb));
     app.request_quit();
     assert!(app.quit);
+}
+
+#[test]
+fn only_a_verified_recovery_offer_replaces_the_normal_controls() {
+    let mut app = App::new(|_| panic!("unexpected session"));
+    app.busy = Busy::InspectDevice;
+    app.on_session_event(Event::Finished(Err(std::io::Error::other("USB").into())));
+    assert!(app.recovery.is_none());
+    app.busy = Busy::InspectDevice;
+    app.on_session_event(Event::Finished(Err(RecoveryAvailable {
+        reason: "Alpine",
+        size: 1024,
+    }
+    .into())));
+    assert_eq!(app.focus, Focus::RestoreStock);
+    assert!(app.recovery.is_some());
+    assert!(!app.write_confirmed);
+}
+
+fn mini(serial: &str) -> Identity {
+    Identity {
+        model: Model::CapsulaMiniAmlogic,
+        serial: serial.into(),
+        firstgen: false,
+        caveats: vec![],
+    }
+}
+
+#[test]
+fn stock_restore_unlocks_controls_without_reusing_the_usb_connection() {
+    let mut app = App::new(|_| panic!("local action opened USB"));
+    app.on_session_event(Event::DeviceConnected {
+        identity: mini("A"),
+    });
+    app.recovery = Some(RecoveryAvailable {
+        reason: "unknown",
+        size: 1024,
+    });
+    app.busy = Busy::RestoreStock;
+    app.on_session_event(Event::Finished(Ok(())));
+    app.on_session_event(Event::BackupState(BackupState::None));
+    assert!(app.needs_reconnect);
+    assert!(!app.enabled(Focus::RestoreStock));
+    assert!(app.enabled(Focus::Flash));
+    assert!(app.enabled(Focus::TakeBackup));
+    assert!(!app.enabled(Focus::Restore));
+    app.activate(Focus::SetAdbd);
+    assert!(!app.settings.adbd);
+
+    app.on_session_event(Event::BackupState(BackupState::Complete {
+        dir: "test".into(),
+    }));
+    assert!(!app.enabled(Focus::TakeBackup));
+    assert!(app.enabled(Focus::Restore));
+    app.activate(Focus::DeleteBackup);
+    assert!(matches!(app.confirm, Some(Confirm::DeleteBackup { .. })));
+    assert_eq!(app.focus, Focus::ModalCancel);
+}
+
+#[test]
+fn another_speaker_cannot_inherit_a_pending_flash_or_its_settings() {
+    let mut app = App::new(|_| panic!("unexpected session"));
+    app.settings.no_backup = true;
+    app.pending = Some((mini("A"), Focus::Flash));
+    app.on_session_event(Event::DeviceConnected {
+        identity: mini("B"),
+    });
+    assert!(app.pending.is_none());
+    assert!(!app.settings.no_backup);
+    assert!(app.error.is_some());
+}
+
+#[test]
+fn failed_inspection_discards_the_pending_action() {
+    let mut app = App::new(|_| panic!("unexpected session"));
+    app.pending = Some((mini("A"), Focus::TakeBackup));
+    app.on_session_event(Event::DeviceConnected {
+        identity: mini("A"),
+    });
+    assert!(app.pending.is_some());
+    app.on_session_event(Event::Finished(Err(std::io::Error::other("USB").into())));
+    assert!(app.pending.is_none());
+    assert_eq!(app.busy, Busy::None);
+    assert!(app.error.is_some());
+}
+
+#[test]
+fn layout_recovery_prefers_verified_backup_then_unlocks_after_reboot() {
+    let mut app = App::new(|_| panic!("unexpected session"));
+    app.on_session_event(Event::DeviceConnected {
+        identity: mini("A"),
+    });
+    app.on_session_event(Event::Finished(Err(RecoveryAvailable {
+        reason: "unknown",
+        size: 1024,
+    }
+    .into())));
+    app.on_session_event(Event::BackupState(BackupState::Complete {
+        dir: "test".into(),
+    }));
+    assert!(app.recovery_backup_version.is_none());
+    assert_eq!(app.focus, Focus::RestoreStock);
+    app.busy = Busy::InspectBackup;
+    app.on_session_event(Event::RecoveryBackupReady {
+        version: "41.4".into(),
+    });
+    app.on_session_event(Event::Finished(Ok(())));
+    assert_eq!(app.focus, Focus::Restore);
+    app.busy = Busy::Restore;
+    app.on_session_event(Event::Finished(Ok(())));
+    assert!(app.needs_reconnect);
+    assert!(app.recovery.is_none() && app.recovery_backup_version.is_none());
+    assert!(app.enabled(Focus::Flash));
+    assert!(app.enabled(Focus::Restore));
+}
+
+#[test]
+fn an_unreadable_saved_slot_never_offers_a_firmware_update() {
+    let mut app = App::new(|_| panic!("unexpected session"));
+    app.recovery = Some(RecoveryAvailable {
+        reason: "unknown",
+        size: 1024,
+    });
+    app.busy = Busy::InspectBackup;
+    app.on_session_event(Event::Finished(Err(FirmwareError::Unknown.into())));
+    assert!(app.recovery.is_some());
+    assert!(app.recovery_backup_version.is_none());
+    assert!(app.error.is_some() && app.confirm.is_none());
 }

@@ -184,10 +184,35 @@ pub(crate) fn prepare(
     previous: &Rootfs,
     boot_size: usize,
 ) -> Result<Images> {
-    let (boot, rootfs) = parse(data, update.slot())?;
+    let images = build(data, update.slot(), previous, boot_size)?;
+    update.verify_devinfo(&crate::firmware::read_devinfo(&images.system)?)?;
+    Ok(images)
+}
+
+/// Stock 64 MiB rootfs volumes on the Mini reserve 468 LEBs (450 in
+/// the pinned UBIFS). No geometry or erase counters from Alpine survive.
+pub(crate) fn stock_slot(
+    data: &[u8],
+    package: &jb_core::ota::Package,
+    slot: BootSlot,
+    system_size: usize,
+    boot_size: usize,
+) -> Result<Images> {
+    let stock = Rootfs {
+        size: system_size,
+        reserved: 468,
+        ec: 0,
+        image_seq: 0,
+    };
+    let images = build(data, slot, &stock, boot_size)?;
+    package.verify_devinfo(slot, &crate::firmware::read_devinfo(&images.system)?)?;
+    Ok(images)
+}
+
+fn build(data: &[u8], slot: BootSlot, previous: &Rootfs, boot_size: usize) -> Result<Images> {
+    let (boot, rootfs) = parse(data, slot)?;
     ensure!(boot.len() <= boot_size, "образ boot больше раздела");
     let system = wrap_rootfs(rootfs, previous)?;
-    update.verify_devinfo(&crate::firmware::read_devinfo(&system)?)?;
     let mut padded = vec![0xff; boot_size];
     padded[..boot.len()].copy_from_slice(boot);
     Ok(Images {

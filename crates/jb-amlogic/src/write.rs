@@ -192,7 +192,7 @@ pub fn write_data_pass<T: Transport>(
 
 /// Independent read-back phase. A lost window may repeat a read, never
 /// an erase. Resume only after complete, byte-for-byte verified stages.
-pub(crate) fn verify_pass<T: Transport>(
+pub fn verify_pass<T: Transport>(
     s: &mut AmlogicSession<T>,
     part: &ResolvedPartition,
     bbt: &BadBlockTable,

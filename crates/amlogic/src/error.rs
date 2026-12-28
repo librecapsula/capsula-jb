@@ -17,6 +17,8 @@ pub enum Error {
     /// failed (a partial bulk read: keep the prefix, propagate the error).
     #[error("bulk read failed after {transferred} bytes: {reason}")]
     PartialRead { transferred: usize, reason: String },
+    #[error("в образе {0} нет штатного DTB")]
+    MissingDtb(String),
     #[error("invalid protocol response: {0}")]
     InvalidResponse(String),
     #[error("invalid argument: {0}")]

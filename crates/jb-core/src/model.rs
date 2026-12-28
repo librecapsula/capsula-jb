@@ -31,7 +31,7 @@ impl Model {
 
     /// The canonical name — one string, three roles by design: the
     /// CLI `--model` value, the backup layout segment
-    /// (`backup/<name>/<key>/` — identity keys of different platforms
+    /// (`backup/<name>/<serial>/` — serial numbers of different platforms
     /// may collide, so the layout is per-model) and the serde name in
     /// `backup.json` (kept in sync by the test below).
     pub fn name(&self) -> &'static str {

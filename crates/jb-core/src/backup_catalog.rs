@@ -1,5 +1,5 @@
 //! Backup catalog v2: the unified completed-backup manifest
-//! (`backup/<model>/<key>/backup.json`) shared by both platforms, its atomic
+//! (`backup/<model>/<serial>/backup.json`) shared by both platforms, its atomic
 //! publication, verification and lookup.
 //!
 //! Old (pre-v2) backup directories are NOT read and NOT migrated — a
@@ -56,14 +56,13 @@ pub struct FileEntry {
     pub role: String,
 }
 
-/// The unified manifest in `backup/<model>/<key>/backup.json`.
+/// The unified manifest in `backup/<model>/<serial>/backup.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackupManifest {
     pub format: u32,
     pub model: Model,
-    /// The column identity key the directory is named after (the
-    /// loader serial on rockchip, the deviceid on amlogic).
-    pub key: String,
+    /// Speaker serial number as stored in the directory name.
+    pub serial: String,
     pub created_utc: String,
     pub tool_version: String,
     pub status: Status,
@@ -86,9 +85,9 @@ impl BackupEntry {
     }
 
     /// A directory can be moved or replaced independently of its manifest.
-    pub fn ensure_identity(&self, model: Model, key: &str) -> anyhow::Result<()> {
+    pub fn ensure_identity(&self, model: Model, serial: &str) -> anyhow::Result<()> {
         ensure!(
-            self.manifest.model == model && self.manifest.key == dir_name(key),
+            self.manifest.model == model && self.manifest.serial == dir_name(serial),
             "бэкап принадлежит другой колонке"
         );
         Ok(())
@@ -173,8 +172,8 @@ impl BackupEntry {
 
 /// Re-open the confirmed directory before deletion. It may now contain a
 /// different device's backup or an unfinished capture.
-pub fn delete(dir: &Path, model: Model, key: &str) -> anyhow::Result<()> {
-    read_for(dir, model, key)?;
+pub fn delete(dir: &Path, model: Model, serial: &str) -> anyhow::Result<()> {
+    read_for(dir, model, serial)?;
     std::fs::remove_dir_all(dir)?;
     Ok(())
 }
@@ -218,18 +217,23 @@ pub fn read(dir: &Path) -> Option<BackupEntry> {
 }
 
 /// Require the manifest to identify the requested speaker.
-pub(crate) fn read_for(dir: &Path, model: Model, key: &str) -> anyhow::Result<BackupEntry> {
+pub(crate) fn read_for(dir: &Path, model: Model, serial: &str) -> anyhow::Result<BackupEntry> {
     let entry = read(dir).context("не удалось открыть backup.json")?;
-    entry.ensure_identity(model, key)?;
+    entry.ensure_identity(model, serial)?;
     Ok(entry)
 }
 
 /// The v2 entry of one column's backup directory, or None when the
 /// column has no completed v2 backup. The layout is per-model
-/// (`backup/<model>/<key>/`): identity keys of different platforms may
+/// (`backup/<model>/<serial>/`): serial numbers from different platforms may
 /// collide.
-pub fn open(root: &Path, model: Model, key: &str) -> Option<BackupEntry> {
-    read_for(&root.join(model.name()).join(dir_name(key)), model, key).ok()
+pub fn open(root: &Path, model: Model, serial: &str) -> Option<BackupEntry> {
+    read_for(
+        &root.join(model.name()).join(dir_name(serial)),
+        model,
+        serial,
+    )
+    .ok()
 }
 
 /// All v2 backups under a root directory (`backup/`), oldest first.

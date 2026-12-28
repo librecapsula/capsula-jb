@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::rc::Rc;
 
-const ID: &str = "0123456789ABCDEF";
+const SERIAL: &str = "0123456789ABCDEF";
 const P: usize = 131072;
 
 struct Flash {
@@ -18,6 +18,8 @@ struct Flash {
     disconnect: Option<usize>,
     bl2_headers: bool,
     corrupt: bool,
+    env: Vec<u8>,
+    saves: usize,
 }
 
 impl Flash {
@@ -86,6 +88,8 @@ impl Flash {
             disconnect: Some(1602 * P),
             bl2_headers: true,
             corrupt: false,
+            env: test_env(SERIAL),
+            saves: 0,
         }
     }
 
@@ -127,7 +131,23 @@ impl Transport for Gadget {
         let mut f = self.flash.borrow_mut();
         match cmd.as_slice() {
             ["mw.b", _, byte, len] => self.ram = vec![number(byte) as u8; number(len)],
-            ["env", "export", "-t", _] => self.ram = test_env(ID),
+            ["env", "export", "-t", _] => self.ram = f.env.clone(),
+            ["setenv", key, ..] => {
+                let mut lines: Vec<_> = capture::environment_text(&f.env)
+                    .unwrap()
+                    .lines()
+                    .filter(|l| !l.starts_with(&format!("{key}=")))
+                    .map(str::to_owned)
+                    .collect();
+                if let Some(value) = text.strip_prefix(&format!("echo; setenv {key} ")) {
+                    lines.push(format!("{key}={}", value.trim_matches('\'')));
+                }
+                f.env = crate::test_support::env_bytes(&lines.join("\n"));
+            }
+            ["saveenv"] => {
+                assert_eq!(f.erases, 5);
+                f.saves += 1;
+            }
             ["imgread", "dtb", _, _] => {
                 self.ram = mini_dtb();
                 self.ram.resize(65536, 0);
@@ -245,6 +265,8 @@ fn live_system_read_resumes_across_a_bad_block_without_touching_flash() -> Resul
         disconnect: Some(4 * P),
         bl2_headers: false,
         corrupt: false,
+        env: test_env(SERIAL),
+        saves: 0,
     }));
     let gadget = Gadget {
         flash: flash.clone(),
@@ -254,6 +276,7 @@ fn live_system_read_resumes_across_a_bad_block_without_touching_flash() -> Resul
         ack: false,
     };
     let live = LiveLayout {
+        recovery: None,
         bbt: BadBlockTable::parse_rsv(&crate::test_support::bbt_raw_with(&[(3, 2)]))?,
         partitions: vec![ResolvedPartition {
             name: "system_b".into(),
@@ -297,7 +320,7 @@ fn backup_modify_fresh_and_restore() -> Result<()> {
         ack: false,
     };
     let mut s = AmlogicSession::new(gadget(), 0x81, 2);
-    let env = test_env(ID);
+    let env = test_env(SERIAL);
     let live = live_layout_once_with(&env, &mut s).map_err(|e| match e {
         PreflightError::Fatal(e) | PreflightError::Window(e) => e,
     })?;
@@ -315,7 +338,7 @@ fn backup_modify_fresh_and_restore() -> Result<()> {
         Pass::Done(_)
     ));
     let entry = jb_core::backup_catalog::read(&dir).unwrap();
-    let (plan, RestoreSet { items, skipped }) = RestorePlan::prepare(entry, ID)?;
+    let (plan, RestoreSet { items, skipped }) = RestorePlan::prepare(entry, SERIAL)?;
     assert!(skipped.is_empty());
     assert_eq!(items.len(), 8);
     assert_eq!(items.last().unwrap().partition, "bootloader");
@@ -420,5 +443,195 @@ fn backup_modify_fresh_and_restore() -> Result<()> {
     .unwrap();
     assert!(format!("{err:#}").contains("отличается"));
     assert_eq!(flash.borrow().erases, before + 1);
+    Ok(())
+}
+
+#[test]
+#[ignore = "real Mini OTA from CAPSULA_TEST_MINI_OTA or VK CDN, simulated NAND, no USB"]
+fn real_stock_recovery_from_alpine() -> Result<()> {
+    use crate::test_support::{env_bytes, mini_env};
+    use jb_core::ota::Package;
+    let tmp = tempfile::tempdir()?;
+    let mut device = Flash::new(None, tmp.path());
+    let original = Sha256::digest(&device.nand[..144 * P]);
+    device.nand[144 * P..].fill(0x33);
+    // Drop the second 8 MiB data verification stage.
+    device.disconnect = Some((1426 + 64) * P);
+    let alpine = mini_env(SERIAL, "run kb kf kg ka kc kd");
+    let raw = env_bytes(&format!(
+        "{}ba=ubi.mtd=ubi\nbootdelay=5\nkb=nand read\n",
+        capture::environment_text(&alpine)?
+    ));
+    device.env = raw.clone();
+    let flash = Rc::new(RefCell::new(device));
+    let gadget = Gadget {
+        flash: flash.clone(),
+        ram: vec![],
+        pos: 0,
+        payload: false,
+        ack: false,
+    };
+    let mut s = AmlogicSession::new(gadget, 0x81, 2);
+    let live = live_layout_once_with(&raw, &mut s).map_err(|e| match e {
+        PreflightError::Fatal(e) | PreflightError::Window(e) => e,
+    })?;
+    assert!(live.recovery.is_some());
+    let package = Package::new(Model::CapsulaMiniAmlogic, "Capsula-mini-6")?;
+    let bytes = match std::env::var_os("CAPSULA_TEST_MINI_OTA") {
+        Some(path) => package.receive(std::fs::File::open(path)?, &|_| {})?,
+        None => package.download(&|_| {})?,
+    };
+    let images = live.recovery_images(
+        recovery::Inputs::Ota(&package, &bytes),
+        BootSlot::B,
+        &|_| {},
+    )?;
+    assert_eq!(
+        images
+            .iter()
+            .map(|(p, _)| p.name.as_str())
+            .collect::<Vec<_>>(),
+        ["system_a", "boot_a", "data", "system_b", "boot_b"]
+    );
+    drop(bytes);
+    assert_eq!(flash.borrow().erases, 0);
+    let mut retries = 0;
+    recovery::install(s, &raw, &live, images, &|_| {}, |mut s| {
+        retries += 1;
+        verify_reconnect_identity_bbt_with(&raw, &mut s, Some(&live.bbt)).map_err(|e| match e {
+            PreflightError::Fatal(e) | PreflightError::Window(e) => e,
+        })?;
+        Ok(s)
+    })?;
+    let f = flash.borrow();
+    assert_eq!((f.erases, f.saves, retries), (5, 1, 1));
+    assert_eq!(Sha256::digest(&f.nand[..144 * P]), original);
+    let env = capture::environment_text(&f.env)?;
+    assert_eq!(env::value(env, "bootcmd"), Some("run storeboot"));
+    assert_eq!(env::require_mini(&f.env)?, BootSlot::B);
+    for key in ["ba", "bootdelay", "kb"] {
+        assert!(env::value(env, key).is_none());
+    }
+    for slot in [BootSlot::A, BootSlot::B] {
+        assert!(f.logical(slot.boot_partition()).starts_with(b"ANDROID!"));
+        let system = f.logical(slot.system_partition());
+        let info = FirmwareInfo::from_device(slot, &system, crate::firmware::read_devinfo)?;
+        assert_eq!(
+            (info.platform.as_str(), info.fw_version.as_str()),
+            ("Capsula-mini-6", "44.90")
+        );
+    }
+    let data = f.logical("data");
+    let dump = crate::data_image::parse_data_dump(&data)?;
+    let fs = ubifs::reader::Ubifs::new_with_volume_size(
+        dump.volume_lebs(0),
+        dump.vtbl[0].reserved_pebs,
+    )?;
+    assert!(fs.lookup("/overlay/upper")?.is_some());
+    assert!(fs.lookup("/overlay/upper/etc/jailbreak")?.is_none());
+    assert!(fs.lookup("/overlay/upper/usr/bin/adbd")?.is_none());
+    Ok(())
+}
+
+#[test]
+#[ignore = "read-only CAPSULA_TEST_MINI_BACKUP, simulated NAND, no USB"]
+fn real_backup_recovery_from_alpine() -> Result<()> {
+    // Derive the fake NAND's independent physical boundaries from the capture.
+    #[derive(serde::Deserialize)]
+    struct Layout {
+        layout: Vec<capture::PartitionRecord>,
+    }
+    let dir = PathBuf::from(
+        std::env::var_os("CAPSULA_TEST_MINI_BACKUP").context("CAPSULA_TEST_MINI_BACKUP")?,
+    );
+    let entry = jb_core::backup_catalog::read(&dir).context("backup.json")?;
+    let layout: Layout = serde_json::from_slice(&std::fs::read(dir.join("manifest.json"))?)?;
+    let tmp = tempfile::tempdir()?;
+    let mut device = Flash::new(None, tmp.path());
+    for (name, start, end) in &mut device.ranges {
+        let rec = layout.layout.iter().find(|r| r.name == *name).unwrap();
+        *start = rec.off as usize / P;
+        *end = *start + rec.physical_size as usize / P;
+    }
+    let raw_bbt = std::fs::read(dir.join("reserved-bbt.bin"))?;
+    let bbt = BadBlockTable::parse_rsv(&raw_bbt)?;
+    device.bad = (0..2048).filter(|i| bbt.is_bad(*i as u32)).collect();
+    device.nand[20 * P..24 * P].copy_from_slice(&raw_bbt);
+    device.nand[144 * P..].fill(0x33);
+    let original = Sha256::digest(&device.nand[..144 * P]);
+    device.disconnect = None;
+    let saved = std::fs::read(dir.join("env-export.bin"))?;
+    let raw = crate::test_support::env_bytes(
+        &capture::environment_text(&saved)?
+            .replace("bootcmd=run storeboot", "bootcmd=run kb kf kg ka kc kd"),
+    );
+    let active = env::require_mini(&raw)?;
+    device.env = raw.clone();
+    let flash = Rc::new(RefCell::new(device));
+    let gadget = Gadget {
+        flash: flash.clone(),
+        ram: vec![],
+        pos: 0,
+        payload: false,
+        ack: false,
+    };
+    let mut s = AmlogicSession::new(gadget, 0x81, 2);
+    let live = live_layout_once_with(&raw, &mut s).map_err(|e| match e {
+        PreflightError::Fatal(e) | PreflightError::Window(e) => e,
+    })?;
+    assert!(live.recovery.is_some());
+    let saved_info = crate::firmware::read(&entry)?;
+    let mut backend = Amlogic::new();
+    backend.env_raw = Some(raw.clone());
+    backend.last_live = Some(live.clone());
+    backend.verify_recovery_backup(&entry, &saved_info)?;
+    let mut changed = live.clone();
+    changed
+        .partitions
+        .iter_mut()
+        .find(|p| p.name == "data")
+        .unwrap()
+        .off += P as u32;
+    assert!(changed.verify_backup(&entry, &raw).is_err());
+    // The last file in write order is still pinned before the first erase.
+    let mut stale = entry.clone();
+    let last = stale
+        .manifest
+        .images
+        .iter_mut()
+        .find(|i| i.partition == active.boot_partition())
+        .unwrap();
+    last.sha256 = "00".repeat(32);
+    let error = live
+        .recovery_images(recovery::Inputs::Backup(&stale), active, &|_| {})
+        .unwrap_err();
+    assert!(error.to_string().contains("SHA256"));
+    let images = live.recovery_images(recovery::Inputs::Backup(&entry), active, &|_| {})?;
+    assert_eq!(images.last().unwrap().0.name, active.boot_partition());
+    assert_eq!(flash.borrow().erases, 0);
+    recovery::install(s, &raw, &live, images, &|_| {}, |_| {
+        panic!("unexpected reconnect")
+    })?;
+    let f = flash.borrow();
+    assert_eq!((f.erases, f.saves), (5, 1));
+    assert_eq!(Sha256::digest(&f.nand[..144 * P]), original);
+    assert_eq!(
+        env::value(capture::environment_text(&f.env)?, "bootcmd"),
+        Some(env::STOCK_BOOT)
+    );
+    assert_eq!(env::require_mini(&f.env)?, active);
+    for name in ["boot_a", "boot_b", "system_a", "system_b", "data"] {
+        let expected = entry
+            .manifest
+            .images
+            .iter()
+            .find(|i| i.partition == name)
+            .unwrap();
+        assert_eq!(
+            hex::encode(Sha256::digest(f.logical(name))),
+            expected.sha256,
+            "{name}"
+        );
+    }
     Ok(())
 }

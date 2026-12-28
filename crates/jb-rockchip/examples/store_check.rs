@@ -20,7 +20,7 @@ fn main() {
     println!(
         "open: ок, {}: {} ({}), образов: {}, метаданных: {}",
         entry.manifest.model.label(),
-        entry.manifest.key,
+        entry.manifest.serial,
         match entry.manifest.status {
             backup_catalog::Status::Complete => "полный",
             backup_catalog::Status::Partial => "с оговорками",

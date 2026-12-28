@@ -11,7 +11,7 @@
 //! reboot. A restored stock image may have no ADB service.
 
 use crate::backup_catalog::{BackupEntry, Status};
-use crate::firmware::FirmwareInfo;
+use crate::firmware::{FirmwareInfo, REQUIRED_VERSION, RecoveryAvailable};
 use crate::ota::Update;
 use crate::overlay::{self, OverlayFile};
 use crate::progress::ProgressFn;
@@ -113,6 +113,14 @@ pub struct Prepared {
     pub complete: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteKind {
+    Jailbreak,
+    RestoreBackup,
+    RecoverBackup,
+    RestoreStock,
+}
+
 /// The write about to happen, as the confirmation prompt sees it. The
 /// platform wording (filesystem, what survives) is baked into `mode`
 /// by [`Platform::describe_write`].
@@ -129,9 +137,7 @@ pub struct WritePlan {
     pub fresh: bool,
     /// --no-backup run.
     pub no_backup: bool,
-    /// The plan restores the verified capture instead of writing a
-    /// patched image.
-    pub restore: bool,
+    pub kind: WriteKind,
     /// Optional stock firmware installation covered by the same consent.
     pub update: Option<Update>,
     /// The full human description of the write mode.
@@ -208,6 +214,16 @@ pub trait Platform {
     /// the confirmation. The platform owns read-back verification.
     fn write_restore(&mut self, items: &[RestoreItem], progress: ProgressFn) -> Result<()>;
 
+    /// Validate the capture against the previously probed target, without USB I/O.
+    fn verify_recovery_backup(&self, _entry: &BackupEntry, _info: &FirmwareInfo) -> Result<()> {
+        bail!("восстановление разметки из бэкапа не поддерживается для этой модели")
+    }
+
+    /// Only the two boot/system pairs and data, bound to the confirmed manifest.
+    fn write_recovery(&mut self, _source: RecoverySource<'_>, _progress: ProgressFn) -> Result<()> {
+        bail!("восстановление разметки не поддерживается для этой модели")
+    }
+
     /// Reboot the device after a flash or a restore.
     fn finish(&mut self, progress: ProgressFn) -> Result<()>;
 
@@ -277,7 +293,7 @@ pub fn jailbreak(
         size,
         fresh,
         no_backup: params.no_backup,
-        restore: false,
+        kind: WriteKind::Jailbreak,
         update,
         mode: platform.describe_write(fresh, params.no_backup),
     };
@@ -344,7 +360,7 @@ pub fn restore(platform: &mut dyn Platform, confirm: Confirm, progress: Progress
         size: total,
         fresh: false,
         no_backup: false,
-        restore: true,
+        kind: WriteKind::RestoreBackup,
         update: None,
         mode,
     };
@@ -353,6 +369,65 @@ pub fn restore(platform: &mut dyn Platform, confirm: Confirm, progress: Progress
     platform.write_restore(&items, progress)?;
     platform.finish(progress)?;
     log::info!("восстановление завершено");
+    Ok(())
+}
+
+/// A separate destructive operation. Neither source can fall back to the other.
+#[derive(Clone, Copy)]
+pub enum RecoverySource<'a> {
+    Ota,
+    Backup {
+        entry: &'a BackupEntry,
+        version: &'a str,
+    },
+}
+
+pub fn recover_layout(
+    platform: &mut dyn Platform,
+    offer: &RecoveryAvailable,
+    source: RecoverySource<'_>,
+    confirm: Confirm,
+    progress: ProgressFn,
+) -> Result<()> {
+    let (kind, mode) = match source {
+        RecoverySource::Ota => (
+            WriteKind::RestoreStock,
+            format!(
+                "{} Программа скачает штатную прошивку Capsula-mini-6 {REQUIRED_VERSION} с vcfw.vkcdn.ru, \
+             восстановит разметку и оба слота A/B, создаст чистый data и вернёт штатную загрузку U-Boot. \
+             Текущая система и все пользовательские данные будут удалены. Локальные бэкапы сохранятся.",
+                offer.reason
+            ),
+        ),
+        RecoverySource::Backup { entry, version } => (
+            WriteKind::RecoverBackup,
+            format!(
+                "Бэкап колонки {} от {}. Версия прошивки на момент захвата — {version}. \
+                 Программа восстановит штатную разметку, оба слота и загрузку U-Boot. \
+                 Текущая система и данные будут заменены содержимым бэкапа. Изменения после его создания будут потеряны.",
+                entry.manifest.serial, entry.manifest.created_utc
+            ),
+        ),
+    };
+    confirm(&WritePlan {
+        kind,
+        partition: "boot_a, boot_b, system_a, system_b, data",
+        size: offer.size,
+        fresh: matches!(source, RecoverySource::Ota),
+        no_backup: matches!(source, RecoverySource::Ota),
+        update: None,
+        mode,
+    })?;
+    platform.write_recovery(source, progress)?;
+    platform.finish(progress)?;
+    match source {
+        RecoverySource::Ota => {
+            log::info!("штатная прошивка {REQUIRED_VERSION} восстановлена в обоих слотах")
+        }
+        RecoverySource::Backup { .. } => {
+            log::info!("разметка, оба слота и данные восстановлены из бэкапа")
+        }
+    }
     Ok(())
 }
 

@@ -24,6 +24,7 @@ pub enum Focus {
     BackToModels,
     TakeBackup,
     Restore,
+    RestoreStock,
     DeleteBackup,
     SetAdbd,
     SetFormat,
@@ -53,8 +54,18 @@ impl App {
                 && !self.write_confirmed
                 && (self.busy == Busy::None || self.reconnect.is_some());
         }
-        if self.screen != Screen::Main || self.session.is_none() || self.done {
+        if self.screen != Screen::Main
+            || (self.session.is_none() && !self.needs_reconnect)
+            || self.pending.is_some()
+        {
             return false;
+        }
+        if self.recovery.is_some() {
+            return self.busy == Busy::None
+                && (focus == Focus::RestoreStock
+                    || (focus == Focus::Restore
+                        && self.recovery_backup_version.is_some()
+                        && matches!(self.backup, Some(BackupState::Complete { .. }))));
         }
         // Settings are local. Only device and backup actions have to
         // wait for the initial read and checksum verification.
@@ -93,6 +104,7 @@ impl App {
             vec![
                 Focus::TakeBackup,
                 Focus::Restore,
+                Focus::RestoreStock,
                 Focus::DeleteBackup,
                 Focus::SetAdbd,
                 Focus::SetFormat,
@@ -153,6 +165,21 @@ impl App {
             return;
         }
         self.focus = focus;
+        if self.needs_reconnect
+            && matches!(focus, Focus::TakeBackup | Focus::Restore | Focus::Flash)
+        {
+            let Some(identity) = self.identity.take() else {
+                return;
+            };
+            self.notice = Some(format!(
+                "Подключите колонку с серийным номером {}. После проверки операция продолжится автоматически.",
+                identity.serial
+            ));
+            self.error = None;
+            self.pending = Some((identity, focus));
+            self.wait_for_device();
+            return;
+        }
         match focus {
             Focus::Model(i) => {
                 self.selected_model = Model::ALL[i];
@@ -183,6 +210,7 @@ impl App {
             Focus::SetNoBackup => self.settings.no_backup = !self.settings.no_backup,
             Focus::TakeBackup => self.start(Busy::Backup, Command::Backup),
             Focus::Restore => self.start(Busy::Restore, Command::Restore),
+            Focus::RestoreStock => self.start(Busy::RestoreStock, Command::RestoreStock),
             Focus::Flash => self.start(Busy::Jailbreak, Command::Jailbreak(self.settings)),
             Focus::DeleteBackup => {
                 if let Some(dir) = self.backup_dir() {
@@ -197,6 +225,11 @@ impl App {
     }
 
     pub(super) fn wait_for_device(&mut self) {
+        // Release the previous worker's USB handle before starting discovery.
+        self.session = None;
+        self.needs_reconnect = false;
+        self.recovery = None;
+        self.recovery_backup_version = None;
         let session = Session::spawn((self.for_model)(self.selected_model), None);
         // Runs immediately after DeviceConnected, before any backup verification.
         session.command(Command::InspectDevice);
@@ -241,9 +274,11 @@ impl App {
         let Some(identity) = &self.identity else {
             return;
         };
-        match jb_core::backup_catalog::delete(&dir, identity.model, &identity.key) {
+        match jb_core::backup_catalog::delete(&dir, identity.model, &identity.serial) {
             Ok(()) => {
-                self.session().forget_backup();
+                if let Some(session) = &self.session {
+                    session.forget_backup();
+                }
                 self.backup = Some(BackupState::None);
                 self.notice = Some(format!("Бэкап удалён. {}", dir.display()));
                 self.focus = Focus::TakeBackup;

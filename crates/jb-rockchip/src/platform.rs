@@ -204,7 +204,7 @@ impl Backend for Rockchip {
         }
         let identity = Identity {
             model: Model::Capsula,
-            key: dev.serial.clone(),
+            serial: dev.serial.clone(),
             // The true first-generation flag (the serial rule); an
             // incompatible-batch column is NOT the first generation —
             // its reason lives in the caveats.
@@ -366,8 +366,8 @@ impl Platform for Rockchip {
     }
 
     fn describe_restore(&self) -> String {
-        "все целые разделы из верифицированного дампа + GPT и idblock — \
-         оверлей джейлбрейка и всё, что записано после дампа, будет затёрто"
+        "Программа восстановит все целые разделы из бэкапа, GPT и idblock. \
+         Изменения после создания бэкапа будут потеряны."
             .into()
     }
 
@@ -524,7 +524,7 @@ impl Platform for Rockchip {
 }
 
 /// Backup directory for a column: backup/capsule/<sanitized serial>
-/// (per-model layout — identity keys of different platforms may
+/// (per-model layout — serial numbers of different platforms may
 /// collide).
 fn backup_dir(serial: &str) -> PathBuf {
     Path::new("backup")
@@ -662,7 +662,6 @@ impl Rockchip {
                 self.prep = Prep::Fresh;
                 continue;
             }
-            log::info!("серийник колонки: {}", up.serial);
             return Ok(Device {
                 session: up.session,
                 serial: up.serial,
@@ -766,7 +765,7 @@ impl Rockchip {
         let manifest = BackupManifest {
             format: catalog::FORMAT,
             model: Model::Capsula,
-            key: dir
+            serial: dir
                 .file_name()
                 .map(|k| k.to_string_lossy().into_owned())
                 .unwrap_or_default(),

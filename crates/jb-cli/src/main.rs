@@ -12,7 +12,7 @@ use clap::{CommandFactory, Parser, Subcommand};
 
 use jb_core::format::humansize;
 use jb_core::model::Model;
-use jb_core::scenario::{Params, WritePlan};
+use jb_core::scenario::{Params, WriteKind, WritePlan};
 use jb_core::session::{Command as SessionCommand, Decision, Event, Session};
 use std::sync::mpsc::Sender;
 use std::time::Duration;
@@ -75,10 +75,11 @@ struct Cli {
 enum Command {
     /// Only dump the partitions into backup/ (nothing is written to the speaker)
     Backup,
-    /// Restore everything restorable from the verified backup (the
-    /// full rollback: every intact partition image, plus the GPT and
-    /// the idblock on rockchip)
+    /// Restore from this speaker's backup. On an unrecognised Mini,
+    /// recover the partition layout, both slots and data offline.
     Restore,
+    /// Recover an unrecognised Amlogic Mini from stock OTA (both slots, wipes data)
+    RestoreStock,
     /// List the backups under backup/ — offline, no device needed
     /// (what the GUI shows in its backup pane)
     Backups {
@@ -93,8 +94,8 @@ enum Command {
         /// The model the backup belongs to
         #[arg(value_parser = model_parser())]
         model: Model,
-        /// The column key: the serial (capsula) or the deviceid (capsula-mini-amlogic)
-        key: String,
+        /// The speaker serial number
+        serial: String,
     },
     /// Live log of USB events
     Monitor,
@@ -193,7 +194,9 @@ fn run(cli: Cli, wait: Option<Duration>) -> anyhow::Result<()> {
     let command = match cli.command {
         Some(Command::Monitor) => return monitor_bus(),
         Some(Command::Backups { verify }) => return list_backups(verify),
-        Some(Command::BackupDelete { model, key }) => return delete_backup(model, &key, cli.yes),
+        Some(Command::BackupDelete { model, serial }) => {
+            return delete_backup(model, &serial, cli.yes);
+        }
         None => SessionCommand::Jailbreak(Params {
             format_userdata: cli.format_userdata,
             no_backup: cli.no_backup,
@@ -204,6 +207,15 @@ fn run(cli: Cli, wait: Option<Duration>) -> anyhow::Result<()> {
                 bail!("--no-backup несовместим с подкомандой backup");
             }
             SessionCommand::Backup
+        }
+        Some(Command::RestoreStock) => {
+            if cli.model != Some(Model::CapsulaMiniAmlogic) {
+                bail!("restore-stock требует --model capsula-mini-amlogic");
+            }
+            if cli.no_backup || cli.format_userdata || cli.no_adbd {
+                bail!("restore-stock не принимает параметры джейлбрейка");
+            }
+            SessionCommand::RestoreStock
         }
         Some(Command::Restore) => {
             if cli.no_backup {
@@ -244,12 +256,11 @@ fn run(cli: Cli, wait: Option<Duration>) -> anyhow::Result<()> {
             Ok(Event::Connecting) => {
                 log::info!("устройство найдено — подготавливаю колонку…")
             }
-            Ok(Event::DeviceConnected { identity }) => {
-                log::info!("колонка: {} ({})", identity.key, identity.model.label())
-            }
+            // The session logs the model and serial number for both UIs.
+            Ok(Event::DeviceConnected { .. }) => {}
             // The platform logs the backup details inside
             // ensure_backup; nothing to add here.
-            Ok(Event::BackupState(_)) => {}
+            Ok(Event::BackupState(_) | Event::RecoveryBackupReady { .. }) => {}
             Ok(Event::Progress(ev)) => p.handle(ev),
             Ok(Event::ConfirmRequested { plan, reply }) => {
                 answer(reply, confirm_write(&plan, cli.yes))
@@ -259,6 +270,14 @@ fn run(cli: Cli, wait: Option<Duration>) -> anyhow::Result<()> {
             }
             Ok(Event::ConnectFailed { reply, .. }) => answer(reply, confirm_reconnect(cli.yes)),
             Ok(Event::Finished(result)) => {
+                if let Err(err) = &result
+                    && err.is::<jb_core::firmware::RecoveryAvailable>()
+                {
+                    log::warn!(
+                        "С полным бэкапом этой колонки запустите capsula-jb --cli --model capsula-mini-amlogic restore. \
+                         Для чистой системы из OTA с удалением данных запустите capsula-jb --cli --model capsula-mini-amlogic restore-stock"
+                    );
+                }
                 return result.map_err(|err| abort_reason.unwrap_or(err));
             }
             Err(_) => bail!("поток сессии завершился неожиданно"),
@@ -277,12 +296,21 @@ fn confirm_write(plan: &WritePlan, yes: bool) -> anyhow::Result<()> {
             update.description()
         );
     }
-    let verb = if plan.restore {
+    let verb = if plan.kind != WriteKind::Jailbreak {
         "восстановление"
     } else {
         "запись"
     };
-    log::info!(
+    let level = if matches!(
+        plan.kind,
+        WriteKind::RestoreStock | WriteKind::RecoverBackup
+    ) {
+        log::Level::Warn
+    } else {
+        log::Level::Info
+    };
+    log::log!(
+        level,
         "{verb} {} ({}): {}",
         plan.partition,
         humansize(plan.size),
@@ -291,7 +319,11 @@ fn confirm_write(plan: &WritePlan, yes: bool) -> anyhow::Result<()> {
     if yes {
         return Ok(());
     }
-    if plan.update.is_some() {
+    if plan.kind == WriteKind::RestoreStock {
+        log::warn!("Стереть данные без бэкапа и восстановить оба слота из OTA? [y/N]");
+    } else if plan.kind == WriteKind::RecoverBackup {
+        log::warn!("Заменить оба слота и данные содержимым бэкапа? [y/N]");
+    } else if plan.update.is_some() {
         log::warn!("обновить прошивку и продолжить запись? [y/N]");
     } else {
         log::info!("продолжить? [y/N]");
@@ -415,9 +447,9 @@ fn list_backups(verify: bool) -> anyhow::Result<()> {
             jb_core::backup_catalog::Status::Partial => "с оговорками",
         };
         log::info!(
-            "{} {}: {} · {} · {}",
+            "{} · серийный номер {} · {} · {} · {}",
             e.manifest.model.label(),
-            e.manifest.key,
+            e.manifest.serial,
             e.manifest.created_utc,
             humansize(e.total_bytes()),
             status,
@@ -448,14 +480,14 @@ fn list_backups(verify: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `capsula-jb backup-delete <model> <key>` — the offline twin of the
+/// `capsula-jb backup-delete <model> <serial>` — the offline twin of the
 /// GUI's "delete backup" button. The confirmation follows the write
 /// rules: interactive [y/N], non-interactive (agents) refuses and
 /// points at --yes.
-fn delete_backup(model: Model, key: &str, yes: bool) -> anyhow::Result<()> {
-    let Some(entry) = jb_core::backup_catalog::open(std::path::Path::new("backup"), model, key)
+fn delete_backup(model: Model, serial: &str, yes: bool) -> anyhow::Result<()> {
+    let Some(entry) = jb_core::backup_catalog::open(std::path::Path::new("backup"), model, serial)
     else {
-        bail!("бэкап не найден: backup/{}/{key}", model.name());
+        bail!("бэкап не найден: backup/{}/{serial}", model.name());
     };
     log::info!(
         "удалить бэкап {} · {} · {}?",
@@ -470,7 +502,7 @@ fn delete_backup(model: Model, key: &str, yes: bool) -> anyhow::Result<()> {
     if !yes {
         ask_yes("удаления", "бэкап не удалён")?;
     }
-    jb_core::backup_catalog::delete(&entry.dir, model, key)?;
+    jb_core::backup_catalog::delete(&entry.dir, model, serial)?;
     log::info!("удалён: {}", entry.dir.display());
     Ok(())
 }

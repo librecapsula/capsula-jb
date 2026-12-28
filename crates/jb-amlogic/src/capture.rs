@@ -260,12 +260,11 @@ fn layout_from_dtb(
 /// Capsula Mini map — otherwise the read offsets are unreliable, and
 /// refusing is better than silently capturing garbage.
 fn ensure_platform(partitions: &[(String, u32, u32)]) -> anyhow::Result<()> {
-    let known: Vec<(String, u32, u32)> = amlogic::PARTITIONS
-        .iter()
-        .map(|(n, o, s)| (n.to_string(), *o, *s))
-        .collect();
     ensure!(
-        partitions == &known[..],
+        partitions
+            .iter()
+            .map(|(n, o, s)| (n.as_str(), *o, *s))
+            .eq(amlogic::PARTITIONS.iter().copied()),
         "карта разделов с устройства не совпала с известной картой \
          Capsula Mini (платформа не опознана): {partitions:?}"
     );
@@ -276,13 +275,26 @@ fn ensure_platform(partitions: &[(String, u32, u32)]) -> anyhow::Result<()> {
 /// preflight. Some loaders compensate only factory bad blocks, while
 /// others grow normal partitions on every nonzero _block_isbad result.
 /// Never pick a policy based on one partition or combine both maps.
-pub(crate) fn checked_layout(
+pub fn checked_layout(
     blob: &[u8],
     bbt: &BadBlockTable,
-    mut size: impl FnMut(&str, u32) -> anyhow::Result<usize>,
+    size: impl FnMut(&str, u32) -> anyhow::Result<usize>,
 ) -> anyhow::Result<Vec<bbt::ResolvedPartition>> {
     let nominal = layout_from_dtb(blob, PLATFORM_TPL_START, nand::NAND_SIZE)?;
     ensure_platform(&nominal)?;
+    checked_stock_layout(bbt, size)
+}
+
+/// Resolve the *target* Mini map. Normal operations must first validate a
+/// live DTB. Only stock recovery can independently identify the loader.
+pub(crate) fn checked_stock_layout(
+    bbt: &BadBlockTable,
+    mut size: impl FnMut(&str, u32) -> anyhow::Result<usize>,
+) -> anyhow::Result<Vec<bbt::ResolvedPartition>> {
+    let nominal: Vec<_> = amlogic::PARTITIONS
+        .iter()
+        .map(|&(n, o, s)| (n.to_owned(), o, s))
+        .collect();
     ensure!(
         bbt.good_bytes_in(bbt::BBT_RSV_OFF, bbt::BBT_RSV_LEN)? == bbt::BBT_RSV_LEN,
         "плохой блок в области BBT, физические копии не подтверждены"
@@ -415,21 +427,17 @@ impl<T: Transport> Device for AmlogicSession<T> {
     }
 }
 
-/// The column's identity: the `deviceid` from the u-boot environment
-/// (the board's key store — device-unique and stable), the analog of
-/// the rockchip columns' serial and the key of the backup directory;
-/// in bootargs it also shows up as `androidboot.deviceid`.
-pub fn device_id(env_raw: &[u8]) -> anyhow::Result<String> {
+/// The Mini exposes its serial number in the U-Boot environment.
+/// Normalize it before comparing speakers or selecting a backup directory.
+pub fn serial_number(env_raw: &[u8]) -> anyhow::Result<String> {
     let text = environment_text(env_raw)?;
-    let raw = text
-        .lines()
-        .find_map(|l| l.strip_prefix("deviceid="))
+    let raw = crate::env::value(text, "deviceid")
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .context("в окружении нет deviceid — колонку не опознать")?;
+        .context("в окружении U-Boot нет серийного номера колонки")?;
     ensure!(
         (8..=32).contains(&raw.len()) && raw.chars().all(|c| c.is_ascii_hexdigit()),
-        "некорректный deviceid {raw:?}"
+        "некорректный серийный номер колонки {raw:?}"
     );
     Ok(raw.to_ascii_uppercase())
 }
@@ -467,16 +475,16 @@ fn peek_manifest(dir: &Path) -> Option<Manifest> {
 }
 
 /// Read the checkpoint status without creating or verifying a capture.
-pub fn peek_status(parent: &Path, deviceid: &str) -> Option<(PathBuf, Status)> {
-    let dir = parent.join(deviceid);
+pub fn peek_status(parent: &Path, serial: &str) -> Option<(PathBuf, Status)> {
+    let dir = parent.join(serial);
     let status = peek_manifest(&dir)?.status;
     Some((dir, status))
 }
 
 /// A checkpoint alone cannot be restored. Check the published inventory
 /// here and leave expensive checksum verification to the operation itself.
-pub(crate) fn peek_backup_state(parent: &Path, deviceid: &str) -> BackupState {
-    let dir = parent.join(deviceid);
+pub(crate) fn peek_backup_state(parent: &Path, serial: &str) -> BackupState {
+    let dir = parent.join(serial);
     let Some(m) = peek_manifest(&dir) else {
         return BackupState::None;
     };
@@ -588,7 +596,7 @@ fn publish_v2_after_verify(
     let manifest = catalog::BackupManifest {
         format: catalog::FORMAT,
         model: jb_core::model::Model::CapsulaMiniAmlogic,
-        key: path
+        serial: path
             .file_name()
             .map(|k| k.to_string_lossy().into_owned())
             .unwrap_or_default(),
@@ -602,8 +610,8 @@ fn publish_v2_after_verify(
     Ok(Some(catalog::publish(path, manifest)?))
 }
 
-fn start_capture(parent: &Path, id: &str, env_raw: &[u8]) -> anyhow::Result<OpenedCapture> {
-    let dir = CaptureDirectory::create_with_name(parent, id)?;
+fn start_capture(parent: &Path, serial: &str, env_raw: &[u8]) -> anyhow::Result<OpenedCapture> {
+    let dir = CaptureDirectory::create_with_name(parent, serial)?;
     let mut m = fresh_manifest();
     let text = environment_text(env_raw)?;
     bytes(&dir, &mut m, "env-export.bin", env_raw)?;
@@ -612,15 +620,15 @@ fn start_capture(parent: &Path, id: &str, env_raw: &[u8]) -> anyhow::Result<Open
     Ok(OpenedCapture::Run(dir.path().into()))
 }
 
-/// Open (or create) the backup directory by deviceid — the per-model
-/// v2 layout is the caller's business (`backup/capsule-mini/<id>/`).
+/// Open (or create) the backup directory by serial — the per-model
+/// v2 layout is the caller's business (`backup/capsula-mini-amlogic/<serial>/`).
 /// The environment is read from the device exactly once per run (the
 /// caller passes it here) and is written into the directory right
 /// away, so `drive()` skips that step. Behavior with an existing
 /// directory:
 /// - a full and verified capture — [`OpenedCapture::Done`];
 /// - unfinished (`Running`) — continues from the checkpoint; the
-///   environment in the directory is checked against the deviceid of
+///   environment in the directory is checked against the serial of
 ///   the freshly read one (someone else's directory is refused —
 ///   continuing someone else's capture is not allowed);
 /// - an old-format capture (plain `<partition>.bin` names, the raw
@@ -628,10 +636,10 @@ fn start_capture(parent: &Path, id: &str, env_raw: &[u8]) -> anyhow::Result<Open
 /// - `Failed` — preserve this device's unpublished attempt separately
 ///   and start fresh. Never resume it or move a published backup.
 pub fn open_or_start(parent: &Path, env_raw: &[u8]) -> anyhow::Result<OpenedCapture> {
-    let id = device_id(env_raw)?;
-    let dir_path = parent.join(&id);
+    let serial = serial_number(env_raw)?;
+    let dir_path = parent.join(&serial);
     if !dir_path.exists() {
-        return start_capture(parent, &id, env_raw);
+        return start_capture(parent, &serial, env_raw);
     }
     // a pre-v2 capture (files named <partition>.bin / the raw NAND
     // dump): not migrated — the backup is simpler to re-take
@@ -679,7 +687,7 @@ pub fn open_or_start(parent: &Path, env_raw: &[u8]) -> anyhow::Result<OpenedCapt
     }
     match m.status {
         Status::Complete | Status::Warnings | Status::Failed => {
-            let key = dir_path
+            let dir_serial = dir_path
                 .file_name()
                 .and_then(|k| k.to_str())
                 .unwrap_or_default();
@@ -689,11 +697,11 @@ pub fn open_or_start(parent: &Path, env_raw: &[u8]) -> anyhow::Result<OpenedCapt
                     dir_path.display()
                 )
             })?;
-            let stored_id =
-                device_id(&stored_raw).context("deviceid в сохранённом env-export.bin")?;
+            let stored_serial = serial_number(&stored_raw)
+                .context("серийный номер в сохранённом env-export.bin")?;
             ensure!(
-                key == id && stored_id == id,
-                "каталог {} принадлежит колонке {stored_id}, а на шине {id} — \
+                dir_serial == serial && stored_serial == serial,
+                "каталог {} принадлежит колонке {stored_serial}, а на шине {serial} — \
                  использовать чужой захват нельзя",
                 dir_path.display()
             );
@@ -704,11 +712,11 @@ pub fn open_or_start(parent: &Path, env_raw: &[u8]) -> anyhow::Result<OpenedCapt
                 );
                 let failed = CaptureDirectory::open(&dir_path)?;
                 let archive = CaptureDirectory::create(parent, "failed")?;
-                let saved = archive.path().join(&id);
+                let saved = archive.path().join(&serial);
                 std::fs::rename(failed.path(), &saved)
                     .context("не удалось сохранить файлы неудачной попытки")?;
                 log::info!("файлы неудачной попытки сохранены в {}", saved.display());
-                return start_capture(parent, &id, env_raw);
+                return start_capture(parent, &serial, env_raw);
             }
             let report = verify(&dir_path)?;
             // a capture finished by an older build has no v2 manifest
@@ -725,22 +733,22 @@ pub fn open_or_start(parent: &Path, env_raw: &[u8]) -> anyhow::Result<OpenedCapt
                 dir_path.display(),
                 m.schema
             );
-            // someone else's directory is not continued: the deviceid
+            // someone else's directory is not continued: the serial
             // of the stored environment is checked against the one
             // just read
             match std::fs::read(dir_path.join("env-export.bin")) {
                 Ok(raw) => {
-                    let recorded = device_id(&raw)?;
+                    let recorded = serial_number(&raw)?;
                     ensure!(
-                        recorded == id,
-                        "каталог {} принадлежит колонке {}, а на шине {id} — \
+                        recorded == serial,
+                        "каталог {} принадлежит колонке {}, а на шине {serial} — \
                          продолжать чужой захват нельзя",
                         dir_path.display(),
                         recorded
                     );
                 }
                 // an old unfinished capture without an environment —
-                // append the fresh one (the deviceid already matched
+                // append the fresh one (the serial already matched
                 // via the directory name)
                 Err(_) => {
                     let dir = CaptureDirectory::open(&dir_path)?;
@@ -912,7 +920,7 @@ fn bytes(dir: &CaptureDirectory, m: &mut Manifest, name: &str, data: &[u8]) -> a
     record(dir, m, name, data.len() as u64, None)
 }
 
-pub(crate) fn environment_text(raw: &[u8]) -> anyhow::Result<&str> {
+pub fn environment_text(raw: &[u8]) -> anyhow::Result<&str> {
     ensure!(raw.len() == amlogic::ENV_SIZE, "короткий снимок окружения");
     let end = raw
         .iter()
@@ -1173,7 +1181,7 @@ fn drive(
                 "в захвате нет env-export.bin для проверки колонки: {e}"
             ))
         })?;
-        let stored_id = device_id(&stored_raw).map_err(DriveError::fatal)?;
+        let stored_serial = serial_number(&stored_raw).map_err(DriveError::fatal)?;
         let live_env = dev.env().map_err(|e| {
             DriveError::Window(format!(
                 "съём окружения для проверки колонки не удался (окно?): {e:#}"
@@ -1184,14 +1192,14 @@ fn drive(
                 "короткий снимок окружения при возобновлении"
             )));
         }
-        let live_id = device_id(&live_env).map_err(|e| {
+        let live_serial = serial_number(&live_env).map_err(|e| {
             DriveError::fatal(anyhow::anyhow!(
                 "окружение на шине не опознаёт колонку: {e}"
             ))
         })?;
-        if live_id != stored_id {
+        if live_serial != stored_serial {
             return Err(DriveError::fatal(anyhow::anyhow!(
-                "после переподключения на шине другая колонка ({live_id} вместо {stored_id}) — \
+                "после переподключения на шине другая колонка ({live_serial} вместо {stored_serial}) — \
                  продолжать захват нельзя"
             )));
         }
@@ -1410,7 +1418,7 @@ fn check_catalog(m: &Manifest, entry: &jb_core::backup_catalog::BackupEntry) -> 
     let c = &entry.manifest;
     ensure!(
         c.model == jb_core::model::Model::CapsulaMiniAmlogic
-            && entry.dir.file_name().and_then(|n| n.to_str()) == Some(&c.key)
+            && entry.dir.file_name().and_then(|n| n.to_str()) == Some(&c.serial)
             && (c.status == catalog::Status::Complete) == (m.status == Status::Complete)
             && c.images.len() + c.extras.len() == m.files.len(),
         "backup.json не соответствует манифесту захвата"
@@ -1444,18 +1452,19 @@ fn check_catalog(m: &Manifest, entry: &jb_core::backup_catalog::BackupEntry) -> 
 /// Run the same inventory, geometry and identity checks as a restore,
 /// without accessing a USB device.
 pub fn verify_catalog_entry(entry: &jb_core::backup_catalog::BackupEntry) -> anyhow::Result<()> {
-    verify_restore(entry, &entry.manifest.key).map(|_| ())
+    verify_restore(entry, &entry.manifest.serial).map(|_| ())
 }
 
 pub(crate) fn verify_restore(
     entry: &jb_core::backup_catalog::BackupEntry,
-    id: &str,
+    serial: &str,
 ) -> anyhow::Result<BadBlockTable> {
     let path = &entry.dir;
     let m = load_verified_manifest(path)?;
     check_catalog(&m, entry)?;
     ensure!(
-        entry.manifest.key == id && device_id(&std::fs::read(path.join("env-export.bin"))?)? == id,
+        entry.manifest.serial == serial
+            && serial_number(&std::fs::read(path.join("env-export.bin"))?)? == serial,
         "захват принадлежит другой колонке"
     );
     Ok(BadBlockTable::parse_rsv(&std::fs::read(
@@ -1742,7 +1751,7 @@ mod tests {
     use amlogic::bbt::BLOCK_FACTORY_BAD;
     use tempfile::tempdir;
 
-    const ID: &str = "0306629AC6F0EF55";
+    const SERIAL: &str = "0306629AC6F0EF55";
     const SIX_BAD: &[(u32, u8)] = &[
         (290, BLOCK_FACTORY_BAD),
         (1373, BLOCK_FACTORY_BAD),
@@ -1787,7 +1796,7 @@ mod tests {
         }
         fn env(&mut self) -> anyhow::Result<Vec<u8>> {
             self.calls.push("env".into());
-            Ok(self.environment.clone().unwrap_or_else(|| test_env(ID)))
+            Ok(self.environment.clone().unwrap_or_else(|| test_env(SERIAL)))
         }
         fn bbt(&mut self) -> anyhow::Result<Vec<u8>> {
             self.calls.push("bbt".into());
@@ -1820,7 +1829,7 @@ mod tests {
     }
 
     fn start(parent: &Path) -> PathBuf {
-        let OpenedCapture::Run(dir) = open_or_start(parent, &test_env(ID)).unwrap() else {
+        let OpenedCapture::Run(dir) = open_or_start(parent, &test_env(SERIAL)).unwrap() else {
             panic!("new capture expected");
         };
         dir
@@ -1829,7 +1838,7 @@ mod tests {
     #[test]
     fn incomplete_capture_resumes_or_preserves_failed_attempt_before_retry() {
         let parent = tempdir().unwrap();
-        let env = test_env(ID);
+        let env = test_env(SERIAL);
         let dir = start(parent.path());
         let mut dev = Fake::mini();
         dev.chunk = 4096;
@@ -1838,7 +1847,7 @@ mod tests {
             Pass::Interrupted(_)
         ));
         assert!(matches!(
-            peek_backup_state(parent.path(), ID),
+            peek_backup_state(parent.path(), SERIAL),
             BackupState::Incomplete { resumable: true }
         ));
         let partial = format!("{}.partial", image_file("bootloader"));
@@ -1854,7 +1863,7 @@ mod tests {
             "{err:#}"
         );
         assert!(matches!(
-            peek_backup_state(parent.path(), ID),
+            peek_backup_state(parent.path(), SERIAL),
             BackupState::Incomplete { resumable: false }
         ));
         assert!(!dir.join("backup.json").exists());
@@ -1865,7 +1874,7 @@ mod tests {
         );
         assert!(!dir.join(&partial).exists());
         assert_eq!(
-            peek_status(parent.path(), ID),
+            peek_status(parent.path(), SERIAL),
             Some((dir.clone(), Status::Running))
         );
         let saved = std::fs::read_dir(parent.path())
@@ -1873,7 +1882,7 @@ mod tests {
             .map(|e| e.unwrap().path())
             .find(|p| p != &dir)
             .unwrap()
-            .join(ID);
+            .join(SERIAL);
         assert_eq!(std::fs::read(saved.join("manifest.json")).unwrap(), failed);
         assert_eq!(std::fs::metadata(saved.join(partial)).unwrap().len(), 4096);
     }
@@ -1881,7 +1890,7 @@ mod tests {
     #[test]
     fn incomplete_capture_never_moves_a_conflicting_published_backup() {
         let parent = tempdir().unwrap();
-        let env = test_env(ID);
+        let env = test_env(SERIAL);
         let dir = start(parent.path());
         let mut dev = Fake::mini();
         dev.fail = true;
@@ -1889,7 +1898,10 @@ mod tests {
         std::fs::write(dir.join("backup.json"), b"reserved").unwrap();
         assert!(open_or_start(parent.path(), &env).is_err());
         assert_eq!(std::fs::read(dir.join("backup.json")).unwrap(), b"reserved");
-        assert_eq!(peek_status(parent.path(), ID), Some((dir, Status::Failed)));
+        assert_eq!(
+            peek_status(parent.path(), SERIAL),
+            Some((dir, Status::Failed))
+        );
     }
 
     #[test]
@@ -1928,7 +1940,7 @@ mod tests {
         assert_eq!(verified.status, Status::Complete);
         let mut entry = jb_core::backup_catalog::read(&dir).expect("capture must publish v2");
         assert!(
-            matches!(peek_backup_state(parent.path(), ID), BackupState::Complete { dir: p } if p == dir)
+            matches!(peek_backup_state(parent.path(), SERIAL), BackupState::Complete { dir: p } if p == dir)
         );
         check_catalog(&m, &entry).unwrap();
         let image = entry.manifest.images.pop().unwrap();
@@ -1937,7 +1949,7 @@ mod tests {
         entry.manifest.images[0].complete = false;
         assert!(check_catalog(&m, &entry).is_err());
         entry.manifest.images[0].complete = true;
-        entry.manifest.key = "other".into();
+        entry.manifest.serial = "other".into();
         assert!(check_catalog(&m, &entry).is_err());
     }
 
@@ -2099,7 +2111,7 @@ mod tests {
     }
 
     #[test]
-    fn schema3_reconnect_with_another_deviceid_is_fatal() {
+    fn schema3_reconnect_with_another_serial_is_fatal() {
         let parent = tempdir().unwrap();
         let dir = start(parent.path());
         let mut dev = Fake::mini();
@@ -2198,11 +2210,11 @@ mod tests {
     fn legacy_capture(
         parent: &Path,
         entries: &[(u32, u8)],
-        id: &str,
+        serial: &str,
         full_size: bool,
     ) -> (PathBuf, Vec<u8>) {
-        let env_raw = test_env(id);
-        let dir = parent.join(id);
+        let env_raw = test_env(serial);
+        let dir = parent.join(serial);
         std::fs::create_dir_all(&dir).unwrap();
         let blob = mini_dtb();
         let nominal = layout_from_dtb(&blob, PLATFORM_TPL_START, nand::NAND_SIZE).unwrap();
@@ -2300,10 +2312,10 @@ mod tests {
     #[test]
     fn legacy_schema2_without_bad_blocks_verifies_and_publishes_v2() {
         let parent = tempdir().unwrap();
-        let id = "AABBCCDDEEFF0011";
-        let (dir, env_raw) = legacy_capture(parent.path(), &[], id, true);
+        let serial = "AABBCCDDEEFF0011";
+        let (dir, env_raw) = legacy_capture(parent.path(), &[], serial, true);
         assert!(matches!(
-            peek_backup_state(parent.path(), id),
+            peek_backup_state(parent.path(), serial),
             BackupState::None
         ));
         let opened = open_or_start(parent.path(), &env_raw).unwrap();
@@ -2321,9 +2333,9 @@ mod tests {
     #[test]
     fn open_or_start_done_rejects_a_renamed_foreign_capture() {
         let parent = tempdir().unwrap();
-        let id = "AABBCCDDEEFF0011";
-        let (dir, env_raw) = legacy_capture(parent.path(), &[], id, false);
-        // Same directory key (id), but stored environment is another board.
+        let serial = "AABBCCDDEEFF0011";
+        let (dir, env_raw) = legacy_capture(parent.path(), &[], serial, false);
+        // The saved environment belongs to a different serial number.
         std::fs::write(dir.join("env-export.bin"), test_env("FFFFFFFFFFFFFFFF")).unwrap();
         let err = open_or_start(parent.path(), &env_raw).unwrap_err();
         assert!(err.to_string().contains("принадлежит колонке"), "{err}");
@@ -2359,27 +2371,33 @@ mod tests {
     }
 
     #[test]
-    fn device_id_parses_and_validates() {
+    fn serial_number_parses_and_validates() {
         assert_eq!(
-            device_id(&test_env("0394A722CE668914")).unwrap(),
+            serial_number(&test_env("0394A722CE668914")).unwrap(),
             "0394A722CE668914"
         );
         assert_eq!(
-            device_id(&test_env("deadbeef01234567")).unwrap(),
+            serial_number(&test_env("deadbeef01234567")).unwrap(),
             "DEADBEEF01234567"
         );
         assert!(
-            device_id(&env_bytes("bootcmd=x\n")).is_err(),
-            "нет deviceid"
+            serial_number(&env_bytes("bootcmd=x\n")).is_err(),
+            "нет серийного номера"
         );
-        assert!(device_id(&test_env("ABCDE")).is_err(), "слишком короткий");
-        assert!(device_id(&test_env("0394A722CE66891!")).is_err(), "не hex");
         assert!(
-            device_id(&test_env(&"A".repeat(33))).is_err(),
+            serial_number(&test_env("ABCDE")).is_err(),
+            "слишком короткий"
+        );
+        assert!(
+            serial_number(&test_env("0394A722CE66891!")).is_err(),
+            "не hex"
+        );
+        assert!(
+            serial_number(&test_env(&"A".repeat(33))).is_err(),
             "слишком длинный"
         );
         assert!(
-            device_id(&env_bytes("garbage")).is_err(),
+            serial_number(&env_bytes("garbage")).is_err(),
             "некорректное окружение"
         );
     }
@@ -2387,7 +2405,7 @@ mod tests {
     #[test]
     fn open_or_start_refuses_foreign_running_and_failed_directories() {
         let parent = tempdir().unwrap();
-        let env_raw = test_env(ID);
+        let env_raw = test_env(SERIAL);
         let dir = start(parent.path());
         // a directory with someone else's environment is refused when
         // resumed

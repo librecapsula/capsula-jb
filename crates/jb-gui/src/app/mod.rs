@@ -8,7 +8,7 @@ pub use input::{Focus, Message};
 
 use crate::logger::SESSION;
 use jb_core::backend::{Backend, DeviceDisconnected};
-use jb_core::firmware::FirmwareError;
+use jb_core::firmware::{FirmwareError, RecoveryAvailable};
 use jb_core::model::Model;
 use jb_core::progress::{DeviceWait, Progress};
 use jb_core::scenario::{BackupState, Params, WritePlan};
@@ -42,6 +42,7 @@ pub enum Busy {
     InspectBackup,
     Backup,
     Restore,
+    RestoreStock,
 }
 
 /// The active progress line.
@@ -118,10 +119,16 @@ pub struct App {
     pub identity: Option<Identity>,
     /// Pending until the first catalog lookup finishes.
     pub backup: Option<BackupState>,
+    pub recovery: Option<RecoveryAvailable>,
+    /// Populated by the worker only for a verified five-partition recovery.
+    pub recovery_backup_version: Option<String>,
     pub settings: Params,
     pub busy: Busy,
-    /// A successful flash or restore consumed the device session.
-    pub done: bool,
+    /// After reset the old session can still describe the local backup.
+    /// A new device operation must first open a new USB session.
+    pub needs_reconnect: bool,
+    /// A new user action, never an operation that has already started.
+    pending: Option<(Identity, Focus)>,
     pub progress: Option<ActiveProgress>,
 
     pub confirm: Option<Confirm>,
@@ -145,9 +152,12 @@ impl App {
             write_confirmed: false,
             identity: None,
             backup: None,
+            recovery: None,
+            recovery_backup_version: None,
             settings: Params::default(),
             busy: Busy::None,
-            done: false,
+            needs_reconnect: false,
+            pending: None,
             progress: None,
             confirm: None,
             error: None,
@@ -209,24 +219,47 @@ impl App {
                 self.screen = Screen::Preparing;
             }
             Event::DeviceConnected { identity } => {
-                // The worker polls only the chosen model's backend, so
-                // the identity is that model by construction — no
-                // switching.
+                if let Some((expected, _)) = &self.pending {
+                    self.notice = None;
+                    if expected.model != identity.model || expected.serial != identity.serial {
+                        self.pending = None;
+                        self.settings = Params::default();
+                        self.report_error(
+                            "Подключена другая колонка. Выбранная операция отменена.".into(),
+                        );
+                    }
+                }
+                self.recovery = None;
+                self.recovery_backup_version = None;
                 self.identity = Some(identity);
                 self.screen = Screen::Main;
                 self.busy = Busy::InspectDevice;
                 self.focus = Focus::TakeBackup;
-                self.done = false;
+                self.needs_reconnect = false;
                 self.progress = None;
             }
+            Event::RecoveryBackupReady { version } => {
+                if self.recovery.is_some()
+                    && self.busy == Busy::InspectBackup
+                    && matches!(self.backup, Some(BackupState::Complete { .. }))
+                {
+                    self.recovery_backup_version = Some(version);
+                }
+            }
             Event::BackupState(state) => {
+                if !matches!(state, BackupState::Complete { .. }) {
+                    self.recovery_backup_version = None;
+                }
                 self.backup = Some(state);
-                if !self.enabled(self.focus) && !self.done {
-                    self.focus = if self.backup_dir().is_some() {
-                        Focus::Restore
-                    } else {
-                        Focus::TakeBackup
-                    };
+                if !self.enabled(self.focus) {
+                    self.focus =
+                        if self.recovery.is_some() && self.recovery_backup_version.is_none() {
+                            Focus::RestoreStock
+                        } else if self.backup_dir().is_some() {
+                            Focus::Restore
+                        } else {
+                            Focus::TakeBackup
+                        };
                 }
             }
             Event::Progress(ev) => self.on_progress(ev),
@@ -252,32 +285,82 @@ impl App {
             }
             Event::Finished(result) => {
                 let finished = std::mem::replace(&mut self.busy, Busy::None);
+                let inspect_backup = finished == Busy::InspectDevice
+                    || result.as_ref().is_err_and(|e| e.is::<RecoveryAvailable>());
                 self.write_confirmed = false;
                 if self.reconnect.take().is_some() && self.identity.is_some() {
                     self.screen = Screen::Main;
                 }
                 self.progress = None;
                 self.notice = None;
+                // Consume even on failure. A later connection must never
+                // inherit an action from a cancelled or failed inspection.
+                let pending = self.pending.take();
+                if finished == Busy::InspectDevice
+                    && result.is_ok()
+                    && let Some((_, focus)) = pending
+                {
+                    // This command handles its own backup checks. Recheck
+                    // eligibility because the catalog may have changed.
+                    if self.enabled(focus) {
+                        self.activate(focus);
+                        return;
+                    }
+                    self.report_error(
+                        "Состояние бэкапа изменилось. Выберите действие заново.".into(),
+                    );
+                }
                 match result {
                     Ok(()) if matches!(finished, Busy::Jailbreak | Busy::WaitingForAdb) => {
-                        self.done = true;
+                        self.needs_reconnect = true;
                         self.show_prompt(Confirm::FlashSuccess {
                             adb_confirmed: finished == Busy::WaitingForAdb,
                         });
                     }
-                    Ok(()) if finished == Busy::Restore => self.done = true,
+                    Ok(()) if matches!(finished, Busy::Restore | Busy::RestoreStock) => {
+                        self.needs_reconnect = true;
+                        if self.recovery.is_some() {
+                            let source = if finished == Busy::Restore {
+                                "бэкапа"
+                            } else {
+                                "OTA"
+                            };
+                            self.notice = Some(format!(
+                                "Оба слота восстановлены из {source}. Колонка перезагружается."
+                            ));
+                        }
+                        self.recovery = None;
+                        self.recovery_backup_version = None;
+                        self.focus = Focus::Flash;
+                    }
+                    Ok(())
+                        if finished == Busy::InspectBackup
+                            && self.recovery_backup_version.is_some() =>
+                    {
+                        self.focus = Focus::Restore;
+                    }
+                    Err(e) if e.is::<RecoveryAvailable>() => {
+                        log::warn!(target: SESSION, "{e:#}");
+                        self.recovery = e.downcast::<RecoveryAvailable>().ok();
+                        self.recovery_backup_version = None;
+                        self.focus = Focus::RestoreStock;
+                    }
                     // The following BackupState reports whether the capture is complete.
                     Ok(()) => {}
                     Err(e) if finished == Busy::InspectDevice && !e.is::<DeviceDisconnected>() => {
                         // Backup and restore remain available. Flashing will retry the read.
-                        log::warn!(target: SESSION, "{e:#}");
+                        if pending.is_some() {
+                            self.report_error(format!("Операция отменена. {e:#}"));
+                        } else {
+                            log::warn!(target: SESSION, "{e:#}");
+                        }
                     }
-                    Err(e) if e.is::<FirmwareError>() => {
+                    Err(e) if e.is::<FirmwareError>() && self.recovery.is_none() => {
                         self.show_prompt(Confirm::Firmware(e.downcast::<FirmwareError>().unwrap()));
                     }
                     Err(e) if finished == Busy::WaitingForAdb => {
                         // The write already happened. Never retry it on the stale session.
-                        self.session = None;
+                        self.needs_reconnect = true;
                         self.report_error(format!("{e:#}"));
                     }
                     Err(e) if e.is::<DeviceDisconnected>() => {
@@ -287,9 +370,7 @@ impl App {
                     }
                     Err(e) => self.report_error(format!("{e:#}")),
                 }
-                if finished == Busy::InspectDevice
-                    && matches!(self.backup, Some(BackupState::Complete { .. }))
-                {
+                if inspect_backup && matches!(self.backup, Some(BackupState::Complete { .. })) {
                     self.busy = Busy::InspectBackup;
                     self.session()
                         .command(jb_core::session::Command::InspectBackup);
@@ -336,6 +417,7 @@ impl App {
                 };
                 self.focus = match self.busy {
                     Busy::Restore => Focus::Restore,
+                    Busy::RestoreStock => Focus::RestoreStock,
                     Busy::Jailbreak => Focus::Flash,
                     _ => Focus::TakeBackup,
                 };

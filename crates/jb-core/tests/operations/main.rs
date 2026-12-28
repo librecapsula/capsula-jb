@@ -11,7 +11,7 @@ use jb_core::firmware::{self, BootSlot, FirmwareInfo};
 use jb_core::model::Model;
 use jb_core::overlay::OverlayFile;
 use jb_core::progress::ProgressFn;
-use jb_core::scenario::{BackupState, Platform, Prepared, RestoreItem, RestoreSet};
+use jb_core::scenario::{BackupState, Platform, Prepared, RecoverySource, RestoreItem, RestoreSet};
 use jb_core::session::Identity;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -31,6 +31,9 @@ enum Call {
     Update(BootSlot),
     Write,
     SelectImages,
+    WriteStock,
+    CheckRecoveryBackup,
+    RecoverBackup,
     Restore(Vec<String>),
     Reboot,
     WaitForAdb,
@@ -55,6 +58,7 @@ struct Device {
     trace: Trace,
     absent: bool,
     fail_update: bool,
+    recovery: bool,
     connection_errors: VecDeque<ConnectError>,
     // Optional on-disk capture and the devinfo to publish on first backup.
     capture: Option<(PathBuf, &'static str)>,
@@ -79,8 +83,12 @@ impl Backend for Device {
             return Err(error);
         }
         Ok(Identity {
-            model: Model::Capsula,
-            key: SERIAL.into(),
+            model: if self.recovery {
+                Model::CapsulaMiniAmlogic
+            } else {
+                Model::Capsula
+            },
+            serial: SERIAL.into(),
             firstgen: false,
             caveats: vec![],
         })
@@ -95,6 +103,13 @@ impl Backend for Device {
 impl Platform for Device {
     fn read_firmware(&mut self, _: ProgressFn) -> Result<Option<FirmwareInfo>> {
         self.trace.push(Call::ReadFirmware);
+        if self.recovery {
+            return Err(firmware::RecoveryAvailable {
+                reason: "Alpine",
+                size: 5678,
+            }
+            .into());
+        }
         let Some((slot, version)) = self.live else {
             return Ok(None);
         };
@@ -185,6 +200,23 @@ impl Platform for Device {
         self.trace.push(Call::Restore(
             items.iter().map(|item| item.partition.clone()).collect(),
         ));
+        Ok(())
+    }
+
+    fn verify_recovery_backup(
+        &self,
+        entry: &backup_catalog::BackupEntry,
+        _: &FirmwareInfo,
+    ) -> Result<()> {
+        self.trace.push(Call::CheckRecoveryBackup);
+        Ok(entry.verify()?)
+    }
+
+    fn write_recovery(&mut self, source: RecoverySource<'_>, _: ProgressFn) -> Result<()> {
+        self.trace.push(match source {
+            RecoverySource::Ota => Call::WriteStock,
+            RecoverySource::Backup { .. } => Call::RecoverBackup,
+        });
         Ok(())
     }
 

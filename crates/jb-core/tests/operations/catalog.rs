@@ -11,7 +11,7 @@ pub(super) fn manifest(model: Model) -> BackupManifest {
     BackupManifest {
         format: FORMAT,
         model,
-        key: SERIAL.into(),
+        serial: SERIAL.into(),
         created_utc: "2026-01-01T00:00:00Z".into(),
         tool_version: "test".into(),
         status: Status::Complete,
@@ -103,12 +103,16 @@ fn legacy_dump_without_a_v2_manifest_is_invisible() {
 }
 
 #[test]
-fn lookup_requires_both_model_and_device_key_even_after_a_directory_move() {
+fn lookup_requires_both_model_and_serial_even_after_a_directory_move() {
     let root = tempdir().unwrap();
     for &model in Model::ALL {
         let dir = root.path().join(model.name()).join(SERIAL);
         fs::create_dir_all(&dir).unwrap();
         backup_catalog::publish(&dir, manifest(model)).unwrap();
+        let json: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.join(backup_catalog::MANIFEST)).unwrap()).unwrap();
+        assert_eq!(json["serial"], SERIAL);
+        assert!(json.get("key").is_none());
         let entry = backup_catalog::open(root.path(), model, SERIAL).unwrap();
         assert_eq!(entry.manifest.model, model);
     }

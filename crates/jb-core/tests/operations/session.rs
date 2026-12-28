@@ -25,7 +25,7 @@ fn connected(session: &Session) -> BackupState {
     let Event::DeviceConnected { identity } = next(session) else {
         panic!("no identity")
     };
-    assert_eq!(identity.key, SERIAL);
+    assert_eq!(identity.serial, SERIAL);
     let Event::BackupState(state) = next(session) else {
         panic!("no backup state")
     };
@@ -277,7 +277,7 @@ fn update_consent_covers_the_slot_and_userdata_with_one_reboot() {
         assert_eq!(update.slot(), BootSlot::B);
         assert!(update.description().contains("Capsule-14"));
         assert!(update.description().contains("32.7-prod"));
-        assert!(!plan.fresh && !plan.restore);
+        assert!(!plan.fresh && plan.kind == jb_core::scenario::WriteKind::Jailbreak);
         reply.send(decision).unwrap();
         let mut expected = Vec::new();
         if decision == Decision::Proceed {
@@ -464,4 +464,203 @@ fn only_the_current_reconnect_can_be_cancelled() {
     assert!(current.cancel());
     assert!(device.finish(&report).is_err());
     assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn stock_recovery_requires_its_own_confirmation_and_skips_backup_overlay_and_adb() {
+    use jb_core::firmware::RecoveryAvailable;
+    use jb_core::scenario::WriteKind;
+    for (inspect, decision) in [
+        (true, Decision::Abort),
+        (true, Decision::Proceed),
+        (false, Decision::Proceed),
+    ] {
+        let device = Device {
+            recovery: true,
+            ..Device::default()
+        };
+        let trace = device.trace.clone();
+        let session = Session::spawn(Box::new(device), None);
+        connected(&session);
+        if inspect {
+            session.command(Command::InspectDevice);
+            assert!(finished(&session).unwrap_err().is::<RecoveryAvailable>());
+            session.command(Command::InspectBackup);
+            finished(&session).unwrap();
+        }
+        session.command(Command::RestoreStock);
+        let Event::ConfirmRequested { plan, reply } = next(&session) else {
+            panic!("expected confirmation")
+        };
+        assert_eq!(trace.take(), [Call::ReadFirmware]);
+        assert_eq!(plan.kind, WriteKind::RestoreStock);
+        assert!(plan.no_backup && plan.fresh && plan.update.is_none());
+        assert_eq!(plan.size, 5678);
+        reply.send(decision).unwrap();
+        if decision == Decision::Proceed {
+            finished(&session).unwrap();
+            assert_eq!(trace.take(), [Call::WriteStock, Call::Reboot]);
+        } else {
+            assert!(finished(&session).is_err());
+            assert!(trace.take().is_empty());
+        }
+    }
+}
+
+#[test]
+fn unknown_mini_stops_before_automatic_backup_or_jailbreak_confirmation() {
+    let device = Device {
+        recovery: true,
+        ..Device::default()
+    };
+    let trace = device.trace.clone();
+    let session = Session::spawn(Box::new(device), None);
+    connected(&session);
+    session.command(Command::Jailbreak(Params::default()));
+    assert!(
+        finished(&session)
+            .unwrap_err()
+            .is::<jb_core::firmware::RecoveryAvailable>()
+    );
+    assert_eq!(trace.take(), [Call::ReadFirmware]);
+}
+
+#[test]
+fn rockchip_never_offers_mini_recovery() {
+    let device = Device::default();
+    let trace = device.trace.clone();
+    let session = Session::spawn(Box::new(device), None);
+    connected(&session);
+    session.command(Command::RestoreStock);
+    assert!(finished(&session).is_err());
+    assert!(trace.take().is_empty());
+}
+
+fn recovery_device(dir: &std::path::Path) -> Device {
+    let mut entry = catalog::publish_system(dir, "41.4");
+    entry.manifest.model = jb_core::model::Model::CapsulaMiniAmlogic;
+    jb_core::backup_catalog::publish(dir, entry.manifest).unwrap();
+    Device {
+        recovery: true,
+        capture: Some((dir.to_owned(), "41.4")),
+        ..Device::default()
+    }
+}
+
+#[test]
+fn restore_uses_the_local_capture_for_layout_recovery_with_or_without_preview() {
+    use jb_core::scenario::WriteKind;
+    for (preview, decision) in [
+        (false, Decision::Proceed),
+        (true, Decision::Proceed),
+        (true, Decision::Abort),
+    ] {
+        let dir = tempdir().unwrap();
+        let device = recovery_device(dir.path());
+        let trace = device.trace.clone();
+        let session = Session::spawn(Box::new(device), None);
+        connected(&session);
+        if preview {
+            session.command(Command::InspectDevice);
+            assert!(
+                finished(&session)
+                    .unwrap_err()
+                    .is::<jb_core::firmware::RecoveryAvailable>()
+            );
+            session.command(Command::InspectBackup);
+            assert!(
+                matches!(next(&session), Event::RecoveryBackupReady { version } if version == "41.4")
+            );
+            finished(&session).unwrap();
+            assert_eq!(
+                trace.take(),
+                [Call::ReadFirmware, Call::CheckRecoveryBackup]
+            );
+        }
+        session.command(Command::Restore);
+        let Event::ConfirmRequested { plan, reply } = next(&session) else {
+            panic!("expected confirmation")
+        };
+        assert_eq!(plan.kind, WriteKind::RecoverBackup);
+        assert!(plan.mode.contains("41.4"));
+        assert!(!plan.mode.contains("28.7-prod"));
+        assert!(!plan.fresh && !plan.no_backup && plan.update.is_none());
+        assert_eq!(plan.size, 5678);
+        assert_eq!(plan.partition, "boot_a, boot_b, system_a, system_b, data");
+        let before = trace.take();
+        if preview {
+            assert_eq!(before, [Call::CheckRecoveryBackup]);
+        } else {
+            assert_eq!(before, [Call::ReadFirmware, Call::CheckRecoveryBackup]);
+        }
+        reply.send(decision).unwrap();
+        if decision == Decision::Proceed {
+            finished(&session).unwrap();
+            assert_eq!(trace.take(), [Call::RecoverBackup, Call::Reboot]);
+        } else {
+            assert!(finished(&session).is_err());
+            assert!(trace.take().is_empty());
+        }
+    }
+}
+
+#[test]
+fn bad_capture_never_substitutes_ota_and_does_not_block_explicit_ota() {
+    let dir = tempdir().unwrap();
+    let device = recovery_device(dir.path());
+    let trace = device.trace.clone();
+    std::fs::write(dir.path().join("system_b.img"), b"broken").unwrap();
+    let session = Session::spawn(Box::new(device), None);
+    connected(&session);
+    session.command(Command::InspectDevice);
+    assert!(finished(&session).is_err());
+    session.command(Command::InspectBackup);
+    assert!(finished(&session).is_err());
+    session.command(Command::Restore);
+    assert!(finished(&session).is_err());
+    assert_eq!(
+        trace.take(),
+        [
+            Call::ReadFirmware,
+            Call::CheckRecoveryBackup,
+            Call::CheckRecoveryBackup
+        ]
+    );
+    session.command(Command::RestoreStock);
+    let Event::ConfirmRequested { plan, reply } = next(&session) else {
+        panic!("no OTA prompt")
+    };
+    assert_eq!(plan.kind, jb_core::scenario::WriteKind::RestoreStock);
+    reply.send(Decision::Proceed).unwrap();
+    finished(&session).unwrap();
+    assert_eq!(
+        trace.take(),
+        [Call::ReadFirmware, Call::WriteStock, Call::Reboot]
+    );
+}
+
+#[test]
+fn layout_recovery_requires_this_speakers_complete_backup() {
+    use jb_core::backup_catalog::{self, Status};
+    for kind in ["absent", "partial", "wrong serial", "wrong model"] {
+        let dir = tempdir().unwrap();
+        let device = recovery_device(dir.path());
+        let trace = device.trace.clone();
+        let mut m = backup_catalog::read(dir.path()).unwrap().manifest;
+        match kind {
+            "absent" => std::fs::remove_file(dir.path().join(backup_catalog::MANIFEST)).unwrap(),
+            "partial" => m.status = Status::Partial,
+            "wrong serial" => m.serial = "other".into(),
+            "wrong model" => m.model = jb_core::model::Model::Capsula,
+            _ => unreachable!(),
+        }
+        if kind != "absent" {
+            backup_catalog::publish(dir.path(), m).unwrap();
+        }
+        let session = Session::spawn(Box::new(device), None);
+        connected(&session);
+        session.command(Command::Restore);
+        assert!(finished(&session).is_err(), "{kind}");
+        assert_eq!(trace.take(), [Call::ReadFirmware]);
+    }
 }

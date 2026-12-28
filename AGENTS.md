@@ -66,7 +66,7 @@ jb-rockchip → rockusb, jb-amlogic → amlogic
   в `backup.json`, `from_name()`/`names()` — парсинг и словарь для
   сообщений; новое место, где перечисляются колонки, — только здесь),
   `session` (событийная модель: воркер владеет одним выбранным бэкендом,
-  команды `Command::{Jailbreak,Backup,InspectDevice,InspectBackup,Restore}` и события
+  команды `Command::{Jailbreak,Backup,InspectDevice,InspectBackup,Restore,RestoreStock}` и события
   `Event::{WaitingForDevice,Connecting,DeviceConnected,BackupState,
   Progress,ConfirmRequested,AttentionRequested,ConnectFailed,Finished}` —
   `Connecting` = устройство найдено, идёт bring-up;
@@ -113,7 +113,7 @@ jb-rockchip → rockusb, jb-amlogic → amlogic
   v2 лениво при первом открытии), UBIFS-сборка образа data
   (`data_image`), оконная запись (`write`), пасстру-диагностика
   (`diag`); в `platform` — реализация `Backend`+`Platform`
-  (connect = ловля окна + съём окружения → deviceid).
+  (connect = ловля окна + съём окружения → серийный номер).
 - **jb-cli** — только бинарник: аргументы, фабрика платформ
   (`backend::for_model`; модель указывается ДО старта сессии — в CLI
   обязательный для сценариевых команд `--model capsula |
@@ -132,7 +132,7 @@ jb-rockchip → rockusb, jb-amlogic → amlogic
   (`--yes`/`--wait`/...) — `global = true`, работают до и после
   подкоманды. Офлайн-подкоманды (без устройства и сессии):
   `backups [--verify]` — листинг каталога (CLI-двойник панели бэкапов
-  GUI), `backup-delete <model> <key>` — удаление с тем же [y/N]
+  GUI), `backup-delete <model> <serial>` — удаление с тем же [y/N]
   подтверждением; каждое действие GUI имеет CLI-эквивалент.
 - **jb-gui** — основной интерфейс на Iced 0.14 с программной
   отрисовкой Tiny Skia (Linux X11 и Wayland, macOS, Windows).
@@ -160,8 +160,8 @@ jb-rockchip → rockusb, jb-amlogic → amlogic
 
 ## Подкоманды сценария
 
-Соединение (`Backend::connect`: bring-up + идентичность — серийник или
-deviceid, firstgen-флаг) делает воркер сессии до всяких команд; перед
+До выполнения команд воркер сессии вызывает `Backend::connect` и получает
+модель, серийный номер и флаг первого поколения. Перед
 connect воркер эмитит `Event::Connecting` (GUI показывает экран
 «подготавливаем колонку», CLI — строку в лог). В `ConnectError`
 исход `WaitEnded` завершает ожидание по отмене или тайм-ауту без
@@ -191,6 +191,8 @@ GUI — модал «Ошибка подключения» (кнопка «Пр�
   `Platform::wait_for_adb`. На обеих платформах `ADB_STABLE` задаёт
   10 секунд непрерывного присутствия на USB. При `--no-adbd` и
   восстановлении ADB не требуется.
+  Перед автоматическим бэкапом Мини также требуется успешное чтение
+  прошивки с колонки, чтобы не принять неизвестную систему за исходную.
   `Platform::read_firmware` читает активный `system` по живому
   `misc` (Rockchip) или окружению U-Boot (Amlogic). GUI использует
   результат начальной проверки в той же сессии, CLI читает его перед
@@ -204,9 +206,24 @@ GUI — модал «Ошибка подключения» (кнопка «Пр�
   `jb-amlogic::swupdate` читает CPIO и упаковывает rootfs.ubifs в UBI
   по параметрам активного тома колонки. Записываются system и boot. Обе платформы
   сверяют слот, проверяют запись чтением и сохраняют второй слот.
+- На Мини с неопознанной системой команды `restore` и `restore-stock`
+  используют общий сценарий `recover_layout` только после `RecoveryAvailable`.
+  На Alpine не читать `system` и не использовать целевую карту для захвата.
+  Для `restore` требуется полный бэкап этой колонки с совпадающими BBT и
+  разметкой. Показать версию активного на момент захвата слота. Проверять
+  размеры и суммы образов без разбора файловой системы data.
+  Для `restore-stock` проверить пакет SWUpdate и создать чистый data.
+  Источник выбирает пользователь. При ошибке перехода на другой источник нет.
+  До стирания загрузить и сверить все пять образов. Записать неактивные
+  system и boot, data и активные system и boot. Проверить чтением и сверить
+  оба DTB до возврата штатной команды загрузки через `saveenv`. Не трогать
+  misc, tpl, bootloader и сырые служебные области. Тесты без USB
+  `real_backup_recovery_from_alpine` и `real_stock_recovery_from_alpine`
+  принимают каталог захвата через `CAPSULA_TEST_MINI_BACKUP` и локальный пакет
+  через `CAPSULA_TEST_MINI_OTA` соответственно.
 - `backup` — ensure_backup (захват, на колонку не пишется) → отчёт
   платформы;
-- `restore` открывает существующий бэкап через `restore_set` без
+- При штатной разметке `restore` открывает бэкап через `restore_set` без
   вызова `ensure_backup`, чтобы не заменить точку восстановления
   (верифицированный захват обязателен, общий `RestoreSet::from_verified`
   отбирает только целые образы — нецелые (маска 0xCC первого поколения, бед-блоки amlogic)
@@ -378,7 +395,7 @@ Protocol Specification» (AML-A113X-USB-1.0), pyamlboot и дизасму
   (проверено на живой плате: `run try_auto_burn`, port reset,
   правки bootcmd — переэнумерации нет), окно = холодное включение.
 - После прошивки ADB-гаджет Mini имеет VID:PID `18d1:4e26`. В
-  `amlogic::monitor` USB-серийник сверяется с `deviceid` из U-Boot
+  `amlogic::monitor` серийный номер USB сверяется с номером из U-Boot
   без учёта регистра. Пропадание, смена USB-устройства или ошибка
   перечисления сбрасывают отсчёт. `amlogic::present()` по-прежнему
   ищет только download-режим `1b8e:c003`.
@@ -426,7 +443,7 @@ Protocol Specification» (AML-A113X-USB-1.0), pyamlboot и дизасму
 - Подтверждённые участки докачки проверяются по SHA256 перед продолжением.
   Потеря USB при проверке записи разрешает повторное чтение. Отказ
   команды или несовпадение байтов останавливает работу. После переподключения
-  проверяются `deviceid` и BBT.
+  проверяются серийный номер и BBT.
 - Полный захват — чекпоинт-цикл (`jb_amlogic::capture`: `open_or_start`
   + повтор `capture_pass`; бюджетов нет — проход длится до конца или до
   смерти сессии): окружение u-boot, **BBT (`reserved-bbt.bin`) и
@@ -441,7 +458,7 @@ Protocol Specification» (AML-A113X-USB-1.0), pyamlboot и дизасму
   `.gpt.bin`), человекочитаемая `partition_table.tsv` того же формата,
   что GPT-вывод rockchip (idx, name, first LBA, sectors — физические
   смещения/размеры по BBT, units точные), плюс env.txt/env-export.bin и
-  reserved-области; в `backup/capsula-mini-amlogic/<deviceid>/` (раскладка v2,
+  reserved-области; в `backup/capsula-mini-amlogic/<серийник>/` (раскладка v2,
   см. «Бэкапы: раскладка v2 и каталог»). Внутри `manifest.json`
   (**schema 3**: физическая разметка + reserved + контрольные суммы;
   verify перепроверяет device.dtb + `reserved-bbt.bin` → физическую
@@ -556,12 +573,13 @@ Zadig), сессия следит за шиной и перевязывает у
 ## Бэкапы: раскладка v2 и каталог
 
 Бэкапы лежат в `backup/capsula/<серийник>/` на Rockchip и
-`backup/capsula-mini-amlogic/<deviceid>/` на Amlogic. При подключении
-Rockchip ключ берётся из персоны лоадера 330d. Amlogic читает
-`deviceid` из окружения U-Boot и сверяет его при повторном подключении.
+`backup/capsula-mini-amlogic/<серийник>/` на Amlogic. У обеих моделей
+серийный номер доступен в `Identity.serial`. Для Rockchip его сообщает
+лоадер 330d. На Amlogic программа читает серийный номер из окружения
+U-Boot и сверяет его при повторном подключении.
 
 Единый манифест завершённого бэкапа — **`backup.json` (формат v2)**:
-модель, ключ, дата, статус `complete|partial` (+заметки: 0xCС первого
+модель, серийный номер (поле `serial` в JSON), дата, статус `complete|partial` (+заметки: 0xCС первого
 поколения, бед-блоки), образы разделов с sha256/размером/признаком
 целостности, метаданные (rockchip: gpt/таблица/serial/idblock —
 idblock это таблица загрузочных образов BootROM на LBA 0x40, вне

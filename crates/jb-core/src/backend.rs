@@ -69,7 +69,7 @@ pub trait Backend: Platform + Send {
     }
 
     /// Bring the device into a working session and identify it: the
-    /// column model, the backup key (serial / deviceid), the first-gen
+    /// speaker model, serial number, the first-gen
     /// flag. Identity-only — no dump, no writes; the backup is settled
     /// later by [`crate::scenario::Platform::ensure_backup`]. May take
     /// long (driver installs, a loader download into RAM); the worker

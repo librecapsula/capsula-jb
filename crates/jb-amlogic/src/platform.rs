@@ -15,6 +15,8 @@
 //! storage commands. There is no signed WinUSB package for 1b8e:c003:
 //! on Windows the board is moved to WinUSB once, manually (Zadig).
 
+mod recovery;
+
 use crate::capture::{self, BackupReport, OpenedCapture, Pass, Status};
 use crate::env;
 use crate::write::{WriteState, verify_pass, write_data_pass};
@@ -22,6 +24,7 @@ use amlogic::bbt::{BadBlockTable, ResolvedPartition};
 use amlogic::{AmlogicSession, NusbTransport, Transport};
 use anyhow::{Context, Result, anyhow, bail};
 use jb_core::backend::{Backend, ConnectError, DeviceDisconnected};
+use jb_core::backup_catalog::BackupEntry;
 use jb_core::backup_store::read_verified;
 use jb_core::config::Config;
 use jb_core::firmware::{BootSlot, FirmwareInfo, MAX_SYSTEM_SIZE};
@@ -29,7 +32,7 @@ use jb_core::format::humansize;
 use jb_core::model::Model;
 use jb_core::overlay::OverlayFile;
 use jb_core::progress::{DeviceWait, Progress, ProgressFn};
-use jb_core::scenario::{BackupState, Platform, Prepared, RestoreItem, RestoreSet};
+use jb_core::scenario::{BackupState, Platform, Prepared, RecoverySource, RestoreItem, RestoreSet};
 use jb_core::session::Identity;
 use std::cell::Cell;
 use std::collections::HashSet;
@@ -64,6 +67,8 @@ const MAX_STALLED_WINDOWS: u32 = 3;
 struct LiveLayout {
     bbt: BadBlockTable,
     partitions: Vec<ResolvedPartition>,
+    /// A target map only. Never use it for capture, patching or a full-device restore.
+    recovery: Option<&'static str>,
 }
 
 enum PreflightError {
@@ -115,9 +120,9 @@ struct RestorePlan {
 impl RestorePlan {
     fn prepare(
         entry: jb_core::backup_catalog::BackupEntry,
-        deviceid: &str,
+        serial: &str,
     ) -> Result<(Self, RestoreSet)> {
-        let bbt = capture::verify_restore(&entry, deviceid)
+        let bbt = capture::verify_restore(&entry, serial)
             .context("проверка колонки, разметки, состава и SHA256 захвата")?;
         let mut set = RestoreSet::from_verified(entry);
         // Keep the boot stages intact until all other partitions passed read-back.
@@ -216,7 +221,7 @@ where
                 last = last.max(now);
                 if stalls >= MAX_STALLED_WINDOWS {
                     // Do NOT put the session back: after a reconnect it
-                    // may have failed before deviceid verification.
+                    // may have failed before serial verification.
                     drop(s);
                     bail!(
                         "окна идут, а захват стоит на месте ({now} байт): {reason}\n  \
@@ -246,7 +251,7 @@ fn capture_env(
             Err(e) => {
                 attempts += 1;
                 if attempts >= 3 {
-                    return Err(e).context("съём окружения (identity)");
+                    return Err(e).context("чтение окружения U-Boot");
                 }
                 log::warn!("съём окружения не удался ({e:#}) — перезаход в окно");
                 s = reconnect_window(s, progress)?;
@@ -386,13 +391,12 @@ impl Backend for Amlogic {
         // death at this step is a normal re-entry, this is still only
         // the first window
         let (s, env_raw) = capture_env(s, progress)?;
-        let deviceid = capture::device_id(&env_raw).context("съём окружения (identity)")?;
-        log::info!("deviceid колонки: {deviceid}");
+        let serial = capture::serial_number(&env_raw).context("чтение окружения U-Boot")?;
         self.session = Some(s);
         self.env_raw = Some(env_raw);
         Ok(Identity {
             model: Model::CapsulaMiniAmlogic,
-            key: deviceid,
+            serial,
             firstgen: false,
             caveats: vec![],
         })
@@ -410,7 +414,20 @@ impl Platform for Amlogic {
             Self::reconnect_verified(old, env, &live, progress)
         })?;
         self.session = Some(s);
-        let info = FirmwareInfo::from_device(slot, &image, crate::firmware::read_devinfo)?;
+        let info = match FirmwareInfo::from_device(slot, &image, crate::firmware::read_devinfo) {
+            Ok(info) => info,
+            Err(e) => {
+                // A full, successful NAND read with an unrecognised payload.
+                // USB/ECC errors above never become a recovery offer.
+                env::require_mini(env)?;
+                return Err(e.context(live.offer("В активном system не найдена штатная прошивка.")));
+            }
+        };
+        anyhow::ensure!(
+            info.platform == recovery::PLATFORM,
+            "неподдерживаемая платформа {}",
+            info.platform
+        );
         if info.check_version().is_err() {
             // An unsupported volume layout prevents an update, but does
             // not invalidate the firmware version we just read.
@@ -480,10 +497,10 @@ impl Platform for Amlogic {
         let Some(env_raw) = &self.env_raw else {
             return BackupState::None;
         };
-        let Ok(deviceid) = capture::device_id(env_raw) else {
+        let Ok(serial) = capture::serial_number(env_raw) else {
             return BackupState::None;
         };
-        capture::peek_backup_state(&backup_root(), &deviceid)
+        capture::peek_backup_state(&backup_root(), &serial)
     }
 
     fn data_size(&mut self, progress: ProgressFn) -> Result<u64> {
@@ -522,9 +539,8 @@ impl Platform for Amlogic {
     }
 
     fn describe_restore(&self) -> String {
-        "все целые разделы из верифицированного захвата (AML-reserved и \
-         окружение device-уникальны и не прошиваются) — оверлей \
-         джейлбрейка и всё, что записано после захвата, будет затёрто"
+        "Программа восстановит все целые разделы из бэкапа. Служебные области AML и окружение U-Boot сохранятся. \
+         Изменения после создания бэкапа будут потеряны."
             .into()
     }
 
@@ -559,7 +575,7 @@ impl Platform for Amlogic {
             bail!("для обновления нужен полный бэкап");
         };
         let entry = jb_core::backup_catalog::read(dir).context("не удалось открыть бэкап")?;
-        entry.ensure_identity(Model::CapsulaMiniAmlogic, &capture::device_id(env)?)?;
+        entry.ensure_identity(Model::CapsulaMiniAmlogic, &capture::serial_number(env)?)?;
         let layout = self
             .last_live
             .as_ref()
@@ -608,20 +624,17 @@ impl Platform for Amlogic {
     fn restore_set(&mut self) -> Result<RestoreSet> {
         self.restore = None;
         let env_raw = self.env_raw.clone().context(DeviceDisconnected)?;
-        let deviceid = capture::device_id(&env_raw)?;
-        let entry = jb_core::backup_catalog::open(
-            Path::new("backup"),
-            Model::CapsulaMiniAmlogic,
-            &deviceid,
-        )
-        .ok_or_else(|| {
-            anyhow!(
-                "восстановление невозможно: нет верифицированного захвата {} \
+        let serial = capture::serial_number(&env_raw)?;
+        let entry =
+            jb_core::backup_catalog::open(Path::new("backup"), Model::CapsulaMiniAmlogic, &serial)
+                .ok_or_else(|| {
+                    anyhow!(
+                        "восстановление невозможно: нет верифицированного захвата {} \
                      для этой колонки; сначала снимите его — capsula-jb backup",
-                deviceid
-            )
-        })?;
-        let (plan, set) = RestorePlan::prepare(entry, &deviceid)?;
+                        serial
+                    )
+                })?;
+        let (plan, set) = RestorePlan::prepare(entry, &serial)?;
         self.restore = Some(plan);
         Ok(set)
     }
@@ -639,6 +652,22 @@ impl Platform for Amlogic {
         }
         self.session = Some(s);
         Ok(())
+    }
+
+    fn verify_recovery_backup(&self, entry: &BackupEntry, info: &FirmwareInfo) -> Result<()> {
+        anyhow::ensure!(
+            info.platform == recovery::PLATFORM,
+            "в бэкапе другая платформа"
+        );
+        let raw = self.env_raw.as_deref().context(DeviceDisconnected)?;
+        self.last_live
+            .as_ref()
+            .context("нет проверенной разметки Mini")?
+            .verify_backup(entry, raw)
+    }
+
+    fn write_recovery(&mut self, source: RecoverySource<'_>, progress: ProgressFn) -> Result<()> {
+        self.recover_layout(source, progress)
     }
 
     fn finish(&mut self, _progress: ProgressFn) -> Result<()> {
@@ -663,10 +692,11 @@ impl Platform for Amlogic {
     }
 
     fn wait_for_adb(&self, stable: Duration) -> Result<()> {
-        let id = capture::device_id(self.env_raw.as_deref().context("нет окружения колонки")?)?;
-        log::info!("жду ADB-гаджет 18d1:4e26 колонки {id} на USB");
-        amlogic::monitor::wait_gadget_stable(&id, stable, self.wait).with_context(|| {
-            format!("после записи не удалось подтвердить стабильное подключение ADB колонки {id}. Проверьте загрузку колонки и USB-кабель")
+        let serial =
+            capture::serial_number(self.env_raw.as_deref().context("нет окружения колонки")?)?;
+        log::info!("жду ADB-гаджет 18d1:4e26 колонки {serial} на USB");
+        amlogic::monitor::wait_gadget_stable(&serial, stable, self.wait).with_context(|| {
+            format!("после записи не удалось подтвердить стабильное подключение ADB колонки {serial}. Проверьте загрузку колонки и USB-кабель")
         })
     }
 
@@ -768,6 +798,11 @@ fn read_active_system<T: Transport>(
 trait PreflightSession {
     fn preflight_bbt(&mut self) -> amlogic::Result<Vec<u8>>;
     fn preflight_dtb(&mut self, slot: &str) -> amlogic::Result<Vec<u8>>;
+    fn preflight_boot_magic(
+        &mut self,
+        bbt: &BadBlockTable,
+        part: &ResolvedPartition,
+    ) -> amlogic::Result<bool>;
     fn preflight_size(&mut self, name: &str, max_physical: u32) -> amlogic::Result<usize>;
     fn preflight_env(&mut self) -> anyhow::Result<Vec<u8>>;
 }
@@ -779,6 +814,30 @@ impl<T: Transport> PreflightSession for AmlogicSession<T> {
 
     fn preflight_dtb(&mut self, slot: &str) -> amlogic::Result<Vec<u8>> {
         self.read_dtb(slot)
+    }
+
+    fn preflight_boot_magic(
+        &mut self,
+        bbt: &BadBlockTable,
+        part: &ResolvedPartition,
+    ) -> amlogic::Result<bool> {
+        let mut header = Vec::new();
+        let size = amlogic::nand::PAGE_SIZE;
+        self.read_nand_good_runs(
+            bbt,
+            part.off,
+            part.physical_size,
+            0,
+            size,
+            &mut header,
+            &|_| {},
+        )?;
+        if header.len() != size as usize {
+            return Err(amlogic::Error::InvalidResponse(
+                "неполный заголовок boot".into(),
+            ));
+        }
+        Ok(header.starts_with(b"ANDROID!"))
     }
 
     fn preflight_size(&mut self, name: &str, max_physical: u32) -> amlogic::Result<usize> {
@@ -807,54 +866,92 @@ fn live_layout_once_with<S: PreflightSession>(
     })?;
     let env_text = capture::environment_text(env_raw)
         .map_err(|e| PreflightError::Fatal(e.context("окружение u-boot")))?;
+    let bootcmd = env::value(env_text, "bootcmd");
+    let mut reason = (bootcmd != Some(env::STOCK_BOOT))
+        .then_some("Не удалось определить текущую разметку разделов.");
     let mut blob = None;
-    let mut last_fatal = None;
-    for slot in capture::dtb_slots(Some(env_text)) {
-        match s.preflight_dtb(slot) {
-            Ok(b) => {
-                log::info!("amlogic: таблица разделов из DTB {slot}");
-                blob = Some(b);
-                break;
+    let mut missing = Vec::new();
+    // Alpine places raw Image bytes at boot_a. Do not feed them to
+    // imgread or interpret its UBI as the stock active system.
+    if bootcmd != Some(env::ALPINE_BOOT) {
+        for slot in capture::dtb_slots(Some(env_text)) {
+            match s.preflight_dtb(slot) {
+                Ok(b) => {
+                    log::info!("amlogic: таблица разделов из DTB {slot}");
+                    blob = Some(b);
+                    break;
+                }
+                Err(amlogic::Error::MissingDtb(_)) => {
+                    missing.push(slot);
+                    reason = Some("В загрузочном образе нет штатной таблицы разделов.");
+                }
+                Err(e) => return Err(classify_amlogic_error(e, &format!("чтение DTB {slot}"))),
             }
-            Err(e) => match classify_amlogic_error(e, &format!("чтение DTB {slot}")) {
-                PreflightError::Window(e) => return Err(PreflightError::Window(e)),
-                PreflightError::Fatal(e) => last_fatal = Some(e),
-            },
         }
     }
-    let blob = blob.ok_or_else(|| {
-        PreflightError::Fatal(
-            last_fatal.unwrap_or_else(|| anyhow!("чтение DTB не удалось: нет слота")),
-        )
-    })?;
-    let partitions =
-        capture::checked_layout(
-            &blob,
-            &bbt,
-            |name, bound| Ok(s.preflight_size(name, bound)?),
-        )
-        .map_err(|e| classify_anyhow_error(e, "проверка разметки по DTB и BBT"))?;
-    Ok(LiveLayout { bbt, partitions })
+    if reason.is_some() {
+        env::require_mini(env_raw).map_err(PreflightError::Fatal)?;
+    }
+    let size = |name: &str, bound| Ok(s.preflight_size(name, bound)?);
+    let partitions = match blob {
+        // A readable but foreign DTB is never grounds to use the fallback.
+        Some(blob) => capture::checked_layout(&blob, &bbt, size),
+        None => capture::checked_stock_layout(&bbt, size),
+    }
+    .map_err(|e| classify_anyhow_error(e, "проверка разметки по DTB и BBT"))?;
+    // A failed imgread alone might be an ECC error, or a busy loader.
+    // Require a successful, independent NAND read showing a non-stock header.
+    for slot in missing {
+        let part = partitions
+            .iter()
+            .find(|p| p.name == slot)
+            .expect("checked Mini layout");
+        if s.preflight_boot_magic(&bbt, part)
+            .map_err(|e| classify_amlogic_error(e, "проверка заголовка boot"))?
+        {
+            return Err(PreflightError::Fatal(anyhow!(
+                "{slot} содержит заголовок Android, но U-Boot не прочитал DTB. Проверьте загрузчик и состояние NAND."
+            )));
+        }
+    }
+    Ok(LiveLayout {
+        bbt,
+        partitions,
+        recovery: reason,
+    })
 }
 
-/// Re-read the environment/deviceid and (when expected) the BBT after
+/// Re-read the serial number from the environment and (when expected) the BBT after
 /// a reconnect; used by preflight retry and windowed writes.
 fn verify_reconnect_identity_bbt_with<S: PreflightSession>(
     expected_env_raw: &[u8],
     s: &mut S,
     expected_bbt: Option<&BadBlockTable>,
 ) -> std::result::Result<(), PreflightError> {
-    let expected_id = capture::device_id(expected_env_raw)
-        .map_err(|e| PreflightError::Fatal(e.context("deviceid сохранённого окружения")))?;
+    let expected_serial = capture::serial_number(expected_env_raw).map_err(|e| {
+        PreflightError::Fatal(e.context("серийный номер из сохранённого окружения"))
+    })?;
     let fresh_env = s
         .preflight_env()
         .map_err(|e| classify_anyhow_error(e, "съём окружения после переподключения"))?;
-    let fresh_id = capture::device_id(&fresh_env)
-        .map_err(|e| PreflightError::Fatal(e.context("deviceid после переподключения")))?;
-    if fresh_id != expected_id {
+    let fresh_serial = capture::serial_number(&fresh_env)
+        .map_err(|e| PreflightError::Fatal(e.context("серийный номер после переподключения")))?;
+    if fresh_serial != expected_serial {
         return Err(PreflightError::Fatal(anyhow!(
-            "после переподключения на шине другая колонка ({fresh_id} вместо {expected_id}) — \
+            "после переподключения на шине другая колонка ({fresh_serial} вместо {expected_serial}) — \
              продолжать нельзя"
+        )));
+    }
+    if env::value(
+        capture::environment_text(expected_env_raw).map_err(PreflightError::Fatal)?,
+        "bootcmd",
+    ) != env::value(
+        capture::environment_text(&fresh_env).map_err(PreflightError::Fatal)?,
+        "bootcmd",
+    ) || (env::require_mini(expected_env_raw).is_ok() && env::require_mini(&fresh_env).is_err())
+    {
+        return Err(PreflightError::Fatal(anyhow!(
+            "после переподключения изменилось окружение загрузчика"
         )));
     }
     // A cold re-entry can change the boot decision even on the same board.
@@ -885,7 +982,7 @@ fn verify_reconnect_identity_bbt_with<S: PreflightSession>(
 
 /// Preflight with reconnect retry on transport/window loss only.
 /// Layout/BBT/store-size mismatches stay fatal immediately. A fresh
-/// session is exposed to layout reads only AFTER its deviceid (and a
+/// session is exposed to layout reads only AFTER its serial (and a
 /// known BBT) has been verified; a fatal verification error drops the
 /// unverified session instead of leaving it in the slot for reuse.
 fn preflight_live_layout_loop<S: PreflightSession, R>(
@@ -949,6 +1046,14 @@ impl Amlogic {
     /// Preflight the live layout, retrying after reconnect on
     /// transport/window loss only.
     fn preflight_live_layout(&mut self, progress: ProgressFn) -> Result<LiveLayout> {
+        let live = self.probe_layout(progress)?;
+        if let Some(reason) = live.recovery {
+            return Err(live.offer(reason).into());
+        }
+        Ok(live)
+    }
+
+    fn probe_layout(&mut self, progress: ProgressFn) -> Result<LiveLayout> {
         let env_raw = self.env_raw.clone().context(DeviceDisconnected)?;
         preflight_live_layout_loop(
             &mut self.session,
@@ -1163,7 +1268,7 @@ fn capture_base(report: &BackupReport) -> Option<PathBuf> {
 }
 
 /// The amlogic backup root: backup/capsula-mini-amlogic/ (per-model layout —
-/// identity keys of different platforms may collide).
+/// serial numbers from different platforms may collide).
 fn backup_root() -> PathBuf {
     Path::new("backup").join(Model::CapsulaMiniAmlogic.name())
 }
@@ -1292,6 +1397,7 @@ mod tests {
 
     fn test_live() -> LiveLayout {
         LiveLayout {
+            recovery: None,
             bbt: BadBlockTable::empty(),
             partitions: vec![ResolvedPartition {
                 name: "data".into(),
@@ -1368,6 +1474,7 @@ mod tests {
         bbts: VecDeque<amlogic::Result<Vec<u8>>>,
         dtbs: VecDeque<amlogic::Result<Vec<u8>>>,
         sizes: VecDeque<amlogic::Result<usize>>,
+        boot_magic: VecDeque<amlogic::Result<bool>>,
     }
 
     impl ScriptedSession {
@@ -1379,6 +1486,7 @@ mod tests {
                 bbts: VecDeque::new(),
                 dtbs: VecDeque::new(),
                 sizes: VecDeque::new(),
+                boot_magic: VecDeque::new(),
             }
         }
         fn record(&self, what: &str) {
@@ -1410,6 +1518,16 @@ mod tests {
                 .unwrap_or_else(|| panic!("{}: unexpected dtb call", self.name))
         }
 
+        fn preflight_boot_magic(
+            &mut self,
+            _: &BadBlockTable,
+            _: &ResolvedPartition,
+        ) -> amlogic::Result<bool> {
+            self.boot_magic
+                .pop_front()
+                .expect("unexpected boot page read")
+        }
+
         fn preflight_size(&mut self, name: &str, max_physical: u32) -> amlogic::Result<usize> {
             self.record(&format!("size:{name}:{max_physical:#x}"));
             self.sizes
@@ -1423,6 +1541,85 @@ mod tests {
                 .pop_front()
                 .unwrap_or_else(|| panic!("{}: unexpected env call", self.name))
         }
+    }
+
+    #[test]
+    fn only_a_verified_mini_can_use_the_stock_target_without_a_boot_dtb() {
+        use crate::test_support::mini_env;
+        let raw = mini_env("0306629AC6F0EF55", "run kb kf kg ka kc kd");
+        let probe = |raw: &[u8], data_size| {
+            let mut s = ScriptedSession::new("probe", Rc::default());
+            s.script_layout(&[(219, BLOCK_FACTORY_BAD)], data_size);
+            // Any imgread on Alpine would panic. Its boot_a contains raw Image.
+            s.dtbs.clear();
+            let result = live_layout_once_with(raw, &mut s);
+            if result.is_ok() {
+                assert!(s.sizes.is_empty());
+            }
+            result
+        };
+        let Ok(live) = probe(&raw, 0x4de_0000) else {
+            panic!("no offer")
+        };
+        assert!(live.recovery.is_some());
+        assert_eq!(live.partition("boot_b").unwrap().off, 0x222_0000);
+        assert!(matches!(
+            probe(&raw, 0x4e0_0000),
+            Err(PreflightError::Fatal(_))
+        ));
+        let mut foreign = raw;
+        let i = foreign.windows(7).position(|w| w == b"GPIOZ_4").unwrap();
+        foreign[i] = b'X';
+        assert!(matches!(
+            probe(&foreign, 0x4de_0000),
+            Err(PreflightError::Fatal(_))
+        ));
+    }
+
+    #[test]
+    fn missing_boot_images_are_distinct_from_usb_loss_and_foreign_dtb() {
+        use crate::test_support::{dtb_with_fip_size, mini_env};
+        let raw = mini_env("0306629AC6F0EF55", "run storeboot");
+        let probe = |first, header| {
+            let mut s = ScriptedSession::new("probe", Rc::default());
+            s.script_layout(&[], 0x4e0_0000);
+            s.boot_magic = VecDeque::from([header, Ok(false)]);
+            s.dtbs = VecDeque::from([first, Err(amlogic::Error::MissingDtb("boot_a".into()))]);
+            live_layout_once_with(&raw, &mut s)
+        };
+        let missing = || Err(amlogic::Error::MissingDtb("boot_b".into()));
+        assert!(matches!(
+            probe(missing(), Ok(true)),
+            Err(PreflightError::Fatal(_))
+        ));
+        assert!(matches!(
+            probe(
+                missing(),
+                Err(amlogic::Error::CommandFailed("failed:".into()))
+            ),
+            Err(PreflightError::Fatal(_))
+        ));
+        let probe = |first| probe(first, Ok(false));
+        let Ok(target) = probe(missing()) else {
+            panic!("no offer")
+        };
+        assert!(target.recovery.is_some());
+        assert!(matches!(
+            probe(Err(amlogic::Error::Usb("gone".into()))),
+            Err(PreflightError::Window(_))
+        ));
+        assert!(matches!(
+            probe(Err(amlogic::Error::InvalidResponse("mismatch".into()))),
+            Err(PreflightError::Fatal(_))
+        ));
+        assert!(matches!(
+            probe(Ok(dtb_with_fip_size(0x10_0000))),
+            Err(PreflightError::Fatal(_))
+        ));
+        assert!(matches!(
+            probe(Ok(mini_dtb())),
+            Ok(LiveLayout { recovery: None, .. })
+        ));
     }
 
     #[test]
@@ -1543,7 +1740,7 @@ mod tests {
     }
 
     #[test]
-    fn preflight_foreign_deviceid_fatal_drops_unverified_session() {
+    fn preflight_foreign_serial_fatal_drops_unverified_session() {
         let events = Rc::new(RefCell::new(Vec::new()));
         let env_raw = test_env("0306629AC6F0EF55");
         let mut initial = ScriptedSession::new("initial", events.clone());
@@ -1571,7 +1768,7 @@ mod tests {
             !after_failure.iter().any(|e| e.starts_with("foreign:bbt")
                 || e.starts_with("foreign:dtb")
                 || e.starts_with("foreign:size")),
-            "layout must not be read before deviceid verification: {after_failure:?}"
+            "layout must not be read before serial verification: {after_failure:?}"
         );
         // A new command must wait for another connection and verify it
         // before any layout read. Never reuse the foreign session.
@@ -1593,6 +1790,7 @@ mod tests {
         let env_raw = test_env("0306629AC6F0EF55");
         let old_bbt = BadBlockTable::empty();
         let mut last_live = Some(LiveLayout {
+            recovery: None,
             bbt: old_bbt.clone(),
             partitions: vec![],
         });
@@ -1645,7 +1843,7 @@ mod tests {
         let OpenedCapture::Run(dir) = capture::open_or_start(tmp.path(), &env).unwrap() else {
             panic!("new capture expected");
         };
-        // A dead transport cannot read the environment to confirm deviceid.
+        // A dead transport cannot read the environment to confirm serial.
         let expired = || AmlogicSession::new(amlogic::MockTransport::default(), 0x81, 2);
         let mut slot = Some(expired());
         let mut reconnects = 0;
