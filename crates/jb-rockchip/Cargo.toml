@@ -20,3 +20,4 @@ sha2 = { workspace = true }
 crc32fast = { workspace = true }
 hex = { workspace = true }
 ext4-lwext4 = { workspace = true }
+squinter = { workspace = true }

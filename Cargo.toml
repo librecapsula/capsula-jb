@@ -47,6 +47,8 @@ hex = "0.4"
 # userdata overlay: ext2/3/4 via lwext4 (compiled with cc, no runtime deps)
 ext4-lwext4 = "0.1"
 cc = "1"
+# Read /usr/bin/devinfo from Rockchip system images without mounting them.
+squinter = { version = "0.3.1", default-features = false, features = ["xz"] }
 
 # the amlogic data partition is UBI/UBIFS: read the capture, inject the
 # overlay, repack (mkfs.ubifs/ubinize-compatible, pure Rust)

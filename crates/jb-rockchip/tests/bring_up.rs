@@ -387,45 +387,92 @@ fn no_backup_regular_column_sticks_to_the_stock_loader() {
     assert_eq!(bus.serial_reads, 1);
 }
 
-/// An unreadable loader serial (a broken read or a gadget fallback of
-/// zeros) is a fatal refusal: the persona cannot be keyed to a column,
-/// so bring_up errors out — the caller's reconnect round-trip asks the
-/// user for a loader re-entry.
 #[test]
-fn unreadable_serial_is_an_unknown_identity_error() {
-    let mut bus = FakeBus::new(vec![Some(DeviceMode::Loader)], "000000000");
-    let err = match run(&mut bus, false) {
-        Ok(_) => panic!("несчитанный серийник — bring_up должен отказать"),
-        Err(e) => e,
-    };
-    assert!(matches!(err, BringUpError::UnknownIdentity));
-    // the message carries the loader re-entry instruction
-    assert!(err.to_string().contains("режим лоадера"), "{err}");
-    assert_eq!(bus.serial_reads, 1);
+fn unknown_identity_waits_once_until_a_loader_has_a_real_serial() {
+    use DeviceMode::{Loader, MaskRom, UsbPlug};
+
+    for initial in [MaskRom, UsbPlug, Loader] {
+        let initial_reads = usize::from(initial == Loader);
+        let mut bus = FakeBus::new(
+            vec![
+                Some(initial),
+                Some(UsbPlug),
+                None,
+                Some(MaskRom),
+                Some(Loader),
+                Some(Loader),
+            ],
+            "000000000",
+        )
+        .with_loader(vec![stock_probe_steps()]);
+        if initial_reads > 0 {
+            bus.serials.push_back("   ".into());
+        }
+        bus.serials.push_back(format!(" {REGULAR_SERIAL} "));
+        let events = std::cell::RefCell::new(Vec::new());
+        let up = bring_up(
+            &mut bus,
+            &Config::embedded(),
+            &synth_loader(),
+            Some(Duration::from_secs(2)),
+            Goal::StockLoader,
+            &|p| events.borrow_mut().push(p),
+        )
+        .expect("should resume without a confirmation");
+        assert_eq!(up.serial, REGULAR_SERIAL);
+        assert_eq!(bus.serial_reads, initial_reads + 2);
+        let mut events = events
+            .into_inner()
+            .into_iter()
+            .filter(|p| matches!(p, Progress::WaitingForDevice { .. } | Progress::DeviceFound));
+        let Some(Progress::WaitingForDevice { hint, wait }) = events.next() else {
+            panic!("expected loader wait");
+        };
+        assert!(hint.contains("Recovery") && hint.contains("загрузчика"));
+        assert!(
+            !wait.cancel(),
+            "late cancellation must not interrupt preparation"
+        );
+        assert!(matches!(events.next(), Some(Progress::DeviceFound)));
+        assert!(events.next().is_none());
+    }
 }
 
-/// A leftover usbplug from a previous run identifies nothing: a fatal
-/// refusal, the serial is never read from it.
 #[test]
-fn leftover_usbplug_is_an_unknown_identity_error() {
-    let mut bus = FakeBus::new(vec![Some(DeviceMode::UsbPlug)], REGULAR_SERIAL);
-    let err = match run(&mut bus, false) {
-        Ok(_) => panic!("живой usbplug без истории — bring_up должен отказать"),
-        Err(e) => e,
-    };
-    assert!(matches!(err, BringUpError::UnknownIdentity));
+fn cancel_during_loader_wait_stops_before_identification() {
+    let mut bus = FakeBus::new(
+        vec![Some(DeviceMode::UsbPlug), Some(DeviceMode::Loader)],
+        REGULAR_SERIAL,
+    );
+    let result = bring_up(
+        &mut bus,
+        &Config::embedded(),
+        &synth_loader(),
+        None,
+        Goal::UsbPlug,
+        &|p| {
+            let Progress::WaitingForDevice { wait, .. } = p else {
+                panic!("unexpected progress after cancellation");
+            };
+            assert!(wait.cancel());
+        },
+    );
+    assert!(matches!(result, Err(BringUpError::Cancelled)));
     assert_eq!(bus.serial_reads, 0);
 }
 
-/// A direct MaskROM entry carries no serial: a fatal refusal.
 #[test]
-fn direct_maskrom_entry_is_an_unknown_identity_error() {
+fn loader_wait_honours_the_cli_deadline() {
     let mut bus = FakeBus::new(vec![Some(DeviceMode::MaskRom)], REGULAR_SERIAL);
-    let err = match run(&mut bus, false) {
-        Ok(_) => panic!("прямой вход в MaskROM — bring_up должен отказать"),
-        Err(e) => e,
-    };
-    assert!(matches!(err, BringUpError::UnknownIdentity));
+    let result = bring_up(
+        &mut bus,
+        &Config::embedded(),
+        &synth_loader(),
+        Some(Duration::ZERO),
+        Goal::UsbPlug,
+        &|_| {},
+    );
+    assert!(matches!(result, Err(BringUpError::UnknownIdentity)));
     assert_eq!(bus.serial_reads, 0);
 }
 

@@ -18,5 +18,6 @@ pub mod capture;
 pub mod data_image;
 pub mod diag;
 pub mod env;
+pub mod firmware;
 pub mod platform;
 pub mod write;

@@ -117,6 +117,10 @@ impl Default for Rockchip {
 }
 
 impl Backend for Rockchip {
+    fn firmware_reader(&self) -> Option<jb_core::firmware::Reader> {
+        Some(crate::firmware::read)
+    }
+
     fn name(&self) -> &'static str {
         "rockchip"
     }
@@ -532,8 +536,6 @@ impl Rockchip {
         const ATTEMPTS: u32 = 5;
         for attempt in 1..=ATTEMPTS {
             match self.connect_once(wait, progress) {
-                Ok(s) => return Ok(s),
-                attention @ Err(ConnectError::Attention { .. }) => return attention,
                 Err(ConnectError::Fatal(e)) => {
                     let binding_error = win_drv::chain_is_binding_error(&e);
                     if binding_error && attempt < ATTEMPTS {
@@ -553,6 +555,7 @@ impl Rockchip {
                     }
                     return Err(ConnectError::Fatal(e));
                 }
+                other => return other,
             }
         }
         Err(ConnectError::Fatal(anyhow!(
@@ -584,6 +587,10 @@ impl Rockchip {
             let up =
                 crate::session::bring_up(&mut bus, &self.config, &loader, wait, goal, progress)
                     .map_err(|e| match e {
+                        crate::session::BringUpError::Cancelled
+                        | crate::session::BringUpError::UnknownIdentity => {
+                            ConnectError::WaitEnded(anyhow!(e))
+                        }
                         // bring_up never surfaces a raw LoaderRejected
                         // under Goal::UsbPlug — it becomes this variant
                         // naming the column (first_generation_or).

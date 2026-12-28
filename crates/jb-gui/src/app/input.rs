@@ -38,6 +38,9 @@ impl App {
     }
 
     pub fn enabled(&self, focus: Focus) -> bool {
+        if matches!(self.confirm, Some(Confirm::Firmware(_))) {
+            return focus == Focus::ModalOk;
+        }
         if self.confirm.is_some() {
             return matches!(focus, Focus::ModalOk | Focus::ModalCancel);
         }
@@ -106,6 +109,11 @@ impl App {
             Key::Named(Named::ArrowUp | Named::ArrowLeft) => self.move_focus(true),
             Key::Named(Named::ArrowDown | Named::ArrowRight) => self.move_focus(false),
             Key::Named(Named::Enter | Named::Space) => self.activate(self.focus),
+            Key::Named(Named::Escape) | Key::Character("n")
+                if matches!(self.confirm, Some(Confirm::Firmware(_))) =>
+            {
+                self.activate(Focus::ModalOk)
+            }
             Key::Named(Named::Escape) | Key::Character("n") if self.confirm.is_some() => {
                 self.activate(Focus::ModalCancel)
             }
@@ -164,7 +172,13 @@ impl App {
             Focus::SetNoBackup => self.settings.no_backup = !self.settings.no_backup,
             Focus::TakeBackup => self.start(Busy::Backup, Command::Backup),
             Focus::Restore => self.start(Busy::Restore, Command::Restore),
-            Focus::Flash => self.start(Busy::Jailbreak, Command::Jailbreak(self.settings)),
+            Focus::Flash => {
+                if let Err(reason) = self.session().check_firmware() {
+                    self.show_firmware_alert(reason);
+                    return;
+                }
+                self.start(Busy::Jailbreak, Command::Jailbreak(self.settings));
+            }
             Focus::DeleteBackup => {
                 if let Some(dir) = self.backup.dir() {
                     self.confirm = Some(Confirm::DeleteBackup {
@@ -194,6 +208,10 @@ impl App {
         let Some(prompt) = self.confirm.take() else {
             return;
         };
+        if matches!(prompt, Confirm::Firmware(_)) {
+            self.focus = Focus::Flash;
+            return;
+        }
         if matches!(prompt, Confirm::FlashSuccess { .. }) {
             if decision == Decision::Proceed {
                 self.request_quit();
@@ -218,6 +236,7 @@ impl App {
         self.notice = None;
         match std::fs::remove_dir_all(&dir) {
             Ok(()) => {
+                self.session().forget_firmware();
                 self.backup = BackupSnapshot::None;
                 self.notice = Some(format!("Бэкап удалён. {}", dir.display()));
                 self.focus = Focus::TakeBackup;

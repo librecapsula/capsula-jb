@@ -10,6 +10,7 @@
 //! and userdata is always built from scratch.
 
 pub mod backup;
+pub mod firmware;
 pub mod firstgen;
 pub mod flash;
 pub mod gpt;

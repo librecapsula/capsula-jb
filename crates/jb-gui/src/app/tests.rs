@@ -3,6 +3,8 @@
 use super::*;
 use iced::keyboard::{Key, Modifiers, key::Named};
 use jb_core::backend::{Backend, ConnectError};
+use jb_core::backup_catalog::{self, BackupEntry, BackupManifest, ImageEntry};
+use jb_core::firmware::{BootSlot, FirmwareInfo, Reader};
 use jb_core::model::Model;
 use jb_core::progress::Progress;
 use jb_core::scenario::Prepared;
@@ -20,6 +22,7 @@ struct FakeBackend {
     present: bool,
     fatals: std::cell::Cell<u32>,
     attentions: std::cell::Cell<u32>,
+    capture: Option<(tempfile::TempDir, &'static str)>,
 }
 
 impl jb_core::scenario::Platform for FakeBackend {
@@ -28,6 +31,20 @@ impl jb_core::scenario::Platform for FakeBackend {
         no_backup: bool,
         _p: jb_core::progress::ProgressFn,
     ) -> anyhow::Result<Prepared> {
+        if let Some((dir, version)) = &self.capture
+            && !no_backup
+        {
+            let dumped = backup_catalog::read(dir.path()).is_none();
+            if dumped {
+                publish_capture(dir.path(), self.identity.model, version);
+            }
+            return Ok(Prepared {
+                base: None,
+                dumped,
+                dir: Some(dir.path().into()),
+                complete: true,
+            });
+        }
         Ok(Prepared {
             base: if no_backup { None } else { Some("x".into()) },
             dumped: false,
@@ -36,6 +53,13 @@ impl jb_core::scenario::Platform for FakeBackend {
         })
     }
     fn backup_state(&self) -> jb_core::scenario::BackupState {
+        if let Some((dir, _)) = &self.capture
+            && backup_catalog::read(dir.path()).is_some()
+        {
+            return jb_core::scenario::BackupState::Verified {
+                dir: dir.path().into(),
+            };
+        }
         jb_core::scenario::BackupState::None
     }
     fn data_size(&mut self, _p: jb_core::progress::ProgressFn) -> anyhow::Result<u64> {
@@ -96,6 +120,13 @@ impl jb_core::scenario::Platform for FakeBackend {
 }
 
 impl Backend for FakeBackend {
+    fn firmware_reader(&self) -> Option<Reader> {
+        self.capture.as_ref()?;
+        Some(|entry: &BackupEntry| {
+            FirmwareInfo::from_backup(entry, BootSlot::A, |data| Ok(data.to_vec()))
+        })
+    }
+
     fn name(&self) -> &'static str {
         "fake"
     }
@@ -143,6 +174,7 @@ fn fake_for_model(model: Model) -> Box<dyn Backend> {
             ..fake_identity()
         },
         present: model == Model::Capsula,
+        capture: None,
         fatals: std::cell::Cell::new(0),
         attentions: std::cell::Cell::new(0),
     })
@@ -156,6 +188,7 @@ fn firstgen_for_model(_: Model) -> Box<dyn Backend> {
         present: true,
         fatals: std::cell::Cell::new(0),
         attentions: std::cell::Cell::new(1),
+        capture: None,
     })
 }
 
@@ -166,6 +199,7 @@ fn failing_for_model(_: Model) -> Box<dyn Backend> {
         identity: fake_identity(),
         present: true,
         fatals: std::cell::Cell::new(1),
+        capture: None,
         attentions: std::cell::Cell::new(0),
     })
 }
@@ -346,11 +380,47 @@ fn disconnect_starts_a_new_wait_without_replaying_the_command() {
     assert!(a.journal.content().text().contains("запись журнала"));
 }
 
-fn power_cycle(a: &mut App) -> DeviceWait {
+fn device_wait(a: &mut App, hint: &str) -> DeviceWait {
     let (tx, rx) = std::sync::mpsc::channel();
-    let wait = DeviceWait::begin("Переподключите питание колонки.", &|p| tx.send(p).unwrap());
+    let wait = DeviceWait::begin(hint, &|p| tx.send(p).unwrap());
     a.on_session_event(Event::Progress(rx.recv().unwrap()));
     wait
+}
+
+#[test]
+fn identifying_wait_offers_only_cancel_and_resumes_on_device_found() {
+    let hint = "Включите колонку, удерживая Recovery.";
+    for cancel in [true, false] {
+        let mut a = app();
+        a.activate(Focus::Model(0));
+        pump(&mut a, |a| a.screen == Screen::Preparing);
+        let wait = device_wait(&mut a, hint);
+        assert!(a.confirm.is_none() && a.error.is_none());
+        let mut ui = simulator(&a);
+        ui.find(hint).unwrap();
+        assert!(ui.find("Ошибка подключения").is_err());
+        assert!(ui.find("Продолжить").is_err());
+        assert!(ui.find("← К выбору модели").is_err());
+        ui.click("Отмена").unwrap();
+        let Some(Message::Activate(focus)) = ui.into_messages().next() else {
+            panic!("missing cancel action");
+        };
+        if cancel {
+            a.activate(focus);
+            assert!(wait.check().is_err());
+            assert_eq!(a.screen, Screen::ModelSelect);
+            assert!(a.session.is_none());
+        } else {
+            // The loader appeared first. A late click cannot cancel preparation.
+            let (tx, rx) = std::sync::mpsc::channel();
+            wait.finish(&|p| tx.send(p).unwrap()).unwrap();
+            a.on_session_event(Event::Progress(rx.recv().unwrap()));
+            assert_eq!(a.screen, Screen::Preparing);
+            a.activate(focus);
+            pump(&mut a, |a| a.screen == Screen::Main);
+            assert!(a.confirm.is_none());
+        }
+    }
 }
 
 #[test]
@@ -363,7 +433,7 @@ fn backup_power_cycle_shows_wait_resumes_and_can_be_cancelled() {
         name: "bootloader".into(),
         bytes: 4096,
     }));
-    let first = power_cycle(&mut a);
+    let first = device_wait(&mut a, "Переподключите питание колонки.");
     assert!(a.progress.is_none());
     assert_eq!(a.screen, Screen::Waiting);
     assert_eq!(a.busy, Busy::Backup);
@@ -384,7 +454,7 @@ fn backup_power_cycle_shows_wait_resumes_and_can_be_cancelled() {
     assert_eq!(a.identity.as_ref().unwrap().key, "KEY");
     assert!(!a.enabled(Focus::Flash));
 
-    let second = power_cycle(&mut a);
+    let second = device_wait(&mut a, "Переподключите питание колонки.");
     key(&mut a, Named::Escape);
     assert_eq!(a.screen, Screen::ModelSelect);
     assert!(second.check().is_err());
@@ -420,7 +490,7 @@ fn flash_sends_jailbreak_and_confirm_modal_proceeds() {
     key(&mut a, Named::Tab);
     key(&mut a, Named::Enter); // ModalOk -> Proceed
     assert!(a.confirm.is_none());
-    let wait = power_cycle(&mut a);
+    let wait = device_wait(&mut a, "Переподключите питание колонки.");
     assert!(!a.enabled(Focus::BackToModels));
     key(&mut a, Named::Escape);
     assert_eq!(a.screen, Screen::Waiting);
@@ -911,4 +981,192 @@ fn journal_clipboard_shortcuts_support_russian_layout() {
         });
         a.journal.extend(std::iter::once("обновление".into()));
     }
+}
+
+const FIRMWARE_SERIAL: &str = "0123456789ABCDEF";
+
+// For session/UI tests use the devinfo payload itself as the fake system
+// image. The catalog and its checksum pass are real, USB is never touched.
+fn publish_capture(dir: &Path, model: Model, version: &str) {
+    let path = dir.join("06_system_a.img");
+    let platform = match model {
+        Model::Capsula => "Capsule-15",
+        Model::CapsulaMiniAmlogic => "Capsula-mini-6",
+    };
+    let data = format!("\x7fELF\0{platform}\0PLATFORM=%s\n\0{version}\0FW_VERSION=%s\n\0");
+    std::fs::write(&path, &data).unwrap();
+    let manifest = BackupManifest {
+        format: backup_catalog::FORMAT,
+        model,
+        key: FIRMWARE_SERIAL.into(),
+        created_utc: "2026-01-01T00:00:00Z".into(),
+        tool_version: "test".into(),
+        status: backup_catalog::Status::Complete,
+        notes: vec![],
+        images: vec![ImageEntry {
+            partition: "system_a".into(),
+            file: "06_system_a.img".into(),
+            size: data.len() as u64,
+            complete: true,
+            sha256: jb_core::backup_store::file_sha256(&path).unwrap(),
+        }],
+        extras: vec![],
+    };
+    backup_catalog::publish(dir, manifest).unwrap();
+}
+
+fn with_firmware(model: Model, version: &'static str, existing: bool) -> Box<dyn Backend> {
+    let dir = tempfile::tempdir().unwrap();
+    if existing {
+        publish_capture(dir.path(), model, version);
+    }
+    Box::new(FakeBackend {
+        identity: Identity {
+            model,
+            key: FIRMWARE_SERIAL.into(),
+            ..fake_identity()
+        },
+        present: true,
+        fatals: std::cell::Cell::new(0),
+        attentions: std::cell::Cell::new(0),
+        capture: Some((dir, version)),
+    })
+}
+
+#[test]
+fn speaker_details_share_the_title_row_at_minimum_window_size() {
+    for (index, platform) in ["Capsule-15", "Capsula-mini-6"].into_iter().enumerate() {
+        let mut a = App::new(|model| with_firmware(model, "44.90", true));
+        a.activate(Focus::Model(index));
+        pump(&mut a, |a| a.backup.dir().is_some() && a.busy == Busy::None);
+        let mut ui = simulator(&a);
+        let title = ui.find(Model::ALL[index].label()).unwrap().bounds();
+        let mut end = title.x + title.width;
+        for label in [FIRMWARE_SERIAL, platform, "44.90", "Подключено"] {
+            let field = ui.find(label).unwrap().bounds();
+            assert!(field.x > end, "{label} overlaps its neighbour");
+            assert!((field.center_y() - title.center_y()).abs() < 1.0, "{label}");
+            assert!(field.height <= title.height, "{label} wraps");
+            end = field.x + field.width;
+        }
+        let backup = ui.find("Бэкап колонки").unwrap().bounds();
+        let slot = ui.find("Слот A").unwrap().bounds();
+        assert!((backup.center_y() - slot.center_y()).abs() < 1.0);
+    }
+}
+
+#[test]
+fn existing_firmware_shows_in_dashboard_and_alert_has_no_write_action() {
+    let mut a = App::new(|model| with_firmware(model, "28.7-prod", true));
+    a.activate(Focus::Model(0));
+    pump(&mut a, |a| a.backup.dir().is_some() && a.busy == Busy::None);
+    let mut ui = simulator(&a);
+    ui.find("28.7-prod").unwrap();
+    ui.click("Прошить").unwrap();
+    let Some(Message::Activate(focus)) = ui.into_messages().next() else {
+        panic!()
+    };
+    a.activate(focus);
+    assert_eq!(a.busy, Busy::None);
+    assert!(matches!(
+        a.confirm,
+        Some(Confirm::Firmware(FirmwareError::Incompatible(_)))
+    ));
+    let mut ui = simulator(&a);
+    ui.find("Необходимо обновить прошивку").unwrap();
+    assert!(ui.find("Записать").is_err());
+    ui.click("Понятно").unwrap();
+    let Some(Message::Activate(focus)) = ui.into_messages().next() else {
+        panic!()
+    };
+    a.activate(focus);
+    assert!(!a.done && a.confirm.is_none() && !a.quit);
+    assert_eq!(a.focus, Focus::Flash);
+    a.activate(Focus::SetNoBackup);
+    a.activate(Focus::Flash);
+    assert!(matches!(a.confirm, Some(Confirm::Firmware(_))));
+    key(&mut a, Named::Escape);
+    assert!(!a.quit && a.confirm.is_none());
+    a.activate(Focus::DeleteBackup);
+    a.activate(Focus::ModalOk);
+    assert!(a.session().firmware().is_none());
+}
+
+#[test]
+fn firmware_after_manual_backup_allows_supported_flash() {
+    let mut a = App::new(|model| with_firmware(model, "44.90", false));
+    a.activate(Focus::Model(0));
+    pump(&mut a, |a| a.backup == BackupSnapshot::None);
+    assert!(a.session().firmware().is_none());
+    a.activate(Focus::TakeBackup);
+    pump(&mut a, |a| a.backup.dir().is_some() && a.busy == Busy::None);
+    assert_eq!(a.session().firmware().unwrap().fw_version, "44.90");
+    a.activate(Focus::Flash);
+    pump(&mut a, |a| a.confirm.is_some());
+    assert!(matches!(a.confirm, Some(Confirm::Write { .. })));
+    key(&mut a, Named::Escape);
+    pump(&mut a, |a| a.busy == Busy::None);
+    // Even a replacement with the same path and timestamp must be rechecked.
+    publish_capture(a.backup.dir().unwrap(), a.selected_model, "45.0");
+    a.activate(Focus::Flash);
+    pump(&mut a, |a| a.confirm.is_some());
+    assert!(matches!(
+        a.confirm,
+        Some(Confirm::Firmware(FirmwareError::Incompatible(_)))
+    ));
+    assert_eq!(a.session().firmware().unwrap().fw_version, "45.0");
+}
+
+#[test]
+fn firmware_from_automatic_backup_stops_flash_before_confirmation() {
+    let mut a = App::new(|model| with_firmware(model, "32.7.2-prod", false));
+    a.activate(Focus::Model(0));
+    pump(&mut a, |a| a.backup == BackupSnapshot::None);
+    a.activate(Focus::Flash);
+    pump(&mut a, |a| a.confirm.is_some());
+    assert!(matches!(
+        a.confirm,
+        Some(Confirm::Firmware(FirmwareError::Incompatible(_)))
+    ));
+    assert_eq!(a.session().firmware().unwrap().fw_version, "32.7.2-prod");
+    key(&mut a, Named::Enter);
+    assert!(!a.done && a.confirm.is_none() && !a.quit);
+    assert_eq!(a.busy, Busy::None);
+}
+
+#[test]
+fn unknown_firmware_preserves_backup_and_blocks_flash() {
+    let mut a = App::new(|model| with_firmware(model, "invalid", false));
+    a.activate(Focus::Model(0));
+    pump(&mut a, |a| a.backup == BackupSnapshot::None);
+    a.activate(Focus::TakeBackup);
+    pump(&mut a, |a| a.backup.dir().is_some() && a.busy == Busy::None);
+    assert!(a.session().firmware().is_none());
+    simulator(&a)
+        .find("Версия прошивки в бэкапе неизвестна.")
+        .unwrap();
+    assert!(a.enabled(Focus::Restore) && a.error.is_none());
+    a.activate(Focus::Flash);
+    pump(&mut a, |a| a.confirm.is_some());
+    assert!(matches!(
+        a.confirm,
+        Some(Confirm::Firmware(FirmwareError::Unknown))
+    ));
+}
+
+#[test]
+fn corrupt_backup_never_populates_session_firmware() {
+    let mut a = App::new(|model| {
+        let mut backend = with_firmware(model, "44.90", true);
+        let jb_core::scenario::BackupState::Verified { dir } = backend.platform().backup_state()
+        else {
+            panic!()
+        };
+        std::fs::write(dir.join("06_system_a.img"), b"broken").unwrap();
+        backend
+    });
+    a.activate(Focus::Model(0));
+    pump(&mut a, |a| a.error.is_some());
+    assert!(a.session().firmware().is_none());
+    assert!(a.error.as_deref().unwrap().contains("SHA256"));
 }

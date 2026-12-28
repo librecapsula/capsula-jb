@@ -1,11 +1,13 @@
 use super::{BLUE, BOLD, DANGER, INK, MUTED, SUCCESS, View, WARNING, action, panel};
 use crate::app::{App, BackupSnapshot, Busy, Focus, Message};
 use iced::widget::{checkbox, column, container, row, space, text};
-use iced::{Center, Fill};
+use iced::{Center, Fill, Right};
+use jb_core::firmware::BootSlot;
 
 pub(super) fn view(app: &App) -> View<'_> {
     let identity = app.identity.as_ref().expect("connected speaker");
     let status = match app.busy {
+        Busy::InspectBackup => "Проверяем бэкап…",
         Busy::Backup => "Снимаем бэкап…",
         Busy::Jailbreak => "Выполняем прошивку…",
         Busy::Restore => "Восстанавливаем…",
@@ -14,12 +16,31 @@ pub(super) fn view(app: &App) -> View<'_> {
         Busy::None if app.session.is_none() => "Сессия завершена",
         Busy::None => "Подключено",
     };
+    let firmware = app.session.as_ref().and_then(|s| s.firmware());
+    let slot = firmware.as_ref().map(|info| info.active_slot);
+    let detail = |value| text(value).size(14).style(MUTED.text());
+    let mut details = row![detail(identity.key.as_str())]
+        .spacing(6)
+        .align_y(Center);
+    if let Some(info) = firmware {
+        let color = if info.check_version().is_ok() {
+            INK
+        } else {
+            WARNING
+        };
+        details = details
+            .push(detail("/"))
+            .push(text(info.platform).size(14).style(MUTED.text()))
+            .push(detail("/"))
+            .push(text(info.fw_version).size(14).style(color.text()));
+    }
     let mut device = column![
         row![
-            text(identity.model.label()).size(22).font(BOLD),
-            text(&identity.key).style(MUTED.text()).size(15),
-            space::horizontal(),
+            text(identity.model.label()).size(20).font(BOLD),
+            details,
             text(status)
+                .width(Fill)
+                .align_x(Right)
                 .style(
                     (if app.busy == Busy::None {
                         SUCCESS
@@ -28,12 +49,20 @@ pub(super) fn view(app: &App) -> View<'_> {
                     })
                     .text()
                 )
-                .size(15),
+                .size(14),
         ]
         .spacing(12)
         .align_y(Center)
     ]
     .spacing(6);
+    if slot.is_none()
+        && app
+            .session
+            .as_ref()
+            .is_some_and(|s| s.check_firmware().is_err())
+    {
+        device = device.push(text("Версия прошивки в бэкапе неизвестна.").style(WARNING.text()));
+    }
     if identity.firstgen {
         device =
             device.push(text("Первое поколение. Полный бэкап невозможен.").style(WARNING.text()));
@@ -41,14 +70,20 @@ pub(super) fn view(app: &App) -> View<'_> {
     for caveat in &identity.caveats {
         device = device.push(text(caveat).size(14).style(WARNING.text()));
     }
-    column![device, row![backups(app), settings(app)].spacing(16),]
+    column![device, row![backups(app, slot), settings(app)].spacing(16),]
         .spacing(14)
         .width(Fill)
         .into()
 }
 
-fn backups(app: &App) -> View<'_> {
-    let mut info = column![text("Бэкап колонки").font(BOLD).size(18)].spacing(6);
+fn backups(app: &App, slot: Option<BootSlot>) -> View<'_> {
+    let mut heading = row![text("Бэкап колонки").font(BOLD).size(18)].align_y(Center);
+    if let Some(slot) = slot {
+        heading = heading
+            .push(space::horizontal())
+            .push(text(format!("Слот {slot}")).size(14).style(MUTED.text()));
+    }
+    let mut info = column![heading].spacing(6);
     match &app.backup {
         BackupSnapshot::Unknown => info = info.push(text("Проверяем каталог…").style(MUTED.text())),
         BackupSnapshot::None => {

@@ -17,3 +17,4 @@ image = { workspace = true }
 
 [dev-dependencies]
 iced_test = "0.14"
+tempfile = { workspace = true }

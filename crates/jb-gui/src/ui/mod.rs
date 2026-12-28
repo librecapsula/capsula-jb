@@ -255,7 +255,12 @@ fn connection(app: &App) -> View<'_> {
     .width(200)
     .align_x(Center);
     if waiting && app.enabled(Focus::BackToModels) {
-        device = device.push(action(app, Focus::BackToModels, "← К выбору модели", BLUE));
+        let label = if app.waiting_for_identity() {
+            "Отмена"
+        } else {
+            "← К выбору модели"
+        };
+        device = device.push(action(app, Focus::BackToModels, label, BLUE));
     }
     container(
         row![device, instructions.width(Fill)]

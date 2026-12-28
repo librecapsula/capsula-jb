@@ -21,7 +21,7 @@ use jb_core::config::Config;
 use jb_core::model::Model;
 use jb_core::progress::{DeviceWait, Progress, ProgressFn};
 use rockusb::loader::{LoaderSession, RESET_SUBCODE_MASKROM};
-use rockusb::monitor::wait_download_mode;
+use rockusb::monitor::{POLL_INTERVAL, wait_download_mode};
 use rockusb::{Error as UsbError, LoaderContainer, MaskRomSession, NusbTransport, Transport};
 use std::time::{Duration, Instant};
 
@@ -32,11 +32,7 @@ use std::time::{Duration, Instant};
 /// a batch with an incompatible BootROM (the maskrom→loader hand-off
 /// fails on some 0100 units); the only way on is the stock loader, so
 /// the caller must ask the user and wait for a 330d re-entry.
-/// `UnknownIdentity`: the persona on the bus cannot identify the column
-/// (no loader serial) — a fatal connect error: without the serial
-/// neither the backup cache nor the first-generation path can be keyed;
-/// the only way forward is a re-entry through the loader persona (330d),
-/// the only one that reports the identity.
+/// `UnknownIdentity`: the wait for an identifying stock loader expired.
 #[derive(Debug, thiserror::Error)]
 pub enum BringUpError {
     #[error("прервано пользователем")]
@@ -47,11 +43,7 @@ pub enum BringUpError {
     LoaderRejected,
     #[error("первое поколение/несовместимый BootROM ({serial}): полный бэкап невозможен")]
     FirstGeneration { serial: String },
-    #[error(
-        "серийник колонки неизвестен: перезапустите её в режим лоадера \
-         (выключить питание, зажать Recovery, включить) — без серийника \
-         инструмент не может выбрать путь"
-    )]
+    #[error("время ожидания истекло — не удалось прочитать серийный номер в режиме загрузчика")]
     UnknownIdentity,
 }
 
@@ -64,9 +56,7 @@ pub enum BringUpError {
 /// WRITE_LBA.
 pub struct BroughtUp<T: Transport> {
     pub session: LoaderSession<T>,
-    /// The column identity serial for the backup key. Read exactly once
-    /// (at the loader persona recognition); always identifying —
-    /// bring_up refuses personas that cannot identify the column.
+    /// The first identifying stock-loader serial, kept for the entire session.
     pub serial: String,
     pub firstgen: bool,
 }
@@ -95,7 +85,7 @@ pub trait Bus {
     fn wait_mode(&mut self, mode: rockusb::DeviceMode, timeout: Duration) -> rockusb::Result<()>;
 }
 
-/// The loader-persona serial, read and normalized exactly once. USB
+/// Normalize the loader-persona serial before checking it. USB
 /// string descriptors can carry surrounding whitespace; both the
 /// firstgen classification and the backup directory key must see the
 /// same trimmed value.
@@ -192,16 +182,60 @@ pub enum Goal {
     UsbPlug,
 }
 
-/// Bring the board into a working session. Returns the session with the
-/// column identity serial (the backup key) and the `firstgen` flag that
-/// selects the further path. The serial is read exactly ONCE — when
-/// the loader persona (330d) is recognized — and is kept for the whole
-/// session; other personas never contribute (the BootROM gadget reports
-/// zeros). Every session MUST have an identifying serial: a persona
-/// that cannot identify the column (a leftover usbplug, a direct
-/// MaskROM entry, a broken serial read) fails with
-/// [`BringUpError::UnknownIdentity`] — a fatal connect error, the
-/// caller's reconnect round-trip asks the user for a loader re-entry.
+const LOADER_HINT: &str = "Для чтения серийного номера нужен режим загрузчика.\n\
+    1. Отключите питание колонки, оставив USB-кабель подключённым.\n\
+    2. Зажмите Recovery и снова подключите питание.\n\
+    3. Через несколько секунд отпустите кнопку. Подключение продолжится автоматически.";
+
+/// A leftover usbplug, a direct MaskROM entry or an unreadable 330d
+/// descriptor cannot identify the speaker. Keep one cancellable wait
+/// across disconnects and mode changes. The generic download monitor
+/// would immediately accept the same unidentified 330e again.
+fn identify_loader(
+    bus: &mut impl Bus,
+    hint: &str,
+    timeout: Option<Duration>,
+    progress: ProgressFn,
+) -> Result<String, BringUpError> {
+    use rockusb::DeviceMode::{Loader, MaskRom, UsbPlug};
+
+    let start = Instant::now();
+    let mut reentry: Option<DeviceWait> = None;
+    loop {
+        if let Some(wait) = &reentry {
+            wait.check().map_err(|_| BringUpError::Cancelled)?;
+            if timeout.is_some_and(|limit| start.elapsed() >= limit) {
+                return Err(BringUpError::UnknownIdentity);
+            }
+        }
+        match bus.poll()? {
+            Some(Loader) => {
+                let serial = normalize_serial(bus.loader_serial());
+                if is_identifying(&serial) {
+                    if let Some(wait) = reentry {
+                        wait.finish(progress).map_err(|_| BringUpError::Cancelled)?;
+                    }
+                    return Ok(serial);
+                }
+            }
+            Some(MaskRom | UsbPlug) => {}
+            mode if reentry.is_none() => {
+                if let Some(other) = mode {
+                    log::info!("режим {}, жду download-режим", other.label());
+                }
+                let remaining = timeout.map(|limit| limit.saturating_sub(start.elapsed()));
+                wait_for_download(bus, remaining, hint, progress)?;
+                continue;
+            }
+            _ => {}
+        }
+        reentry.get_or_insert_with(|| DeviceWait::begin(LOADER_HINT, progress));
+        std::thread::sleep(POLL_INTERVAL);
+    }
+}
+
+/// Bring the board into a working session. Only the stock loader
+/// identifies a speaker. Keep its serial across every later mode change.
 ///
 /// - Loader (330d) with a first-generation serial: [`Goal::StockLoader`]
 ///   keeps the stock loader — `firstgen = true`; [`Goal::UsbPlug`]
@@ -212,9 +246,7 @@ pub enum Goal {
 ///   our loader — if it does not start (an incompatible-batch BootROM),
 ///   [`BringUpError::FirstGeneration`] names the column for the caller
 ///   to settle with the user;
-/// - raw MaskROM (330e) with the serial already captured: download the
-///   loader into RAM (flash untouched);
-/// - empty bus / Linux gadget: print the hint and wait for a download mode.
+/// - Other USB modes or no usable serial: wait for an identifying loader.
 pub fn bring_up<B: Bus>(
     bus: &mut B,
     config: &Config,
@@ -223,99 +255,44 @@ pub fn bring_up<B: Bus>(
     goal: Goal,
     progress: ProgressFn,
 ) -> Result<BroughtUp<B::T>, BringUpError> {
-    let hint = config.connect_text(Model::Capsula);
-    let mut serial: Option<String> = None;
-    loop {
-        let mode = bus.poll()?;
-        let Some(mode) = mode else {
-            wait_for_download(bus, wait, hint, progress)?;
-            continue;
-        };
-        match mode {
-            rockusb::DeviceMode::Loader => {
-                // Read the identity exactly once, BEFORE the MaskROM
-                // reset consumes the persona. A first-generation serial
-                // or a stock-loader goal also keeps the whole scenario
-                // on the stock loader: the reset itself would kick the
-                // running stock loader — keep it instead.
-                if serial.is_none() {
-                    serial = Some(normalize_serial(bus.loader_serial()));
-                }
-                // A broken read or a gadget fallback (all zeros) keys to
-                // no column: a fatal error — the caller's reconnect
-                // round-trip asks for a loader re-entry (the next
-                // attempt reads the serial again).
-                let serial = match serial.as_deref() {
-                    Some(s) if is_identifying(s) => s.to_string(),
-                    _ => return Err(BringUpError::UnknownIdentity),
-                };
-                let firstgen = is_first_generation(&serial);
-                // Under Goal::UsbPlug the first generation is the
-                // caller's decision, not ours: its locked BootROM
-                // rejects our loader, so ask (the caller shows the
-                // notice) instead of silently degrading. The board is
-                // NOT reset — it stays on the loader persona.
-                if firstgen && goal == Goal::UsbPlug {
-                    return Err(BringUpError::FirstGeneration { serial });
-                }
-                // Both stay on the stock loader: first generation
-                // cannot run our usbplug at all, and a stock-loader
-                // goal never reads above the stock read mask.
-                if firstgen || goal == Goal::StockLoader {
-                    let why = if firstgen {
-                        "первое поколение"
-                    } else {
-                        "без полного бэкапа"
-                    };
-                    let session = attach_stock_loader(bus, progress, why)?;
-                    return Ok(BroughtUp {
-                        session,
-                        serial,
-                        firstgen,
-                    });
-                }
-                // The board reached MaskROM, so the pipe is fine: a
-                // loader that does not start there is an incompatible
-                // BootROM (some 0100 batches) — the same first-
-                // generation settlement, the column named for the
-                // caller.
-                let session = load_usbplug(bus, config, loader, progress)
-                    .map_err(|e| first_generation_or(e, serial.clone()))?;
-                return Ok(BroughtUp {
-                    session,
-                    serial,
-                    firstgen: false,
-                });
-            }
-            rockusb::DeviceMode::MaskRom => {
-                // no serial read here: the identity is the loader serial
-                // captured above; a direct MaskROM entry has none — the
-                // persona cannot be keyed to a column, a fatal error
-                let Some(ident) = serial.clone() else {
-                    return Err(BringUpError::UnknownIdentity);
-                };
-                let session = download_usbplug(bus, config, loader, progress)
-                    .map_err(|e| first_generation_or(e, ident.clone()))?;
-                return Ok(BroughtUp {
-                    session,
-                    serial: ident,
-                    firstgen: false,
-                });
-            }
-            rockusb::DeviceMode::UsbPlug => {
-                // A usbplug sighted here is a leftover from a previous
-                // run: the flow that downloaded it returned directly,
-                // so the serial is never known in this branch. Reusing
-                // it would mean an unidentified column — a fatal error
-                // (the board has to be power-cycled into 330d anyway).
-                return Err(BringUpError::UnknownIdentity);
-            }
-            other => {
-                log::info!("режим {}, жду download-режим", other.label());
-                wait_for_download(bus, wait, hint, progress)?;
-            }
-        }
+    let serial = identify_loader(bus, config.connect_text(Model::Capsula), wait, progress)?;
+    let firstgen = is_first_generation(&serial);
+    // Under Goal::UsbPlug the first generation is the
+    // caller's decision, not ours: its locked BootROM
+    // rejects our loader, so ask (the caller shows the
+    // notice) instead of silently degrading. The board is
+    // NOT reset — it stays on the loader persona.
+    if firstgen && goal == Goal::UsbPlug {
+        return Err(BringUpError::FirstGeneration { serial });
     }
+    // Both stay on the stock loader: first generation
+    // cannot run our usbplug at all, and a stock-loader
+    // goal never reads above the stock read mask.
+    if firstgen || goal == Goal::StockLoader {
+        let why = if firstgen {
+            "первое поколение"
+        } else {
+            "без полного бэкапа"
+        };
+        let session = attach_stock_loader(bus, progress, why)?;
+        return Ok(BroughtUp {
+            session,
+            serial,
+            firstgen,
+        });
+    }
+    // The board reached MaskROM, so the pipe is fine: a
+    // loader that does not start there is an incompatible
+    // BootROM (some 0100 batches) — the same first-
+    // generation settlement, the column named for the
+    // caller.
+    let session = load_usbplug(bus, config, loader, progress)
+        .map_err(|e| first_generation_or(e, serial.clone()))?;
+    Ok(BroughtUp {
+        session,
+        serial,
+        firstgen: false,
+    })
 }
 
 /// Re-attach a KNOWN column after a mid-operation failure (a Windows

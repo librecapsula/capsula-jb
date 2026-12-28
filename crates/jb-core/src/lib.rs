@@ -18,6 +18,7 @@ pub mod backend;
 pub mod backup_catalog;
 pub mod backup_store;
 pub mod config;
+pub mod firmware;
 pub mod format;
 pub mod model;
 pub mod overlay;

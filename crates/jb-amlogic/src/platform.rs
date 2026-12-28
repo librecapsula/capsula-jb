@@ -397,6 +397,14 @@ impl Default for Amlogic {
 }
 
 impl Backend for Amlogic {
+    fn firmware_reader(&self) -> Option<jb_core::firmware::Reader> {
+        Some(crate::firmware::read)
+    }
+
+    fn verify_backup(&self, entry: &jb_core::backup_catalog::BackupEntry) -> Result<()> {
+        capture::verify_catalog_entry(entry)
+    }
+
     fn name(&self) -> &'static str {
         "amlogic"
     }

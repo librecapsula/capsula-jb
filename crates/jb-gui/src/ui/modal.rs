@@ -6,6 +6,19 @@ use jb_core::format::humansize;
 
 pub(super) fn view<'a>(app: &App, prompt: &'a Confirm) -> View<'a> {
     let (title, body, accept, accent) = match prompt {
+        Confirm::Firmware(reason) => (
+            match reason {
+                jb_core::firmware::FirmwareError::Incompatible(_) => "Необходимо обновить прошивку",
+                jb_core::firmware::FirmwareError::Unknown => "Версия прошивки неизвестна",
+            },
+            column![
+                text(reason.to_string()),
+                text("Запись на колонку не началась.").style(MUTED.text()),
+            ]
+            .spacing(12),
+            "Понятно",
+            BLUE,
+        ),
         Confirm::FlashSuccess { adb_confirmed } => (
             "Прошивка успешно завершена",
             column![text(if *adb_confirmed {
@@ -69,14 +82,14 @@ pub(super) fn view<'a>(app: &App, prompt: &'a Confirm) -> View<'a> {
     } else {
         "Отмена"
     };
+    let mut actions = row![].spacing(12);
+    if !matches!(prompt, Confirm::Firmware(_)) {
+        actions = actions.push(action(app, Focus::ModalCancel, cancel, MUTED));
+    }
     let dialog = column![
         text(title).font(BOLD).size(23),
         container(scrollable(body).spacing(6)).max_height(310),
-        row![
-            action(app, Focus::ModalCancel, cancel, MUTED),
-            action(app, Focus::ModalOk, accept, accent),
-        ]
-        .spacing(12),
+        actions.push(action(app, Focus::ModalOk, accept, accent)),
     ]
     .spacing(20);
     container(container(dialog).padding(26).max_width(530).style(panel))

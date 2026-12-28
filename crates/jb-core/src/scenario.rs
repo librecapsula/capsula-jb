@@ -1,5 +1,5 @@
 //! The platform-agnostic jailbreak scenario. One skeleton drives the
-//! flow — ensure the backup (session + capture) → measure the data
+//! flow — ensure the backup (session + capture) → check firmware → measure the data
 //! partition → confirm → build the image → write → finish — and a
 //! platform fills in the device-specific steps through the [`Platform`]
 //! trait. The session bring-up itself is the backend's
@@ -193,10 +193,12 @@ pub struct RestoreItem {
 pub fn jailbreak(
     platform: &mut dyn Platform,
     params: &Params,
+    check_firmware: &dyn Fn(&Prepared) -> Result<()>,
     confirm: Confirm,
     progress: ProgressFn,
 ) -> Result<()> {
     let prepared = platform.ensure_backup(params.no_backup, progress)?;
+    check_firmware(&prepared)?;
     let size = platform.data_size(progress)?;
     let fresh = params.format_userdata || params.no_backup || prepared.base.is_none();
     let plan = WritePlan {
@@ -276,10 +278,10 @@ pub fn restore(platform: &mut dyn Platform, confirm: Confirm, progress: Progress
 /// The backup-only flow: ensure the backup (capture, never writes to
 /// the column) and report. `--no-backup` is rejected by the CLI for
 /// this subcommand, so `no_backup` is always false here.
-pub fn backup(platform: &mut dyn Platform, progress: ProgressFn) -> Result<()> {
+pub fn backup(platform: &mut dyn Platform, progress: ProgressFn) -> Result<Prepared> {
     let prepared = platform.ensure_backup(false, progress)?;
     platform.report_backup(&prepared);
-    Ok(())
+    Ok(prepared)
 }
 
 /// The jailbreak marker written into the overlay: the tool and the run
@@ -433,6 +435,7 @@ mod tests {
         jailbreak(
             &mut p,
             &Params::default(),
+            &|_| Ok(()),
             &|plan| {
                 assert_eq!(
                     (plan.size, plan.fresh, plan.no_backup),
@@ -458,7 +461,7 @@ mod tests {
             adbd: false,
             ..Params::default()
         };
-        jailbreak(&mut p, &params, &|_| Ok(()), &|ev| {
+        jailbreak(&mut p, &params, &|_| Ok(()), &|_| Ok(()), &|ev| {
             assert!(!matches!(ev, Progress::WaitingForAdb));
         })
         .unwrap();
@@ -472,7 +475,7 @@ mod tests {
     fn jailbreak_builds_fresh_when_the_base_is_missing_or_disabled() {
         // no base at all
         let mut p = MockPlatform::new(None);
-        jailbreak(&mut p, &Params::default(), &|_| Ok(()), &noop).unwrap();
+        jailbreak(&mut p, &Params::default(), &|_| Ok(()), &|_| Ok(()), &noop).unwrap();
         assert!(p.got_base.borrow().is_none());
         assert_eq!(
             *p.calls.borrow(),
@@ -487,6 +490,7 @@ mod tests {
                 no_backup: true,
                 ..Default::default()
             },
+            &|_| Ok(()),
             &|plan| {
                 assert!(plan.fresh && plan.no_backup);
                 Ok(())
@@ -498,11 +502,30 @@ mod tests {
     }
 
     #[test]
+    fn firmware_refusal_follows_backup_and_precedes_confirmation_and_writes() {
+        let mut p = MockPlatform::new(Some("/tmp/never/userdata.img".into()));
+        let err = jailbreak(
+            &mut p,
+            &Params::default(),
+            &|prepared| {
+                assert!(prepared.dumped);
+                Err(crate::firmware::FirmwareError::Incompatible("45.1".into()).into())
+            },
+            &|_| panic!("unexpected write prompt"),
+            &noop,
+        )
+        .unwrap_err();
+        assert!(err.is::<crate::firmware::FirmwareError>());
+        assert_eq!(*p.calls.borrow(), ["prepare"]);
+    }
+
+    #[test]
     fn jailbreak_stops_when_the_confirmation_refuses() {
         let mut p = MockPlatform::new(None);
         let err = jailbreak(
             &mut p,
             &Params::default(),
+            &|_| Ok(()),
             &|_| anyhow::bail!("прервано"),
             &noop,
         )

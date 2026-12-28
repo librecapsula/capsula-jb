@@ -27,6 +27,10 @@ pub struct DeviceDisconnected;
 /// run (nothing has been touched — the connect is identity-only).
 #[derive(Debug, thiserror::Error)]
 pub enum ConnectError {
+    /// The user cancelled a device wait or its deadline expired. Do not
+    /// turn this into another prompt or restart the wait under --yes.
+    #[error(transparent)]
+    WaitEnded(anyhow::Error),
     /// Show the notice, ask the user to continue; on `Proceed` wait for
     /// the device again and call connect once more.
     #[error("connect: требуется подтверждение пользователя")]
@@ -43,6 +47,16 @@ pub enum ConnectError {
 pub trait Backend: Send {
     /// Short platform name (for the dispatch log line).
     fn name(&self) -> &'static str;
+
+    /// Offline only. Does not use the live USB connection.
+    fn firmware_reader(&self) -> Option<crate::firmware::Reader> {
+        None
+    }
+
+    /// Check an existing catalog entry without starting or resuming a dump.
+    fn verify_backup(&self, entry: &crate::backup_catalog::BackupEntry) -> Result<()> {
+        Ok(entry.verify()?)
+    }
 
     /// Is a device of this platform on the bus right now. The session
     /// worker uses this to pick the backend; the bus enumeration is

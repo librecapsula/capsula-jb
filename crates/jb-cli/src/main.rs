@@ -450,7 +450,16 @@ fn list_backups(verify: bool) -> anyhow::Result<()> {
                 _ => e.verify().map_err(anyhow::Error::from),
             };
             match result {
-                Ok(()) => log::info!("  проверка: ок"),
+                Ok(()) => {
+                    log::info!("  проверка: ок");
+                    let reader = match e.manifest.model {
+                        Model::Capsula => jb_rockchip::firmware::read,
+                        Model::CapsulaMiniAmlogic => jb_amlogic::firmware::read,
+                    };
+                    if let Some(info) = jb_core::firmware::inspect(e, reader) {
+                        log::info!("  {info}");
+                    }
+                }
                 Err(err) => {
                     log::error!("  проверка не пройдена: {err:#}");
                     failures += 1;

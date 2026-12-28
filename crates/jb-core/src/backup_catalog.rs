@@ -7,9 +7,12 @@
 //! them, the platform re-dumps into the same directory and publishes
 //! v2 over it.
 
-use crate::backup_store::{BackupStore, StoreError, file_sha256};
+use crate::backup_store::{BackupStore, StoreError, file_sha256, safe_capture_name};
 use crate::model::Model;
+use anyhow::{Context, ensure};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// The manifest file name inside a backup directory.
@@ -29,7 +32,7 @@ pub enum Status {
 }
 
 /// One partition image of the capture.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImageEntry {
     /// The partition as the platform calls it (userdata / data / ...).
     pub partition: String,
@@ -43,7 +46,7 @@ pub struct ImageEntry {
 }
 
 /// A non-image file of the capture.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileEntry {
     pub file: String,
     pub sha256: String,
@@ -54,7 +57,7 @@ pub struct FileEntry {
 }
 
 /// The unified completed-backup manifest, `backup/<key>/backup.json`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackupManifest {
     pub format: u32,
     pub model: Model,
@@ -102,6 +105,57 @@ impl BackupEntry {
             .iter()
             .find(|i| i.partition == partition)
             .map(|i| (self.dir.join(&i.file), i.size))
+    }
+
+    /// Read and verify just the files needed for offline inspection.
+    /// The catalog listing itself does not verify the full backup.
+    pub fn read_image(&self, partition: &str, limit: u64) -> anyhow::Result<Vec<u8>> {
+        let mut images = self
+            .manifest
+            .images
+            .iter()
+            .filter(|i| i.partition == partition);
+        let img = images
+            .next()
+            .with_context(|| format!("нет раздела {partition}"))?;
+        ensure!(
+            img.complete && images.next().is_none(),
+            "неполный или повторный раздел {partition}"
+        );
+        self.read_checked(&img.file, img.size, &img.sha256, limit)
+    }
+
+    pub fn read_extra(&self, role: &str, limit: u64) -> anyhow::Result<Vec<u8>> {
+        let mut files = self.manifest.extras.iter().filter(|x| x.role == role);
+        let x = files.next().with_context(|| format!("нет файла {role}"))?;
+        ensure!(files.next().is_none(), "повторный файл {role}");
+        self.read_checked(&x.file, x.size, &x.sha256, limit)
+    }
+
+    fn read_checked(
+        &self,
+        name: &str,
+        size: u64,
+        hash: &str,
+        limit: u64,
+    ) -> anyhow::Result<Vec<u8>> {
+        safe_capture_name(name)?;
+        let path = self.dir.join(name);
+        let meta = path.symlink_metadata()?;
+        ensure!(
+            meta.is_file() && size <= limit && meta.len() == size,
+            "некорректный файл {name}"
+        );
+        let mut data = Vec::with_capacity(size.try_into()?);
+        std::fs::File::open(path)?
+            .take(size.saturating_add(1))
+            .read_to_end(&mut data)?;
+        ensure!(
+            data.len() as u64 == size
+                && hex::encode(Sha256::digest(&data)).eq_ignore_ascii_case(hash),
+            "не сошлась контрольная сумма {name}"
+        );
+        Ok(data)
     }
 
     /// Total bytes of all recorded files (what a UI shows as the
@@ -215,6 +269,43 @@ mod tests {
             images,
             extras: vec![],
         }
+    }
+
+    #[test]
+    fn firmware_uses_only_the_reported_slot() {
+        use crate::firmware::{BootSlot, FirmwareInfo};
+
+        let dir = tmp("firmware-slots");
+        let mut m = manifest("SN1", vec![]);
+        for (partition, platform, version) in [
+            ("system_a", "Capsule-14", "44.90"),
+            ("system_b", "Capsule-15", "28.7-prod"),
+        ] {
+            let data = format!("\x7fELF\0{platform}\0PLATFORM=%s\n\0{version}\0FW_VERSION=%s\n\0");
+            let file = format!("{partition}.img");
+            let path = dir.join(&file);
+            std::fs::write(&path, &data).unwrap();
+            m.images.push(ImageEntry {
+                partition: partition.into(),
+                file,
+                sha256: file_sha256(&path).unwrap(),
+                size: data.len() as u64,
+                complete: true,
+            });
+        }
+        let entry = publish(&dir, m).unwrap();
+        let read = |slot| FirmwareInfo::from_backup(&entry, slot, |data| Ok(data.to_vec()));
+        assert_eq!(
+            read(BootSlot::B).unwrap().to_string(),
+            "ACTIVE_SLOT=B (system_b) PLATFORM=Capsule-15 FW_VERSION=28.7-prod"
+        );
+        std::fs::remove_file(dir.join("system_b.img")).unwrap();
+        assert!(read(BootSlot::B).is_err());
+        assert_eq!(
+            read(BootSlot::A).unwrap().to_string(),
+            "ACTIVE_SLOT=A (system_a) PLATFORM=Capsule-14 FW_VERSION=44.90"
+        );
+        entry.delete().unwrap();
     }
 
     #[test]

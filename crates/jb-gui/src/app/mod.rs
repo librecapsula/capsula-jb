@@ -8,6 +8,7 @@ pub use input::{Focus, Message};
 
 use crate::logger::SESSION;
 use jb_core::backend::{Backend, DeviceDisconnected};
+use jb_core::firmware::FirmwareError;
 use jb_core::model::Model;
 use jb_core::progress::{DeviceWait, Progress};
 use jb_core::scenario::{Params, WritePlan};
@@ -37,6 +38,7 @@ pub enum Busy {
     Jailbreak,
     /// Writing is over. We can safely exit during this read-only check.
     WaitingForAdb,
+    InspectBackup,
     Backup,
     Restore,
 }
@@ -72,6 +74,8 @@ pub struct ActiveProgress {
 
 #[derive(Debug, Clone)]
 pub enum Confirm {
+    /// Local, informational only. Dismissing cannot authorize a write.
+    Firmware(FirmwareError),
     /// The scenario asks to allow the write (the worker is BLOCKED
     /// until the reply).
     Write {
@@ -110,7 +114,7 @@ impl Confirm {
             | Confirm::Reconnect { reply, .. } => {
                 let _ = reply.send(decision);
             }
-            Confirm::DeleteBackup { .. } | Confirm::FlashSuccess { .. } => {}
+            Confirm::Firmware(_) | Confirm::DeleteBackup { .. } | Confirm::FlashSuccess { .. } => {}
         }
     }
 }
@@ -127,7 +131,7 @@ pub struct App {
     pub selected_model: Model,
 
     pub hints: Vec<String>,
-    /// Manual reconnection within the current operation, before it resumes.
+    /// Manual re-entry during identification or an ongoing operation.
     reconnect: Option<DeviceWait>,
     write_confirmed: bool,
 
@@ -180,6 +184,10 @@ impl App {
             .expect("команда без запущенной сессии")
     }
 
+    pub fn waiting_for_identity(&self) -> bool {
+        self.identity.is_none() && self.reconnect.is_some()
+    }
+
     /// Drain the pending worker events of this tick into the state
     /// machine.
     pub fn poll_events(&mut self) {
@@ -227,6 +235,9 @@ impl App {
             }
             Event::BackupState(state) => {
                 use jb_core::scenario::BackupState;
+                let inspect = self.backup == BackupSnapshot::Unknown
+                    && matches!(state, BackupState::Verified { .. })
+                    && self.busy == Busy::None;
                 self.backup = match state {
                     BackupState::None => BackupSnapshot::None,
                     BackupState::Incomplete { resumable } => {
@@ -235,6 +246,13 @@ impl App {
                     BackupState::Verified { dir } => BackupSnapshot::Verified { dir },
                     BackupState::Unusable { dir, why } => BackupSnapshot::Unusable { dir, why },
                 };
+                if inspect {
+                    // The initial catalog lookup only read the manifest.
+                    // Check the existing backup without starting a capture.
+                    self.busy = Busy::InspectBackup;
+                    self.session()
+                        .command(jb_core::session::Command::InspectBackup);
+                }
                 if !self.enabled(self.focus) && !self.done {
                     self.focus = if self.backup.dir().is_some() {
                         Focus::Restore
@@ -287,6 +305,9 @@ impl App {
                     Ok(()) if finished == Busy::Restore => self.done = true,
                     // The following BackupState reports whether the capture is complete.
                     Ok(()) => {}
+                    Err(e) if e.is::<FirmwareError>() => {
+                        self.show_firmware_alert(e.downcast::<FirmwareError>().unwrap());
+                    }
                     Err(e) if finished == Busy::WaitingForAdb => {
                         // The write already happened. Never retry it on the stale session.
                         self.session = None;
@@ -301,6 +322,11 @@ impl App {
                 }
             }
         }
+    }
+
+    fn show_firmware_alert(&mut self, reason: FirmwareError) {
+        self.confirm = Some(Confirm::Firmware(reason));
+        self.focus = Focus::ModalOk;
     }
 
     fn on_progress(&mut self, ev: Progress) {
@@ -324,6 +350,7 @@ impl App {
                 self.screen = if self.identity.is_some() {
                     Screen::Main
                 } else {
+                    self.hints = vec![crate::hint_text(self.selected_model)];
                     Screen::Preparing
                 };
                 self.focus = match self.busy {

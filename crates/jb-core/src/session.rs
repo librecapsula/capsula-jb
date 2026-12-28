@@ -10,13 +10,17 @@
 //! closes — that aborts).
 
 use crate::backend::{Backend, ConnectError};
+use crate::backup_catalog::{self, BackupEntry, BackupManifest};
+use crate::backup_store::BackupStore;
+use crate::firmware::{self, FirmwareError, FirmwareInfo};
 use crate::model::Model;
 use crate::progress::Progress;
-use crate::scenario::{self, BackupState, Params, WritePlan};
-use anyhow::{Result, bail};
-use std::sync::Arc;
+use crate::scenario::{self, BackupState, Params, Prepared, WritePlan};
+use anyhow::{Context, Result, bail, ensure};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// The bus poll cadence while waiting for a device (the amlogic
@@ -43,6 +47,8 @@ pub struct Identity {
 pub enum Command {
     Jailbreak(Params),
     Backup,
+    /// Validate the connected speaker's existing backup on disk only.
+    InspectBackup,
     Restore,
 }
 
@@ -109,6 +115,76 @@ pub struct Session {
     events: Receiver<Event>,
     // Either the UI cancels or the worker starts connecting, never both.
     waiting: Arc<AtomicBool>,
+    firmware: FirmwareCache,
+}
+
+/// One verified capture per session. A replaced manifest invalidates the
+/// result, even if the device key and backup directory stayed the same.
+#[derive(Clone, Default)]
+struct FirmwareCache(Arc<Mutex<Option<InspectedBackup>>>);
+
+struct InspectedBackup {
+    manifest: BackupManifest,
+    // None here means a complete backup with an unrecognised devinfo.
+    info: Option<FirmwareInfo>,
+}
+
+impl FirmwareCache {
+    fn info(&self) -> Option<FirmwareInfo> {
+        self.0
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|cached| cached.info.clone())
+    }
+
+    fn check(&self) -> Result<(), FirmwareError> {
+        let cached = self.0.lock().unwrap();
+        let Some(backup) = cached.as_ref() else {
+            // No full capture, e.g. a first-generation speaker.
+            return Ok(());
+        };
+        backup
+            .info
+            .as_ref()
+            .ok_or(FirmwareError::Unknown)?
+            .check_version()
+    }
+
+    fn clear(&self) {
+        *self.0.lock().unwrap() = None;
+    }
+
+    fn inspect(&self, entry: BackupEntry, reader: firmware::Reader) {
+        {
+            let mut cached = self.0.lock().unwrap();
+            if let Some(backup) = cached.as_ref()
+                && backup.manifest == entry.manifest
+            {
+                return;
+            }
+            *cached = None;
+        }
+        // UBIFS replay can take a while. Never hold the UI lock during I/O.
+        let info = firmware::inspect(&entry, reader);
+        if let Some(info) = &info {
+            log::info!("прошивка из бэкапа: {info}");
+        }
+        *self.0.lock().unwrap() = Some(InspectedBackup {
+            manifest: entry.manifest,
+            info,
+        });
+    }
+}
+
+fn matching_backup(dir: &Path, identity: &Identity) -> Result<BackupEntry> {
+    let entry = backup_catalog::read(dir).context("не удалось открыть backup.json")?;
+    ensure!(
+        entry.manifest.model == identity.model
+            && entry.manifest.key == BackupStore::dir_name(&identity.key),
+        "бэкап принадлежит другой колонке"
+    );
+    Ok(entry)
 }
 
 impl Session {
@@ -119,15 +195,40 @@ impl Session {
         let (cmd_tx, cmd_rx) = channel::<Command>();
         let waiting = Arc::new(AtomicBool::new(true));
         let worker_waiting = Arc::clone(&waiting);
+        let firmware = FirmwareCache::default();
+        let worker_firmware = firmware.clone();
         std::thread::Builder::new()
             .name("jb-session".into())
-            .spawn(move || worker(backends, wait, cmd_rx, ev_tx, &worker_waiting))
+            .spawn(move || {
+                worker(
+                    backends,
+                    wait,
+                    cmd_rx,
+                    ev_tx,
+                    &worker_waiting,
+                    worker_firmware,
+                )
+            })
             .expect("не удалось запустить поток сессии");
         Session {
             cmd: cmd_tx,
             events: ev_rx,
             waiting,
+            firmware,
         }
+    }
+
+    /// Firmware recorded in the verified backup, not a live USB query.
+    pub fn firmware(&self) -> Option<FirmwareInfo> {
+        self.firmware.info()
+    }
+
+    pub fn check_firmware(&self) -> Result<(), FirmwareError> {
+        self.firmware.check()
+    }
+
+    pub fn forget_firmware(&self) {
+        self.firmware.clear();
     }
 
     /// Stop polling before the backend starts connecting. A stale UI action
@@ -160,8 +261,9 @@ fn worker(
     commands: Receiver<Command>,
     events: Sender<Event>,
     waiting: &AtomicBool,
+    firmware: FirmwareCache,
 ) {
-    let mut backend = match wait_for_backend(backends, wait, &events, waiting) {
+    let (mut backend, identity) = match wait_for_backend(backends, wait, &events, waiting) {
         Ok(b) => b,
         Err(e) => {
             let _ = events.send(Event::Finished(Err(e)));
@@ -178,12 +280,49 @@ fn worker(
         })
     };
 
+    let reader = backend.firmware_reader();
+    let inspect_prepared = |prepared: &Prepared| -> Result<()> {
+        let (Some(dir), Some(reader)) = (prepared.dir.as_deref(), reader) else {
+            // --no-backup skips disk I/O, but a known mismatch still applies.
+            return Ok(());
+        };
+        if !prepared.complete {
+            firmware.clear();
+            return Ok(());
+        }
+        let entry = matching_backup(dir, &identity).inspect_err(|_| firmware.clear())?;
+        firmware.inspect(entry, reader);
+        Ok(())
+    };
+    let check_firmware = |prepared: &Prepared| -> Result<()> {
+        inspect_prepared(prepared)?;
+        Ok(firmware.check()?)
+    };
     for cmd in commands {
         let result = match cmd {
-            Command::Jailbreak(params) => {
-                scenario::jailbreak(backend.platform(), &params, &confirm, &progress)
-            }
-            Command::Backup => scenario::backup(backend.platform(), &progress),
+            Command::Jailbreak(params) => scenario::jailbreak(
+                backend.platform(),
+                &params,
+                &check_firmware,
+                &confirm,
+                &progress,
+            ),
+            Command::Backup => scenario::backup(backend.platform(), &progress).map(|prepared| {
+                if let Err(e) = inspect_prepared(&prepared) {
+                    log::warn!("прошивка не определена: {e:#}");
+                }
+            }),
+            Command::InspectBackup => (|| {
+                firmware.clear();
+                if let Some(reader) = reader
+                    && let BackupState::Verified { dir } = backend.platform().backup_state()
+                {
+                    let entry = matching_backup(&dir, &identity)?;
+                    backend.verify_backup(&entry).context("проверка бэкапа")?;
+                    firmware.inspect(entry, reader);
+                }
+                Ok(())
+            })(),
             Command::Restore => scenario::restore(backend.platform(), &confirm, &progress),
         };
         let _ = events.send(Event::Finished(result));
@@ -209,8 +348,8 @@ fn ask_user(
 }
 
 /// Poll every backend's presence, connect the first one that shows up.
-/// Emits [`Event::WaitingForDevice`] once while the bus is empty. Both
-/// connect errors are user round trips: [`ConnectError::Attention`] (a
+/// Emits [`Event::WaitingForDevice`] once while the bus is empty. Two
+/// connect outcomes are user round trips: [`ConnectError::Attention`] (a
 /// degraded flow the user must consent to) and
 /// [`ConnectError::Fatal`] (a device-state problem — nothing was
 /// touched, the connect is identity-only, so a retry is always safe).
@@ -223,7 +362,7 @@ fn wait_for_backend(
     wait: Option<Duration>,
     events: &Sender<Event>,
     waiting: &AtomicBool,
-) -> Result<Box<dyn Backend>> {
+) -> Result<(Box<dyn Backend>, Identity)> {
     let mut start = Instant::now();
     let mut hint_shown = false;
     loop {
@@ -254,13 +393,14 @@ fn wait_for_backend(
                         identity: identity.clone(),
                     });
                     let _ = events.send(Event::BackupState(b.platform().backup_state()));
-                    return Ok(b);
+                    return Ok((b, identity));
                 }
                 Err(error) => error,
             };
             // The UI can return to waiting as soon as it answers the prompt.
             waiting.store(true, Ordering::SeqCst);
             match error {
+                ConnectError::WaitEnded(e) => return Err(e),
                 ConnectError::Attention { notice } => {
                     ask_user(events, |reply| Event::AttentionRequested { notice, reply })
                 }
