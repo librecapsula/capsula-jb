@@ -19,13 +19,15 @@ if [[ "$TARGET" == *-apple-darwin ]]; then
     # Finder opens the bundle. Keep the existing command at the archive
     # root without shipping a second copy of the binary.
     app="${stage}/Capsula JB.app"
-    mkdir -p "$app/Contents/MacOS"
+    mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
     cp "$bin" "$app/Contents/MacOS/"
+    cp resources/icon/capsula-jb.icns "$app/Contents/Resources/"
     plist="$app/Contents/Info.plist"
     plutil -create xml1 "$plist"
     plutil -insert CFBundleName -string "Capsula JB" "$plist"
     plutil -insert CFBundleIdentifier -string "io.github.librecapsula.capsula-jb" "$plist"
     plutil -insert CFBundleExecutable -string "capsula-jb" "$plist"
+    plutil -insert CFBundleIconFile -string "capsula-jb.icns" "$plist"
     plutil -insert CFBundlePackageType -string "APPL" "$plist"
     plutil -insert CFBundleShortVersionString -string "$tag" "$plist"
     plutil -insert CFBundleVersion -string "$tag" "$plist"

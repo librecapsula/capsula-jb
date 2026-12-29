@@ -7,12 +7,13 @@ mod speaker;
 use crate::app::{App, Busy, Focus, Message, Screen};
 use colors::*;
 use iced::widget::{
-    button, checkbox, column, container, opaque, row, scrollable, space, stack, svg, text,
+    button, checkbox, column, container, image, opaque, row, scrollable, space, stack, text,
     text_editor,
 };
-use iced::{Center, Element, Fill, Font, Theme, border, font};
+use iced::{Center, Element, Fill, Font, Theme, border, font, window};
 use jb_core::model::Model;
 use speaker::speaker;
+use std::sync::LazyLock;
 
 type View<'a> = Element<'a, Message>;
 
@@ -28,6 +29,23 @@ const BOLD: Font = Font {
         Font::DEFAULT
     }
 };
+
+const LOGO_SIZE: u32 = 34;
+// Downsample once at 2x so the fine strokes survive Tiny Skia's bilinear filtering.
+static ICON: LazyLock<::image::RgbaImage> = LazyLock::new(|| {
+    ::image::load_from_memory(include_bytes!("../../../../resources/icon/capsula-jb.png"))
+        .expect("embedded app icon")
+        .thumbnail(LOGO_SIZE * 2, LOGO_SIZE * 2)
+        .into_rgba8()
+});
+
+pub fn window_icon() -> anyhow::Result<window::Icon> {
+    Ok(window::icon::from_rgba(
+        ICON.to_vec(),
+        ICON.width(),
+        ICON.height(),
+    )?)
+}
 
 pub fn view(app: &App) -> View<'_> {
     let content = match app.screen {
@@ -62,17 +80,15 @@ fn panel(theme: &Theme) -> container::Style {
 }
 
 fn header(app: &App) -> View<'static> {
+    static LOGO: LazyLock<image::Handle> =
+        LazyLock::new(|| image::Handle::from_rgba(ICON.width(), ICON.height(), ICON.to_vec()));
     let current = match app.screen {
         Screen::ModelSelect => 1,
         Screen::Waiting | Screen::Preparing => 2,
         Screen::Main => 3,
     };
     let mut bar = row![
-        svg(svg::Handle::from_memory(
-            include_bytes!("../../assets/logo.svg").as_slice()
-        ))
-        .width(34)
-        .height(34),
+        image(&*LOGO).width(LOGO_SIZE).height(LOGO_SIZE),
         text("Capsula JB").size(20).font(BOLD),
         text(concat!("v", env!("CARGO_PKG_VERSION")))
             .size(13)

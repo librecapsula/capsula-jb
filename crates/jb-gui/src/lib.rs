@@ -15,6 +15,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 pub fn run(for_model: fn(Model) -> Box<dyn Backend>) -> anyhow::Result<()> {
+    let icon = ui::window_icon()?;
     let (tx, rx) = mpsc::channel();
     logger::install(tx);
     let result = iced::application(
@@ -76,6 +77,7 @@ pub fn run(for_model: fn(Model) -> Box<dyn Backend>) -> anyhow::Result<()> {
         size: Size::new(920.0, 680.0),
         min_size: Some(Size::new(760.0, 560.0)),
         position: window::Position::Centered,
+        icon: Some(icon),
         // All close requests must go through the same busy guard as Esc.
         exit_on_close_request: false,
         ..Default::default()
