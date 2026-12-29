@@ -1,17 +1,18 @@
 //! Keyboard focus and Iced controls share action guards. A stale
 //! click cannot make a second request or bypass a confirmation.
 
-use super::{App, Busy, Confirm, Screen};
+use super::{AdvancedSettings, App, Busy, Confirm, Screen};
 use iced::keyboard::{Key, Modifiers, key::Named};
 use iced::widget::text_editor;
 use jb_core::model::Model;
 use jb_core::scenario::BackupState;
 use jb_core::session::{Command, Decision, Session};
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum Message {
     Tick,
     Activate(Focus),
+    EditWifi(Focus, String),
     Journal(text_editor::Action),
     CopyLog,
     Key(Key, Modifiers),
@@ -26,9 +27,16 @@ pub enum Focus {
     Restore,
     RestoreStock,
     DeleteBackup,
-    SetAdbd,
     SetFormat,
     SetNoBackup,
+    Advanced,
+    SetAdbd,
+    SetVoiceAgent,
+    SetWifi,
+    WifiSsid,
+    WifiPassword,
+    SaveSettings,
+    CancelSettings,
     Flash,
     ModalOk,
     ModalCancel,
@@ -36,7 +44,7 @@ pub enum Focus {
 
 impl App {
     pub fn can_copy_log(&self) -> bool {
-        self.confirm.is_none() && !self.journal.content().is_empty()
+        self.confirm.is_none() && self.advanced.is_none() && !self.journal.content().is_empty()
     }
 
     pub fn enabled(&self, focus: Focus) -> bool {
@@ -45,6 +53,17 @@ impl App {
         }
         if self.confirm.is_some() {
             return matches!(focus, Focus::ModalOk | Focus::ModalCancel);
+        }
+        if let Some(draft) = &self.advanced {
+            return match focus {
+                Focus::SetAdbd
+                | Focus::SetVoiceAgent
+                | Focus::SetWifi
+                | Focus::SaveSettings
+                | Focus::CancelSettings => true,
+                Focus::WifiSsid | Focus::WifiPassword => draft.wifi,
+                _ => false,
+            };
         }
         if let Focus::Model(i) = focus {
             return self.screen == Screen::ModelSelect && i < Model::ALL.len();
@@ -71,7 +90,7 @@ impl App {
         // wait for the initial read and checksum verification.
         if matches!(
             focus,
-            Focus::SetAdbd | Focus::SetFormat | Focus::SetNoBackup
+            Focus::Advanced | Focus::SetFormat | Focus::SetNoBackup
         ) {
             return matches!(
                 self.busy,
@@ -96,6 +115,16 @@ impl App {
     fn move_focus(&mut self, backwards: bool) {
         let mut ring: Vec<_> = if self.confirm.is_some() {
             vec![Focus::ModalCancel, Focus::ModalOk]
+        } else if self.advanced.is_some() {
+            vec![
+                Focus::SetAdbd,
+                Focus::SetVoiceAgent,
+                Focus::SetWifi,
+                Focus::WifiSsid,
+                Focus::WifiPassword,
+                Focus::CancelSettings,
+                Focus::SaveSettings,
+            ]
         } else if self.screen == Screen::ModelSelect {
             (0..Model::ALL.len()).map(Focus::Model).collect()
         } else if self.screen == Screen::Waiting {
@@ -106,9 +135,9 @@ impl App {
                 Focus::Restore,
                 Focus::RestoreStock,
                 Focus::DeleteBackup,
-                Focus::SetAdbd,
                 Focus::SetFormat,
                 Focus::SetNoBackup,
+                Focus::Advanced,
                 Focus::Flash,
             ]
         };
@@ -128,6 +157,11 @@ impl App {
 
     pub fn on_key(&mut self, key: Key, modifiers: Modifiers) {
         match key.as_ref() {
+            Key::Named(Named::Escape) if self.advanced.is_some() => {
+                self.activate(Focus::CancelSettings)
+            }
+            // Text entered in the dialog must never trigger shortcuts.
+            Key::Character(_) if self.advanced.is_some() => {}
             Key::Named(Named::Tab) => self.move_focus(modifiers.shift()),
             Key::Named(Named::ArrowUp | Named::ArrowLeft) => self.move_focus(true),
             Key::Named(Named::ArrowDown | Named::ArrowRight) => self.move_focus(false),
@@ -205,13 +239,22 @@ impl App {
                     ..Self::new(self.for_model)
                 };
             }
-            Focus::SetAdbd => self.settings.adbd = !self.settings.adbd,
+            Focus::Advanced => {
+                self.advanced = Some(AdvancedSettings::from_settings(&self.settings));
+                self.focus = Focus::SetAdbd;
+            }
+            Focus::SetAdbd
+            | Focus::SetVoiceAgent
+            | Focus::SetWifi
+            | Focus::SaveSettings
+            | Focus::CancelSettings => self.edit_settings(focus),
+            Focus::WifiSsid | Focus::WifiPassword => {}
             Focus::SetFormat => self.settings.format_userdata = !self.settings.format_userdata,
             Focus::SetNoBackup => self.settings.no_backup = !self.settings.no_backup,
             Focus::TakeBackup => self.start(Busy::Backup, Command::Backup),
             Focus::Restore => self.start(Busy::Restore, Command::Restore),
             Focus::RestoreStock => self.start(Busy::RestoreStock, Command::RestoreStock),
-            Focus::Flash => self.start(Busy::Jailbreak, Command::Jailbreak(self.settings)),
+            Focus::Flash => self.start(Busy::Jailbreak, Command::Jailbreak(self.settings.clone())),
             Focus::DeleteBackup => {
                 if let Some(dir) = self.backup_dir() {
                     self.show_prompt(Confirm::DeleteBackup {
@@ -225,6 +268,11 @@ impl App {
     }
 
     pub(super) fn wait_for_device(&mut self) {
+        self.advanced = None;
+        if self.pending.is_none() {
+            // Unplanned reconnects can attach a different speaker.
+            self.settings.wifi = None;
+        }
         // Release the previous worker's USB handle before starting discovery.
         self.session = None;
         self.needs_reconnect = false;

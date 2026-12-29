@@ -1,6 +1,6 @@
-use super::{BLUE, BOLD, DANGER, INK, MUTED, SUCCESS, View, WARNING, action, panel};
-use crate::app::{App, Busy, Focus, Message};
-use iced::widget::{checkbox, column, container, row, space, text};
+use super::{BLUE, BOLD, DANGER, INK, MUTED, SUCCESS, View, WARNING, action, option, panel};
+use crate::app::{App, Busy, Focus};
+use iced::widget::{column, container, row, space, text};
 use iced::{Center, Fill, Right};
 use jb_core::scenario::BackupState;
 
@@ -194,43 +194,22 @@ fn backups(app: &App) -> View<'_> {
 }
 
 fn settings(app: &App) -> View<'_> {
-    let option = |focus, label: &'static str, checked| {
-        checkbox(checked)
-            .label(label)
-            .size(19)
-            .spacing(10)
-            .text_size(15)
-            .on_toggle_maybe(
-                app.enabled(focus)
-                    .then_some(move |_| Message::Activate(focus)),
-            )
-            .style(move |theme, state| {
-                let mut style = checkbox::primary(theme, state);
-                if app.focus == focus && app.enabled(focus) {
-                    style.border = style.border.color(INK.get(theme)).width(2);
-                }
-                style
-            })
-    };
     let mut settings = column![
         text("Настройки прошивки").font(BOLD).size(18),
         option(
-            Focus::SetAdbd,
-            "Включить ADB по USB и Wi-Fi",
-            app.settings.adbd
-        ),
-        option(
+            app,
             Focus::SetFormat,
             "Форматировать раздел данных",
             app.settings.format_userdata
         ),
         option(
+            app,
             Focus::SetNoBackup,
-            "Пропустить бэкап",
+            "Не делать бэкап",
             app.settings.no_backup
         ),
     ]
-    .spacing(13);
+    .spacing(10);
     if app.settings.format_userdata || app.settings.no_backup {
         settings = settings.push(
             text("Данные на колонке будут удалены.")
@@ -238,7 +217,13 @@ fn settings(app: &App) -> View<'_> {
                 .size(14),
         );
     }
-    settings = settings.push(action(app, Focus::Flash, "Прошить", BLUE));
+    settings = settings.push(
+        column![
+            action(app, Focus::Advanced, "Расширенные настройки", BLUE),
+            action(app, Focus::Flash, "Прошить", BLUE),
+        ]
+        .spacing(8),
+    );
     container(settings)
         .width(Fill)
         .padding(20)

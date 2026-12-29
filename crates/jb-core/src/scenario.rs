@@ -13,7 +13,7 @@
 use crate::backup_catalog::{BackupEntry, Status};
 use crate::firmware::{FirmwareInfo, REQUIRED_VERSION, RecoveryAvailable};
 use crate::ota::Update;
-use crate::overlay::{self, OverlayFile};
+use crate::overlay::{Overlay, WifiNetwork};
 use crate::progress::ProgressFn;
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
@@ -23,16 +23,18 @@ use std::time::Duration;
 pub const ADB_STABLE: Duration = Duration::from_secs(10);
 
 /// Run modifiers, straight from the CLI flags / the GUI settings.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Params {
     /// Build the image from scratch even when a verified base exists
     /// (--format-userdata): the partition content does not survive.
     pub format_userdata: bool,
     /// Skip both the check and the capture of the backup (--no-backup).
     pub no_backup: bool,
-    /// Put adbd into the overlay (the default; --no-adbd turns it off —
-    /// only the gadget flag and the jailbreak marker are written then).
+    /// Put adbd into the overlay and check it after reboot.
     pub adbd: bool,
+    pub disable_voice_agent: bool,
+    /// Leave the captured network configuration untouched unless requested.
+    pub wifi: Option<WifiNetwork>,
 }
 
 impl Default for Params {
@@ -41,6 +43,8 @@ impl Default for Params {
             format_userdata: false,
             no_backup: false,
             adbd: true,
+            disable_voice_agent: false,
+            wifi: None,
         }
     }
 }
@@ -190,7 +194,7 @@ pub trait Platform {
         base: Option<&Path>,
         out: &Path,
         size: u64,
-        files: &[OverlayFile],
+        overlay: &Overlay,
         progress: ProgressFn,
     ) -> Result<()>;
 
@@ -270,9 +274,8 @@ impl RestoreSet {
     }
 }
 
-/// The jailbreak flow over any platform. The overlay file set (adbd +
-/// the gadget flag + the jailbreak marker) is platform-independent and
-/// built here. Return the stock update, if installed and verified.
+/// The jailbreak flow over any platform. Return the stock update, if
+/// installed and verified.
 pub fn jailbreak(
     platform: &mut dyn Platform,
     params: &Params,
@@ -288,6 +291,22 @@ pub fn jailbreak(
         .as_deref()
         .filter(|_| !params.format_userdata && !params.no_backup);
     let fresh = base.is_none();
+    let mut mode = platform.describe_write(fresh, params.no_backup);
+    if params.adbd {
+        mode.push_str("\nADB по USB и Wi-Fi будет доступен без пароля.");
+    } else {
+        mode.push_str("\nБез установки ADB.");
+    }
+    if params.disable_voice_agent {
+        mode.push_str("\nАвтозапуск штатного voice-agent будет отключён.");
+    }
+    if params.wifi.is_some() {
+        mode.push_str(if fresh {
+            "\nВ чистом разделе будет только выбранная сеть Wi-Fi."
+        } else {
+            "\nСети Wi-Fi из бэкапа сохранятся. Выбранная сеть получит наивысший приоритет."
+        });
+    }
     let plan = WritePlan {
         partition: platform.data_partition(),
         size,
@@ -295,15 +314,33 @@ pub fn jailbreak(
         no_backup: params.no_backup,
         kind: WriteKind::Jailbreak,
         update,
-        mode: platform.describe_write(fresh, params.no_backup),
+        mode,
     };
     // Nothing has been written at this point, so a refusal is safe.
     confirm(&plan)?;
 
-    let files = overlay::overlay_files(overlay_marker(), params.adbd);
-    let out = Path::new("work").join("userdata.img");
+    let overlay = Overlay::new(overlay_marker(), params);
+    // A configured image contains a usable network key. Keep it private
+    // and discard it on both success and failure.
+    let private_dir = if params.wifi.is_some() {
+        std::fs::create_dir_all("work")?;
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("wifi-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        Some(builder.tempdir_in("work")?)
+    } else {
+        None
+    };
+    let out = private_dir
+        .as_ref()
+        .map_or(Path::new("work"), |dir| dir.path())
+        .join("userdata.img");
     // A bad overlay or a full work disk must fail before the first flash write.
-    platform.build_data_image(base, &out, size, &files, progress)?;
+    platform.build_data_image(base, &out, size, &overlay, progress)?;
     if let Some(update) = &plan.update {
         platform
             .update_firmware(update, progress)
@@ -314,6 +351,7 @@ pub fn jailbreak(
         );
     }
     platform.write_data_image(&out, progress)?;
+    drop(private_dir);
     platform.finish(progress)?;
     if params.adbd {
         progress(crate::progress::Progress::WaitingForAdb);

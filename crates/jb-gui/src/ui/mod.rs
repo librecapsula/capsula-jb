@@ -7,7 +7,8 @@ mod speaker;
 use crate::app::{App, Busy, Focus, Message, Screen};
 use colors::*;
 use iced::widget::{
-    button, column, container, opaque, row, scrollable, space, stack, svg, text, text_editor,
+    button, checkbox, column, container, opaque, row, scrollable, space, stack, svg, text,
+    text_editor,
 };
 use iced::{Center, Element, Fill, Font, Theme, border, font};
 use jb_core::model::Model;
@@ -44,6 +45,8 @@ pub fn view(app: &App) -> View<'_> {
 
     if let Some(prompt) = &app.confirm {
         stack![base, opaque(modal::view(app, prompt))].into()
+    } else if let Some(draft) = &app.advanced {
+        stack![base, opaque(modal::settings(app, draft))].into()
     } else {
         base.into()
     }
@@ -274,6 +277,8 @@ fn connection(app: &App) -> View<'_> {
 }
 
 pub const JOURNAL_ID: &str = "journal";
+pub const SSID_ID: &str = "wifi-ssid";
+pub const PASSWORD_ID: &str = "wifi-password";
 
 fn journal_binding(key: text_editor::KeyPress) -> Option<text_editor::Binding<Message>> {
     use iced::keyboard::{Key, key::Named};
@@ -349,7 +354,7 @@ fn log_pane(app: &App) -> View<'_> {
                 value: LOG_TEXT.get(theme),
                 selection: BLUE.get(theme).scale_alpha(0.3),
             });
-        if app.confirm.is_none() {
+        if app.can_copy_log() {
             editor = editor.on_action(Message::Journal);
         }
         scrollable(editor)
@@ -384,6 +389,25 @@ fn log_pane(app: &App) -> View<'_> {
     .into()
 }
 
+fn option(app: &App, focus: Focus, label: &'static str, checked: bool) -> View<'static> {
+    let enabled = app.enabled(focus);
+    let selected = enabled && app.focus == focus;
+    checkbox(checked)
+        .label(label)
+        .size(19)
+        .spacing(10)
+        .text_size(15)
+        .on_toggle_maybe(enabled.then_some(move |_| Message::Activate(focus)))
+        .style(move |theme, state| {
+            let mut style = checkbox::primary(theme, state);
+            if selected {
+                style.border = style.border.color(INK.get(theme)).width(2);
+            }
+            style
+        })
+        .into()
+}
+
 fn action(app: &App, focus: Focus, label: &'static str, tone: Tone) -> View<'static> {
     let selected = app.focus == focus;
     button(text(label).size(15).font(BOLD).center().width(Fill))
@@ -397,7 +421,9 @@ fn action(app: &App, focus: Focus, label: &'static str, tone: Tone) -> View<'sta
                 button::Status::Hovered | button::Status::Pressed => {
                     (color.scale_alpha(0.90), on_accent)
                 }
-                _ if focus == Focus::ModalOk || focus == Focus::Flash => (color, on_accent),
+                _ if matches!(focus, Focus::ModalOk | Focus::Flash | Focus::SaveSettings) => {
+                    (color, on_accent)
+                }
                 _ => (color.scale_alpha(0.08), color),
             };
             let border = if selected && state != button::Status::Disabled {

@@ -6,7 +6,7 @@
 
 use anyhow::Context;
 use jb_amlogic::data_image::{build_image, salvage_image};
-use jb_core::overlay::overlay_files;
+use jb_core::overlay::Overlay;
 use jb_core::progress::Progress;
 use std::path::Path;
 use ubifs::reader::Ubifs;
@@ -25,7 +25,11 @@ fn main() -> anyhow::Result<()> {
             println!("{msg}");
         }
     };
-    let files = overlay_files(format!("capsula-jb fsck {}\n", std::process::id()), true);
+    let files = Overlay::new(
+        format!("capsula-jb fsck {}\n", std::process::id()),
+        &Default::default(),
+    )
+    .files;
     let base = Path::new(&capture);
     let path = Path::new(&out);
     if salvage {

@@ -19,7 +19,7 @@ use jb_core::config::Config;
 use jb_core::firmware::FirmwareInfo;
 use jb_core::format::humansize;
 use jb_core::model::Model;
-use jb_core::overlay::OverlayFile;
+use jb_core::overlay::Overlay;
 use jb_core::progress::ProgressFn;
 use jb_core::scenario::{BackupState, Platform, Prepared, RestoreItem, RestoreSet};
 use jb_core::session::Identity;
@@ -350,18 +350,18 @@ impl Platform for Rockchip {
     fn describe_write(&self, fresh: bool, no_backup: bool) -> String {
         let firstgen = self.device.as_ref().map(|d| d.firstgen).unwrap_or(false);
         if firstgen {
-            "оверлей adbd на чистый ext2 — полный бэкап невозможен \
+            "оверлей на чистый ext2 — полный бэкап невозможен \
              (первое поколение/несовместимый BootROM), userdata \
              собирается с нуля, содержимое теряется"
                 .into()
         } else if no_backup {
-            "оверлей adbd на чистый ext2 (--no-backup: бэкап не снимался, \
+            "оверлей на чистый ext2 (--no-backup: бэкап не снимался, \
              текущее содержимое теряется)"
                 .into()
         } else if fresh {
-            "оверлей adbd на чистый ext2 (--format-userdata, содержимое теряется)".into()
+            "оверлей на чистый ext2 (--format-userdata, содержимое теряется)".into()
         } else {
-            "оверлей adbd поверх дампа, содержимое сохраняется".into()
+            "оверлей поверх данных из бэкапа".into()
         }
     }
 
@@ -376,7 +376,7 @@ impl Platform for Rockchip {
         base: Option<&Path>,
         out: &Path,
         size: u64,
-        files: &[OverlayFile],
+        overlay: &Overlay,
         progress: ProgressFn,
     ) -> Result<()> {
         crate::userdata::build_image(
@@ -384,7 +384,7 @@ impl Platform for Rockchip {
             out,
             base.is_none(),
             size,
-            files,
+            overlay,
             progress,
         )
         .context("не удалось собрать образ userdata с оверлеем")

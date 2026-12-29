@@ -13,7 +13,9 @@
 //! partition the tool writes.
 
 use ext4_lwext4::{Ext4Fs, FileBlockDevice, MkfsOptions, OpenFlags};
-use jb_core::overlay::{LAYOUT_DIRS, OverlayFile};
+use jb_core::overlay::{
+    LAYOUT_DIRS, MAX_WIFI_CONFIG, Overlay, OverlayFile, WIFI_CONFIG, WifiConfigError,
+};
 use jb_core::progress::{Progress, ProgressFn};
 use std::path::Path;
 
@@ -28,6 +30,8 @@ pub enum UserDataError {
     NoSpace(String),
     #[error("файл {path} не совпал после записи")]
     Verify { path: String },
+    #[error(transparent)]
+    Wifi(#[from] WifiConfigError),
     #[error(transparent)]
     Fs(#[from] ext4_lwext4::Error),
     #[error(transparent)]
@@ -45,7 +49,7 @@ pub fn build_image(
     out: &Path,
     fresh: bool,
     part_size: u64,
-    files: &[OverlayFile],
+    overlay: &Overlay,
     progress: ProgressFn,
 ) -> Result<(), UserDataError> {
     if let Some(parent) = out.parent() {
@@ -80,7 +84,12 @@ pub fn build_image(
     for dir in LAYOUT_DIRS {
         mkdir_all(&fs, Path::new(dir))?;
     }
-    for f in files {
+    let wifi = match &overlay.wifi {
+        Some(network) => Some(network.file(&saved_wifi(&fs)?)?),
+        None => None,
+    };
+    let files = overlay.files.iter().chain(&wifi);
+    for f in files.clone() {
         write_file(&fs, f).map_err(|e| no_space(e, &f.path))?;
         progress(Progress::Step(format!(
             "userdata: добавляю {} ({} байт)",
@@ -94,6 +103,24 @@ pub fn build_image(
     verify(out, files)?;
     progress(Progress::Step("userdata: проверка пройдена".into()));
     Ok(())
+}
+
+/// Only a missing file is equivalent to an unconfigured speaker.
+fn saved_wifi(fs: &Ext4Fs) -> Result<Vec<u8>, UserDataError> {
+    let meta = match fs.metadata(WIFI_CONFIG) {
+        Ok(meta) => meta,
+        Err(ext4_lwext4::Error::NotFound(_)) => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    if !meta.is_file() || meta.size > MAX_WIFI_CONFIG {
+        return Err(WifiConfigError::Invalid.into());
+    }
+    let mut saved = Vec::new();
+    let mut file = fs.open(WIFI_CONFIG, OpenFlags::READ)?;
+    if file.read_to_end(&mut saved)? as u64 != meta.size {
+        return Err(WifiConfigError::Invalid.into());
+    }
+    Ok(saved)
 }
 
 /// Wrap out-of-space conditions into a clear error.
@@ -148,7 +175,10 @@ fn mkdir_all(fs: &Ext4Fs, dir: &Path) -> Result<(), UserDataError> {
 }
 
 /// Re-read the result read-only and compare every file.
-fn verify(out: &Path, files: &[OverlayFile]) -> Result<(), UserDataError> {
+fn verify<'a>(
+    out: &Path,
+    files: impl Iterator<Item = &'a OverlayFile>,
+) -> Result<(), UserDataError> {
     let device = FileBlockDevice::open_read_only(out)?;
     let fs = Ext4Fs::mount(device, true).map_err(|e| UserDataError::NotExt(e.to_string()))?;
     for f in files {
@@ -174,7 +204,6 @@ fn verify(out: &Path, files: &[OverlayFile]) -> Result<(), UserDataError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use jb_core::overlay::overlay_files;
     use std::sync::Mutex;
 
     // Parallel mounts conflict inside lwext4.
@@ -187,19 +216,28 @@ mod tests {
         let base = dir.path().join("base.img");
         let out = dir.path().join("userdata.img");
         let size = 4 * 1024 * 1024;
-        let files = overlay_files("original".into(), true);
+        let mut files = Overlay::new("original".into(), &Default::default());
+        files.wifi = Some(jb_core::overlay::WifiNetwork::new("old", "password").unwrap());
         build_image(&out, &base, true, size, &files, &|_| {}).unwrap();
         assert_eq!(base.metadata().unwrap().len(), size);
         let before = jb_core::backup_store::file_sha256(&base).unwrap();
 
         // Replacing an existing file must also truncate the old contents.
-        let updated = overlay_files("new".into(), true);
+        let mut updated = Overlay::new("new".into(), &Default::default());
+        updated.wifi = Some(jb_core::overlay::WifiNetwork::new("new", "password").unwrap());
         build_image(&base, &out, false, size, &updated, &|_| {}).unwrap();
         assert_eq!(jb_core::backup_store::file_sha256(&base).unwrap(), before);
         let dev = FileBlockDevice::open_read_only(&out).unwrap();
         let fs = Ext4Fs::mount(dev, true).unwrap();
         assert!(fs.is_dir("/overlay/work"));
         assert!(fs.is_file("/overlay/upper/usr/bin/adbd"));
+        let mut config = String::new();
+        fs.open(WIFI_CONFIG, OpenFlags::READ)
+            .unwrap()
+            .read_to_string(&mut config)
+            .unwrap();
+        assert!(config.contains("ssid=6f6c64\n") && config.contains("ssid=6e6577\n"));
+        assert!(config.contains("priority=1\n") && config.contains("priority=2\n"));
         let mut marker = String::new();
         fs.open("/overlay/upper/etc/jailbreak", OpenFlags::READ)
             .unwrap()
@@ -216,7 +254,7 @@ mod tests {
         let dump = dir.path().join("dump.img");
         std::fs::write(&dump, vec![0xffu8; 1024 * 1024]).unwrap();
         let out = dir.path().join("out.img");
-        let err = build_image(&dump, &out, false, 0, &[], &|_| {}).unwrap_err();
+        let err = build_image(&dump, &out, false, 0, &Overlay::default(), &|_| {}).unwrap_err();
         assert!(matches!(err, UserDataError::NotExt(_)), "{err}");
     }
 }

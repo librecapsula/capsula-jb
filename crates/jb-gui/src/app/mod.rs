@@ -1,10 +1,12 @@
 //! Screen transitions and the UI side of the session protocol.
 mod input;
 mod journal;
+mod settings;
 #[cfg(test)]
 mod tests;
 
 pub use input::{Focus, Message};
+pub use settings::AdvancedSettings;
 
 use crate::logger::SESSION;
 use jb_core::backend::{Backend, DeviceDisconnected};
@@ -123,6 +125,7 @@ pub struct App {
     /// Populated by the worker only for a verified five-partition recovery.
     pub recovery_backup_version: Option<String>,
     pub settings: Params,
+    pub advanced: Option<AdvancedSettings>,
     pub busy: Busy,
     /// After reset the old session can still describe the local backup.
     /// A new device operation must first open a new USB session.
@@ -155,6 +158,7 @@ impl App {
             recovery: None,
             recovery_backup_version: None,
             settings: Params::default(),
+            advanced: None,
             busy: Busy::None,
             needs_reconnect: false,
             pending: None,
@@ -195,6 +199,7 @@ impl App {
                     self.busy = Busy::None;
                     self.progress = None;
                     self.confirm = None;
+                    self.advanced = None;
                     if self.error.is_none() {
                         self.report_error("Сессия завершилась. Перезапустите программу.".into());
                     }
@@ -340,6 +345,7 @@ impl App {
                         self.focus = Focus::Restore;
                     }
                     Err(e) if e.is::<RecoveryAvailable>() => {
+                        self.advanced = None;
                         log::warn!(target: SESSION, "{e:#}");
                         self.recovery = e.downcast::<RecoveryAvailable>().ok();
                         self.recovery_backup_version = None;
@@ -380,6 +386,7 @@ impl App {
     }
 
     fn show_prompt(&mut self, prompt: Confirm) {
+        self.advanced = None;
         // A second Enter must never approve a destructive action.
         self.focus = match prompt {
             Confirm::Write { .. } | Confirm::DeleteBackup { .. } => Focus::ModalCancel,
@@ -399,6 +406,7 @@ impl App {
                 self.progress = None;
             }
             Progress::WaitingForDevice { hint, wait } => {
+                self.advanced = None;
                 log::info!(target: SESSION, "{hint}");
                 self.progress = None;
                 self.notice = None;

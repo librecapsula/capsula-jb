@@ -3,6 +3,7 @@
 use super::*;
 use crate::test_support::{mini_dtb, test_env};
 use amlogic::{Error, Result as UsbResult, req};
+use jb_core::overlay::OverlayFile;
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -352,7 +353,7 @@ fn backup_modify_fresh_and_restore() -> Result<()> {
     }
     let data = live.partition("data").unwrap();
     let base = dir.join(capture::image_file("data"));
-    let files = jb_core::overlay::overlay_files("roundtrip\n".into(), true);
+    let files = Overlay::new("roundtrip\n".into(), &Default::default());
     let save = |name: &str, bytes: &[u8]| -> Result<()> {
         if let Some(out) = std::env::var_os("CAPSULA_TEST_OUTPUT") {
             use std::io::Write;

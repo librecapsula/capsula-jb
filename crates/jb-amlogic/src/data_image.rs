@@ -14,7 +14,9 @@
 //! UBIFS grows up to max_leb_cnt before validating the journal size.
 
 use anyhow::{Context, Result, anyhow, ensure};
-use jb_core::overlay::{LAYOUT_DIRS, OverlayFile};
+use jb_core::overlay::{
+    LAYOUT_DIRS, MAX_WIFI_CONFIG, Overlay, OverlayFile, WIFI_CONFIG, WifiConfigError, WifiNetwork,
+};
 use jb_core::progress::{Progress, ProgressFn};
 use sha2::{Digest, Sha256};
 use std::io::Write;
@@ -63,7 +65,7 @@ pub fn build_image(
     files: &[OverlayFile],
     progress: ProgressFn,
 ) -> Result<()> {
-    build_verified(base, out, capacity, files, progress).map(|_| ())
+    build(base, out, capacity, files, None, progress, false).map(|_| ())
 }
 
 /// Bind the subsequent NAND write to the exact bytes that passed validation.
@@ -71,10 +73,18 @@ pub(crate) fn build_verified(
     base: Option<&Path>,
     out: &Path,
     capacity: u64,
-    files: &[OverlayFile],
+    overlay: &Overlay,
     progress: ProgressFn,
 ) -> Result<[u8; 32]> {
-    build(base, out, capacity, files, progress, false)
+    build(
+        base,
+        out,
+        capacity,
+        &overlay.files,
+        overlay.wifi.as_ref(),
+        progress,
+        false,
+    )
 }
 
 /// Explicit offline salvage for diagnostics. Never invoked by the device
@@ -86,7 +96,7 @@ pub fn salvage_image(
     files: &[OverlayFile],
     progress: ProgressFn,
 ) -> Result<()> {
-    build(Some(base), out, capacity, files, progress, true).map(|_| ())
+    build(Some(base), out, capacity, files, None, progress, true).map(|_| ())
 }
 
 fn build(
@@ -94,6 +104,7 @@ fn build(
     out: &Path,
     capacity: u64,
     files: &[OverlayFile],
+    wifi: Option<&WifiNetwork>,
     progress: ProgressFn,
     salvage: bool,
 ) -> Result<[u8; 32]> {
@@ -123,6 +134,7 @@ fn build(
     // the source of the parameters), or built fresh from the profile.
     // The tree is a walk::Plan so that hard links in the capture
     // survive the repack.
+    let mut saved_wifi = Vec::new();
     let (mut plan, opts, ec, image_seq) = match base {
         Some(dump) => {
             progress(Progress::Step(format!(
@@ -148,6 +160,16 @@ fn build(
                 let fs = Ubifs::new_with_volume_size(lebs, dump.vtbl[0].reserved_pebs)
                     .context("не удалось открыть data и воспроизвести журнал UBIFS")?;
                 fs.verify().context("проверка исходного дерева UBIFS")?;
+                if wifi.is_some()
+                    && let Some(inum) = fs.lookup(WIFI_CONFIG)?
+                {
+                    let ino = fs.ino_node(inum)?.ok_or(WifiConfigError::Invalid)?;
+                    ensure!(
+                        ino.mode & 0o170000 == 0o100000 && ino.size <= MAX_WIFI_CONFIG,
+                        WifiConfigError::Invalid
+                    );
+                    saved_wifi = fs.read_file(inum, ino.size)?;
+                }
                 fs.extract_plan()?
             };
             ensure!(
@@ -174,7 +196,9 @@ fn build(
         }
     };
     clear_overlay_work(&mut plan)?;
-    for f in files {
+    let config = wifi.map(|network| network.file(&saved_wifi)).transpose()?;
+    let files = files.iter().chain(&config);
+    for f in files.clone() {
         inject(&mut plan, f, progress)?;
     }
     let image = mkfs::mkfs_plan(&plan, &opts).context("сборка UBIFS")?;
@@ -579,6 +603,34 @@ mod tests {
             let inum = fs.lookup(dir).unwrap().expect("layout dir present");
             let ino = fs.ino_node(inum).unwrap().unwrap();
             assert_eq!(ino.mode & 0o170000, 0o040000, "{dir} is a directory");
+        }
+    }
+
+    #[test]
+    fn wifi_uses_the_captured_config_only_when_patching() {
+        let d = tempfile::tempdir().unwrap();
+        let base = d.path().join("base.img");
+        let saved = OverlayFile {
+            path: WIFI_CONFIG.into(),
+            data: b"network={\nssid=\"old\"\npriority=41\n}\n".to_vec(),
+            mode: 0o600,
+        };
+        build_image(None, &base, CAPACITY, &[saved], &quiet).unwrap();
+        let overlay = Overlay {
+            wifi: Some(WifiNetwork::new("new", "password").unwrap()),
+            ..Overlay::default()
+        };
+        let out = d.path().join("out.img");
+        for (input, priority) in [(Some(base.as_path()), 42), (None, 1)] {
+            build_verified(input, &out, CAPACITY, &overlay, &quiet).unwrap();
+            let fs = open_image(&out);
+            let inum = fs.lookup(WIFI_CONFIG).unwrap().unwrap();
+            let ino = fs.ino_node(inum).unwrap().unwrap();
+            let text = String::from_utf8(fs.read_file(inum, ino.size).unwrap()).unwrap();
+            assert_eq!(text.contains("ssid=\"old\""), input.is_some());
+            assert!(text.contains("ssid=6e6577\n"));
+            assert!(text.ends_with(&format!("priority={priority}\n}}\n")));
+            assert_eq!(ino.mode & 0o777, 0o600);
         }
     }
 

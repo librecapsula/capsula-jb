@@ -1786,6 +1786,7 @@ dependencies = [
  "anyhow",
  "hex",
  "log",
+ "ring",
  "serde",
  "serde_json",
  "sha2",

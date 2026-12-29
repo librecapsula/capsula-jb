@@ -112,8 +112,13 @@ impl LiveLayout {
                         let temp = tempfile::tempdir()?;
                         let path = temp.path().join("data.img");
                         let size = u64::from(part.logical_size);
-                        let hash =
-                            crate::data_image::build_verified(None, &path, size, &[], progress)?;
+                        let hash = crate::data_image::build_verified(
+                            None,
+                            &path,
+                            size,
+                            &Default::default(),
+                            progress,
+                        )?;
                         read_verified(&path, size, &hex::encode(hash))?
                     }
                 };

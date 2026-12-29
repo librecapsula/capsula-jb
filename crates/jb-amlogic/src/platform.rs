@@ -30,7 +30,7 @@ use jb_core::config::Config;
 use jb_core::firmware::{BootSlot, FirmwareInfo, MAX_SYSTEM_SIZE};
 use jb_core::format::humansize;
 use jb_core::model::Model;
-use jb_core::overlay::OverlayFile;
+use jb_core::overlay::Overlay;
 use jb_core::progress::{DeviceWait, Progress, ProgressFn};
 use jb_core::scenario::{BackupState, Platform, Prepared, RecoverySource, RestoreItem, RestoreSet};
 use jb_core::session::Identity;
@@ -539,13 +539,13 @@ impl Platform for Amlogic {
 
     fn describe_write(&self, fresh: bool, no_backup: bool) -> String {
         if no_backup {
-            "оверлей adbd на чистый ubifs (--no-backup: бэкап не снимался, \
+            "оверлей на чистый ubifs (--no-backup: бэкап не снимался, \
              текущее содержимое теряется)"
                 .into()
         } else if fresh {
-            "оверлей adbd на чистый ubifs (--format-userdata, содержимое теряется)".into()
+            "оверлей на чистый ubifs (--format-userdata, содержимое теряется)".into()
         } else {
-            "оверлей adbd поверх захвата, содержимое сохраняется".into()
+            "оверлей поверх данных из бэкапа".into()
         }
     }
 
@@ -560,11 +560,11 @@ impl Platform for Amlogic {
         base: Option<&Path>,
         out: &Path,
         size: u64,
-        files: &[OverlayFile],
+        overlay: &Overlay,
         progress: ProgressFn,
     ) -> Result<()> {
         self.built_digest.set(None);
-        let digest = crate::data_image::build_verified(base, out, size, files, progress)
+        let digest = crate::data_image::build_verified(base, out, size, overlay, progress)
             .context("не удалось собрать образ раздела data с оверлеем")?;
         self.built_digest.set(Some(digest));
         Ok(())

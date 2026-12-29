@@ -5,7 +5,8 @@ mod app;
 mod logger;
 mod ui;
 
-use app::{App, Message, Screen};
+use app::{App, Focus, Message, Screen};
+use iced::advanced::widget;
 use iced::widget::{operation, text_editor};
 use iced::{Size, Subscription, Task, keyboard, time, window};
 use jb_core::backend::Backend;
@@ -24,6 +25,8 @@ pub fn run(for_model: fn(Model) -> Box<dyn Backend>) -> anyhow::Result<()> {
             if app.screen == Screen::ModelSelect {
                 rx.try_iter().for_each(drop);
             }
+            let previous = app.focus;
+            let saving = matches!(message, Message::Activate(Focus::SaveSettings));
             match message {
                 Message::Tick => {
                     app.poll_events();
@@ -44,10 +47,25 @@ pub fn run(for_model: fn(Model) -> Box<dyn Backend>) -> anyhow::Result<()> {
                     }
                 }
                 Message::Activate(focus) => app.activate(focus),
+                Message::EditWifi(field, value) => {
+                    app.edit_wifi(field, value);
+                    return Task::none();
+                }
                 Message::Key(key, modifiers) => app.on_key(key, modifiers),
                 Message::Close => app.request_quit(),
             }
-            if app.quit { iced::exit() } else { Task::none() }
+            if app.quit {
+                return iced::exit();
+            }
+            if app.advanced.is_some() && (previous != app.focus || saving) {
+                // Synchronize the dashboard's Tab order with native text editing.
+                return match app.focus {
+                    Focus::WifiSsid => operation::focus(ui::SSID_ID),
+                    Focus::WifiPassword => operation::focus(ui::PASSWORD_ID),
+                    _ => widget::operate(widget::operation::focusable::unfocus()),
+                };
+            }
+            Task::none()
         },
         ui::view,
     )
@@ -69,13 +87,19 @@ pub fn run(for_model: fn(Model) -> Box<dyn Backend>) -> anyhow::Result<()> {
 }
 
 fn subscription(app: &App) -> Subscription<Message> {
-    let keys = keyboard::listen().filter_map(|event| match event {
-        keyboard::Event::KeyPressed {
+    let keys = iced::event::listen_with(|event, status, _| match event {
+        iced::Event::Keyboard(keyboard::Event::KeyPressed {
             key,
             modifiers,
             repeat: false,
             ..
-        } => Some(Message::Key(key, modifiers)),
+        }) if status == iced::event::Status::Ignored => Some(Message::Key(key, modifiers)),
+        // Text inputs consume Escape when they release focus.
+        iced::Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::Escape),
+            repeat: false,
+            ..
+        }) => Some(Message::Activate(Focus::CancelSettings)),
         _ => None,
     });
     let close = window::close_requests().map(|_| Message::Close);

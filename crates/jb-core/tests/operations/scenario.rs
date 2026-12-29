@@ -10,22 +10,22 @@ fn flash_plan_matches_the_image_and_reboot_policy() {
     let patch = Params::default();
     let format = Params {
         format_userdata: true,
-        ..patch
+        ..Params::default()
     };
     let skip = Params {
         no_backup: true,
-        ..patch
+        ..Params::default()
     };
     let without_adb = Params {
         adbd: false,
-        ..patch
+        ..Params::default()
     };
     for (params, has_base, fresh) in [
-        (patch, true, false),
-        (patch, false, true),
-        (format, true, true),
-        (skip, true, true),
-        (without_adb, true, false),
+        (&patch, true, false),
+        (&patch, false, true),
+        (&format, true, true),
+        (&skip, true, true),
+        (&without_adb, true, false),
     ] {
         let mut device = Device {
             base: has_base.then(|| "original.img".into()),
@@ -34,7 +34,7 @@ fn flash_plan_matches_the_image_and_reboot_policy() {
         let trace = device.trace.clone();
         jailbreak(
             &mut device,
-            &params,
+            params,
             &|_, _| {
                 trace.push(CheckFirmware);
                 Ok(None)
@@ -46,7 +46,11 @@ fn flash_plan_matches_the_image_and_reboot_policy() {
                     (plan.size, plan.fresh, plan.no_backup),
                     (4096, fresh, params.no_backup)
                 );
-                assert_eq!(plan.mode, if fresh { "fresh" } else { "patch" });
+                assert_eq!(
+                    plan.mode.lines().next(),
+                    Some(if fresh { "fresh" } else { "patch" })
+                );
+                assert_eq!(plan.mode.contains("ADB по USB"), params.adbd);
                 Ok(())
             },
             &|event| {

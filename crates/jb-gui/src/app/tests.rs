@@ -118,8 +118,8 @@ fn stock_restore_unlocks_controls_without_reusing_the_usb_connection() {
     assert!(app.enabled(Focus::Flash));
     assert!(app.enabled(Focus::TakeBackup));
     assert!(!app.enabled(Focus::Restore));
-    app.activate(Focus::SetAdbd);
-    assert!(!app.settings.adbd);
+    app.activate(Focus::SetFormat);
+    assert!(app.settings.format_userdata);
 
     app.on_session_event(Event::BackupState(BackupState::Complete {
         dir: "test".into(),
@@ -132,15 +132,54 @@ fn stock_restore_unlocks_controls_without_reusing_the_usb_connection() {
 }
 
 #[test]
+fn advanced_settings_apply_together_and_block_background_actions() {
+    let mut app = App::new(|_| panic!("unexpected session"));
+    app.screen = Screen::Main;
+    app.needs_reconnect = true;
+    assert!(!app.settings.format_userdata && !app.settings.no_backup);
+    app.activate(Focus::Advanced);
+    let draft = app.advanced.as_ref().unwrap();
+    assert!(draft.adbd && !draft.disable_voice_agent && !draft.wifi);
+    assert!(!app.enabled(Focus::Flash) && !app.enabled(Focus::SetNoBackup));
+    app.activate(Focus::SetAdbd);
+    app.activate(Focus::SetVoiceAgent);
+    app.activate(Focus::SetWifi);
+    app.edit_wifi(Focus::WifiSsid, "Дом".into());
+    app.activate(Focus::SaveSettings);
+    assert!(app.advanced.as_ref().unwrap().error.is_some());
+    assert!(app.settings.adbd && !app.settings.disable_voice_agent && app.settings.wifi.is_none());
+    app.edit_wifi(Focus::WifiPassword, "password".into());
+    app.activate(Focus::SaveSettings);
+    assert!(app.advanced.is_none() && app.enabled(Focus::Flash));
+    assert!(!app.settings.adbd && app.settings.disable_voice_agent);
+    assert_eq!(app.settings.wifi.as_ref().unwrap().ssid(), "Дом");
+
+    app.activate(Focus::Advanced);
+    assert!(app.advanced.as_ref().unwrap().password.is_empty());
+    app.edit_wifi(Focus::WifiSsid, "Другая".into());
+    app.activate(Focus::SaveSettings);
+    assert!(app.advanced.is_some(), "a saved key is bound to its SSID");
+    app.on_key(Key::Named(Named::Escape), Modifiers::default());
+    assert!(!app.quit && app.advanced.is_none());
+    assert_eq!(app.settings.wifi.as_ref().unwrap().ssid(), "Дом");
+    app.activate(Focus::Advanced);
+    app.activate(Focus::SetWifi);
+    app.activate(Focus::SaveSettings);
+    assert!(app.settings.wifi.is_none());
+}
+
+#[test]
 fn another_speaker_cannot_inherit_a_pending_flash_or_its_settings() {
     let mut app = App::new(|_| panic!("unexpected session"));
     app.settings.no_backup = true;
+    app.settings.wifi = Some(jb_core::overlay::WifiNetwork::new("test", "password").unwrap());
     app.pending = Some((mini("A"), Focus::Flash));
     app.on_session_event(Event::DeviceConnected {
         identity: mini("B"),
     });
     assert!(app.pending.is_none());
     assert!(!app.settings.no_backup);
+    assert!(app.settings.wifi.is_none());
     assert!(app.error.is_some());
 }
 

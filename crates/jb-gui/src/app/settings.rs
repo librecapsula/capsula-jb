@@ -1,0 +1,91 @@
+use super::{App, Focus};
+use jb_core::overlay::{WifiError, WifiNetwork};
+use jb_core::scenario::Params;
+
+/// Keep edits local until the whole dialog can be applied.
+pub struct AdvancedSettings {
+    pub adbd: bool,
+    pub disable_voice_agent: bool,
+    pub wifi: bool,
+    pub ssid: String,
+    pub password: String,
+    pub error: Option<WifiError>,
+}
+
+impl AdvancedSettings {
+    pub fn from_settings(settings: &Params) -> Self {
+        Self {
+            adbd: settings.adbd,
+            disable_voice_agent: settings.disable_voice_agent,
+            wifi: settings.wifi.is_some(),
+            ssid: settings.wifi.as_ref().map_or("", WifiNetwork::ssid).into(),
+            password: String::new(),
+            error: None,
+        }
+    }
+
+    pub fn has_saved_key(&self, settings: &Params) -> bool {
+        settings
+            .wifi
+            .as_ref()
+            .is_some_and(|wifi| wifi.ssid() == self.ssid)
+    }
+
+    fn apply(&self, settings: &mut Params) -> Result<(), WifiError> {
+        if !self.wifi {
+            settings.wifi = None;
+        } else if !self.password.is_empty() || !self.has_saved_key(settings) {
+            settings.wifi = Some(WifiNetwork::new(&self.ssid, &self.password)?);
+        }
+        settings.adbd = self.adbd;
+        settings.disable_voice_agent = self.disable_voice_agent;
+        Ok(())
+    }
+}
+
+impl App {
+    pub fn edit_wifi(&mut self, field: Focus, value: String) {
+        let Some(draft) = self.advanced.as_mut().filter(|draft| draft.wifi) else {
+            return;
+        };
+        match field {
+            Focus::WifiSsid => draft.ssid = value,
+            Focus::WifiPassword => draft.password = value,
+            _ => return,
+        }
+        draft.error = None;
+        self.focus = field;
+    }
+
+    pub(super) fn edit_settings(&mut self, focus: Focus) {
+        let Some(draft) = &mut self.advanced else {
+            return;
+        };
+        match focus {
+            Focus::SetAdbd => draft.adbd = !draft.adbd,
+            Focus::SetVoiceAgent => draft.disable_voice_agent = !draft.disable_voice_agent,
+            Focus::SetWifi => {
+                draft.wifi = !draft.wifi;
+                draft.error = None;
+                if draft.wifi {
+                    self.focus = Focus::WifiSsid;
+                }
+            }
+            Focus::SaveSettings | Focus::CancelSettings => {
+                if focus == Focus::SaveSettings
+                    && let Err(error) = draft.apply(&mut self.settings)
+                {
+                    self.focus = match error {
+                        WifiError::Ssid => Focus::WifiSsid,
+                        WifiError::Password => Focus::WifiPassword,
+                    };
+                    draft.error = Some(error);
+                    return;
+                }
+                self.advanced = None;
+                self.focus = Focus::Advanced;
+            }
+            _ => {}
+        }
+    }
+}

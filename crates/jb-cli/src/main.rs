@@ -12,6 +12,7 @@ use clap::{CommandFactory, Parser, Subcommand};
 
 use jb_core::format::humansize;
 use jb_core::model::Model;
+use jb_core::overlay::WifiNetwork;
 use jb_core::scenario::{Params, WriteKind, WritePlan};
 use jb_core::session::{Command as SessionCommand, Decision, Event, Session};
 use std::sync::mpsc::Sender;
@@ -62,10 +63,17 @@ struct Cli {
     #[arg(long, global = true)]
     no_backup: bool,
 
-    /// Do not put adbd into the overlay (only the gadget flag and the
-    /// jailbreak marker are written)
+    /// Do not put adbd into the overlay
     #[arg(long, global = true)]
     no_adbd: bool,
+
+    /// Disable the stock voice-agent startup script
+    #[arg(long, global = true)]
+    disable_voice_agent: bool,
+
+    /// Configure WPA/WPA2-Personal Wi-Fi using CAPSULA_WIFI_PASSWORD
+    #[arg(long, value_name = "SSID", global = true)]
+    wifi_ssid: Option<String>,
 
     #[command(subcommand)]
     command: Option<Command>,
@@ -191,6 +199,9 @@ fn fix_finder_cwd() -> std::io::Result<()> {
 /// UI side: progress bars, confirmations, the final result.
 fn run(cli: Cli, wait: Option<Duration>) -> anyhow::Result<()> {
     // Resolve the command and reject conflicting flags before starting USB discovery.
+    if cli.command.is_some() && (cli.disable_voice_agent || cli.wifi_ssid.is_some()) {
+        bail!("--disable-voice-agent и --wifi-ssid доступны только при прошивке");
+    }
     let command = match cli.command {
         Some(Command::Monitor) => return monitor_bus(),
         Some(Command::Backups { verify }) => return list_backups(verify),
@@ -201,6 +212,15 @@ fn run(cli: Cli, wait: Option<Duration>) -> anyhow::Result<()> {
             format_userdata: cli.format_userdata,
             no_backup: cli.no_backup,
             adbd: !cli.no_adbd,
+            disable_voice_agent: cli.disable_voice_agent,
+            wifi: match cli.wifi_ssid {
+                Some(ssid) => {
+                    let password = std::env::var("CAPSULA_WIFI_PASSWORD")
+                        .map_err(|_| anyhow::anyhow!("укажите пароль в CAPSULA_WIFI_PASSWORD"))?;
+                    Some(WifiNetwork::new(&ssid, &password)?)
+                }
+                None => None,
+            },
         }),
         Some(Command::Backup) => {
             if cli.no_backup {

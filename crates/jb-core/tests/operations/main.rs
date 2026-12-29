@@ -9,7 +9,7 @@ use jb_core::backend::{Backend, ConnectError};
 use jb_core::backup_catalog;
 use jb_core::firmware::{self, BootSlot, FirmwareInfo};
 use jb_core::model::Model;
-use jb_core::overlay::OverlayFile;
+use jb_core::overlay::Overlay;
 use jb_core::progress::ProgressFn;
 use jb_core::scenario::{BackupState, Platform, Prepared, RecoverySource, RestoreItem, RestoreSet};
 use jb_core::session::Identity;
@@ -165,13 +165,16 @@ impl Platform for Device {
         base: Option<&Path>,
         _: &Path,
         size: u64,
-        files: &[OverlayFile],
+        overlay: &Overlay,
         _: ProgressFn,
     ) -> Result<()> {
         assert_eq!(size, 4096);
         self.trace.push(Call::Build {
             base: base.map(Path::to_owned),
-            adbd: files.iter().any(|f| f.path.ends_with("/usr/bin/adbd")),
+            adbd: overlay
+                .files
+                .iter()
+                .any(|f| f.path.ends_with("/usr/bin/adbd")),
         });
         Ok(())
     }
