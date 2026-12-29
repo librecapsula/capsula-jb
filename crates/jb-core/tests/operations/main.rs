@@ -36,7 +36,7 @@ enum Call {
     RecoverBackup,
     Restore(Vec<String>),
     Reboot,
-    WaitForAdb,
+    CheckAdb,
 }
 
 /// The same recorder works with synchronous scenarios and the session worker.
@@ -58,6 +58,8 @@ struct Device {
     trace: Trace,
     absent: bool,
     fail_update: bool,
+    adb: Option<Result<std::net::Ipv4Addr, &'static str>>,
+    marker: std::cell::RefCell<Vec<u8>>,
     recovery: bool,
     connection_errors: VecDeque<ConnectError>,
     // Optional on-disk capture and the devinfo to publish on first backup.
@@ -169,6 +171,13 @@ impl Platform for Device {
         _: ProgressFn,
     ) -> Result<()> {
         assert_eq!(size, 4096);
+        *self.marker.borrow_mut() = overlay
+            .files
+            .iter()
+            .find(|f| f.path.ends_with("/etc/jailbreak"))
+            .unwrap()
+            .data
+            .clone();
         self.trace.push(Call::Build {
             base: base.map(Path::to_owned),
             adbd: overlay
@@ -224,10 +233,11 @@ impl Platform for Device {
         Ok(())
     }
 
-    fn wait_for_adb(&self, stable: Duration) -> Result<()> {
+    fn check_adb(&self, stable: Duration, marker: &str) -> Result<Option<std::net::Ipv4Addr>> {
         assert_eq!(stable, Duration::from_secs(10));
-        self.trace.push(Call::WaitForAdb);
-        Ok(())
+        assert_eq!(marker.as_bytes(), self.marker.borrow().as_slice());
+        self.trace.push(Call::CheckAdb);
+        self.adb.transpose().map_err(|why| anyhow::anyhow!(why))
     }
 
     fn report_backup(&self, _: &Prepared) {

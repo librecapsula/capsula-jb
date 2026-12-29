@@ -13,7 +13,7 @@ pub(super) fn view(app: &App) -> View<'_> {
         Busy::Jailbreak => "Выполняем прошивку…",
         Busy::RestoreStock => "Восстанавливаем из OTA…",
         Busy::Restore => "Восстанавливаем…",
-        Busy::WaitingForAdb => "Ждём стабильного подключения ADB…",
+        Busy::WaitingForAdb(_) => "Проверяем ADB и IP-адрес Wi-Fi…",
         Busy::None if app.needs_reconnect => "Готово",
         Busy::None if app.session.is_none() => "Сессия завершена",
         Busy::None => "Подключено",

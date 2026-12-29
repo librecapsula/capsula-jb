@@ -19,7 +19,12 @@ pub fn run(for_model: fn(Model) -> Box<dyn Backend>) -> anyhow::Result<()> {
     let (tx, rx) = mpsc::channel();
     logger::install(tx);
     let result = iced::application(
-        move || App::new(for_model),
+        move || {
+            let settings_dir = std::env::home_dir()
+                .filter(|home| home.is_absolute())
+                .map(|home| home.join(".capsula-jb"));
+            App::new(for_model, settings_dir)
+        },
         move |app: &mut App, message| {
             // The logger outlives sessions. Discard pending records from a
             // cancelled wait before starting another model's worker.
@@ -57,6 +62,9 @@ pub fn run(for_model: fn(Model) -> Box<dyn Backend>) -> anyhow::Result<()> {
             }
             if app.quit {
                 return iced::exit();
+            }
+            if let Some(ip) = app.copy_ip.take() {
+                return iced::clipboard::write(ip.to_string());
             }
             if app.advanced.is_some() && (previous != app.focus || saving) {
                 // Synchronize the dashboard's Tab order with native text editing.

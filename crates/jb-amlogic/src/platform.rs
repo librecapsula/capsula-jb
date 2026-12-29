@@ -702,13 +702,16 @@ impl Platform for Amlogic {
         Ok(())
     }
 
-    fn wait_for_adb(&self, stable: Duration) -> Result<()> {
+    fn check_adb(&self, stable: Duration, marker: &str) -> Result<Option<std::net::Ipv4Addr>> {
         let serial =
             capture::serial_number(self.env_raw.as_deref().context("нет окружения колонки")?)?;
-        log::info!("жду ADB-гаджет 18d1:4e26 колонки {serial} на USB");
-        amlogic::monitor::wait_gadget_stable(&serial, stable, self.wait).with_context(|| {
-            format!("после записи не удалось подтвердить стабильное подключение ADB колонки {serial}. Проверьте загрузку колонки и USB-кабель")
-        })
+        jb_adb::check(
+            amlogic::monitor::ADB_USB_ID,
+            jb_adb::Target::Serial(&serial),
+            stable,
+            self.wait,
+            marker,
+        )
     }
 
     fn report_backup(&self, prepared: &Prepared) {

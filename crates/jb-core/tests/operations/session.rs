@@ -292,8 +292,12 @@ fn update_consent_covers_the_slot_and_userdata_with_one_reboot() {
                 next(&session),
                 Event::Progress(Progress::WaitingForAdb)
             ));
+            assert!(matches!(
+                next(&session),
+                Event::Progress(Progress::AdbChecked(_))
+            ));
             finished(&session).unwrap();
-            expected.extend([Call::Write, Call::Reboot, Call::WaitForAdb]);
+            expected.extend([Call::Write, Call::Reboot, Call::CheckAdb]);
         } else {
             finished(&session).unwrap_err();
         }
@@ -421,8 +425,12 @@ fn inspecting_an_existing_backup_verifies_the_whole_capture_before_caching() {
 }
 
 #[test]
-fn a_flash_waits_for_explicit_consent_then_reports_the_passive_adb_check() {
-    let device = Device::default();
+fn a_flash_waits_for_explicit_consent_then_reports_the_wifi_address() {
+    let ip = std::net::Ipv4Addr::new(192, 0, 2, 42);
+    let device = Device {
+        adb: Some(Ok(ip)),
+        ..Default::default()
+    };
     let trace = device.trace.clone();
     let session = Session::spawn(Box::new(device), None);
     session.command(Command::Jailbreak(Params::default()));
@@ -439,6 +447,9 @@ fn a_flash_waits_for_explicit_consent_then_reports_the_passive_adb_check() {
     assert!(matches!(
         next(&session),
         Event::Progress(Progress::WaitingForAdb)
+    ));
+    assert!(matches!(next(&session),
+        Event::Progress(Progress::AdbChecked(jb_core::progress::AdbStatus::Connected(addr))) if addr == ip
     ));
     finished(&session).unwrap();
 }

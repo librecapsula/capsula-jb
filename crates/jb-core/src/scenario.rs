@@ -7,15 +7,16 @@
 //! device already connected. The same skeleton also runs the
 //! backup-only flow.
 //!
-//! Only a flash that includes adbd requires a stable USB gadget after
-//! reboot. A restored stock image may have no ADB service.
+//! Only a flash that includes adbd gets a read-only check after reboot.
+//! The result of that check cannot invalidate a successful write.
 
 use crate::backup_catalog::{BackupEntry, Status};
 use crate::firmware::{FirmwareInfo, REQUIRED_VERSION, RecoveryAvailable};
 use crate::ota::Update;
 use crate::overlay::{Overlay, WifiNetwork};
-use crate::progress::ProgressFn;
+use crate::progress::{AdbStatus, Progress, ProgressFn};
 use anyhow::{Context, Result, bail};
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -231,8 +232,8 @@ pub trait Platform {
     /// Reboot the device after a flash or a restore.
     fn finish(&mut self, progress: ProgressFn) -> Result<()>;
 
-    /// Wait for the rebooted speaker's ADB gadget on USB.
-    fn wait_for_adb(&self, stable: Duration) -> Result<()>;
+    /// Verify the running overlay over ADB and read wlan0 when available.
+    fn check_adb(&self, stable: Duration, marker: &str) -> Result<Option<Ipv4Addr>>;
 
     /// The backup-only flow's result line (platform wording: what was
     /// captured, where, and the caveats).
@@ -319,7 +320,8 @@ pub fn jailbreak(
     // Nothing has been written at this point, so a refusal is safe.
     confirm(&plan)?;
 
-    let overlay = Overlay::new(overlay_marker(), params);
+    let marker = overlay_marker();
+    let overlay = Overlay::new(marker.clone(), params);
     // A configured image contains a usable network key. Keep it private
     // and discard it on both success and failure.
     let private_dir = if params.wifi.is_some() {
@@ -354,11 +356,21 @@ pub fn jailbreak(
     drop(private_dir);
     platform.finish(progress)?;
     if params.adbd {
-        progress(crate::progress::Progress::WaitingForAdb);
-        platform.wait_for_adb(ADB_STABLE)?;
-        log::info!("прошивка завершена, ADB-гаджет стабильно виден по USB");
+        log::info!("Прошивка успешно завершена.");
+        progress(Progress::WaitingForAdb);
+        log::info!("Ждём появления колонки по ADB через USB, затем проверим IP-адрес Wi-Fi…");
+        let status = match platform.check_adb(ADB_STABLE, &marker) {
+            Ok(Some(ip)) => AdbStatus::Connected(ip),
+            Ok(None) => AdbStatus::NoIp {
+                wifi_requested: params.wifi.is_some(),
+            },
+            Err(error) => {
+                AdbStatus::Unavailable(format!("Не удалось проверить ADB по USB. {error}"))
+            }
+        };
+        progress(Progress::AdbChecked(status));
     } else {
-        log::info!("прошивка завершена без проверки ADB");
+        log::info!("Прошивка успешно завершена. Проверка ADB отключена.");
     }
     Ok(plan.update)
 }

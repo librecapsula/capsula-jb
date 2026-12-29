@@ -9,6 +9,9 @@ repository.workspace = true
 [dependencies]
 jb-core = { workspace = true }
 anyhow = { workspace = true }
+serde = { workspace = true }
+toml = { workspace = true }
+tempfile = { workspace = true }
 # std/alloc: this crate has no env_logger in its graph to turn the log
 # defaults on, and the bridge needs set_boxed_logger
 log = { workspace = true, features = ["std"] }

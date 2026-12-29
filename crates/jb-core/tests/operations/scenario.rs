@@ -2,7 +2,7 @@ use super::{Call::*, Device, catalog};
 use anyhow::bail;
 use jb_core::backup_catalog::{BackupEntry, ImageEntry, Status};
 use jb_core::model::Model;
-use jb_core::progress::Progress;
+use jb_core::progress::{AdbStatus, Progress};
 use jb_core::scenario::{Params, RestoreSet, jailbreak, restore};
 
 #[test]
@@ -55,7 +55,10 @@ fn flash_plan_matches_the_image_and_reboot_policy() {
             },
             &|event| {
                 if !params.adbd {
-                    assert!(!matches!(event, Progress::WaitingForAdb));
+                    assert!(!matches!(
+                        event,
+                        Progress::WaitingForAdb | Progress::AdbChecked(_)
+                    ));
                 }
             },
         )
@@ -74,9 +77,69 @@ fn flash_plan_matches_the_image_and_reboot_policy() {
             Reboot,
         ];
         if params.adbd {
-            expected.push(WaitForAdb);
+            expected.push(CheckAdb);
         }
         assert_eq!(trace.take(), expected, "{params:?}, base={has_base}");
+    }
+}
+
+#[test]
+fn post_flash_diagnostics_are_optional_and_never_repeat_the_write() {
+    let ip = std::net::Ipv4Addr::new(192, 0, 2, 42);
+    for (wifi, adb, expected) in [
+        (false, Some(Ok(ip)), AdbStatus::Connected(ip)),
+        (true, Some(Ok(ip)), AdbStatus::Connected(ip)),
+        (
+            false,
+            None,
+            AdbStatus::NoIp {
+                wifi_requested: false,
+            },
+        ),
+        (
+            true,
+            None,
+            AdbStatus::NoIp {
+                wifi_requested: true,
+            },
+        ),
+        (
+            false,
+            Some(Err("timeout")),
+            AdbStatus::Unavailable("Не удалось проверить ADB по USB. timeout".into()),
+        ),
+    ] {
+        let mut device = Device {
+            adb,
+            ..Default::default()
+        };
+        let params = Params {
+            wifi: wifi.then(|| jb_core::overlay::WifiNetwork::new("test", "password").unwrap()),
+            ..Default::default()
+        };
+        let result = std::cell::RefCell::new(None);
+        jailbreak(
+            &mut device,
+            &params,
+            &|_, _| Ok(None),
+            &|_| Ok(()),
+            &|event| {
+                if let Progress::AdbChecked(status) = event {
+                    assert!(result.replace(Some(status)).is_none());
+                }
+            },
+        )
+        .unwrap();
+        let status = result.into_inner().unwrap();
+        assert_eq!(status, expected);
+        assert_eq!(
+            status.warning().is_some(),
+            adb.is_some_and(|r| r.is_err()) || (wifi && adb.is_none())
+        );
+        assert_eq!(
+            device.trace.take().iter().filter(|c| **c == Write).count(),
+            1
+        );
     }
 }
 

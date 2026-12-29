@@ -1,6 +1,7 @@
 //! Preserve the backup's wpa_supplicant settings when provisioning a network.
 use super::OverlayFile;
 use ring::pbkdf2;
+use serde::{Deserialize, Deserializer, Serialize};
 use std::{fmt, num::NonZeroU32};
 
 pub const WIFI_CONFIG: &str = "/overlay/upper/etc/wpa_supplicant.conf";
@@ -17,9 +18,11 @@ pub enum WifiConfigError {
 
 /// A WPA-Personal profile. Only the key specific to this SSID is kept
 /// after the settings dialog closes.
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct WifiNetwork {
+    #[serde(deserialize_with = "deserialize_ssid")]
     ssid: String,
+    #[serde(with = "hex")]
     psk: [u8; 32],
 }
 
@@ -37,11 +40,22 @@ pub enum WifiError {
     Password,
 }
 
+fn validate_ssid(ssid: &str) -> Result<(), WifiError> {
+    if !(1..=32).contains(&ssid.len()) || ssid.chars().any(char::is_control) {
+        return Err(WifiError::Ssid);
+    }
+    Ok(())
+}
+
+fn deserialize_ssid<'de, D: Deserializer<'de>>(de: D) -> Result<String, D::Error> {
+    let ssid = String::deserialize(de)?;
+    validate_ssid(&ssid).map_err(serde::de::Error::custom)?;
+    Ok(ssid)
+}
+
 impl WifiNetwork {
     pub fn new(ssid: &str, password: &str) -> Result<Self, WifiError> {
-        if !(1..=32).contains(&ssid.len()) || ssid.chars().any(char::is_control) {
-            return Err(WifiError::Ssid);
-        }
+        validate_ssid(ssid)?;
         if !(8..=63).contains(&password.len()) || password.chars().any(char::is_control) {
             return Err(WifiError::Password);
         }

@@ -117,6 +117,8 @@ const BULK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// Transport over nusb (blocking IO via the MaybeFuture/EndpointRead/
 /// EndpointWrite adapters).
 pub struct NusbTransport {
+    // Keep the physical port across the transition from loader to adbd.
+    pub(crate) info: nusb::DeviceInfo,
     #[allow(dead_code)] // kept for the interface lifetime
     device: nusb::Device,
     interface: nusb::Interface,
@@ -169,6 +171,7 @@ impl NusbTransport {
         };
 
         Ok(NusbTransport {
+            info: info.clone(),
             device,
             interface,
             ep_in,

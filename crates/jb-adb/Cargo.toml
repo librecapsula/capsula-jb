@@ -1,0 +1,16 @@
+[package]
+name = "jb-adb"
+description = "Read-only post-flash ADB check for Capsula speakers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+nusb = { workspace = true }
+rsadb = { workspace = true }
+tokio = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "test-util", "io-util"] }

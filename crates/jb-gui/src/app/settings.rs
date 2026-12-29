@@ -1,6 +1,9 @@
-use super::{App, Focus};
+use super::{App, Focus, profiles};
+use crate::logger::SESSION;
+use anyhow::Context;
 use jb_core::overlay::{WifiError, WifiNetwork};
 use jb_core::scenario::Params;
+use jb_core::session::Identity;
 
 /// Keep edits local until the whole dialog can be applied.
 pub struct AdvancedSettings {
@@ -44,6 +47,39 @@ impl AdvancedSettings {
 }
 
 impl App {
+    pub(super) fn load_settings(&mut self, identity: &Identity) {
+        self.settings = Params::default();
+        let Some(dir) = &self.settings_dir else {
+            return;
+        };
+        match profiles::load(dir, identity) {
+            Ok(Some(settings)) => {
+                self.settings = settings;
+                log::info!(target: SESSION, "Загружены расширенные настройки этой колонки.");
+            }
+            Ok(None) => {}
+            Err(error) => {
+                log::warn!(target: SESSION, "Не удалось загрузить расширенные настройки. Используются значения по умолчанию. {error}");
+            }
+        }
+    }
+
+    fn save_settings(&mut self) {
+        let Some(identity) = &self.identity else {
+            return;
+        };
+        let result = self
+            .settings_dir
+            .as_deref()
+            .context("Не удалось определить домашнюю папку.")
+            .and_then(|dir| profiles::save(dir, identity, &self.settings));
+        if let Err(error) = result {
+            self.report_error(format!(
+                "Не удалось сохранить настройки на диске. Изменения действуют только в этом сеансе. {error}"
+            ));
+        }
+    }
+
     pub fn edit_wifi(&mut self, field: Focus, value: String) {
         let Some(draft) = self.advanced.as_mut().filter(|draft| draft.wifi) else {
             return;
@@ -72,15 +108,16 @@ impl App {
                 }
             }
             Focus::SaveSettings | Focus::CancelSettings => {
-                if focus == Focus::SaveSettings
-                    && let Err(error) = draft.apply(&mut self.settings)
-                {
-                    self.focus = match error {
-                        WifiError::Ssid => Focus::WifiSsid,
-                        WifiError::Password => Focus::WifiPassword,
-                    };
-                    draft.error = Some(error);
-                    return;
+                if focus == Focus::SaveSettings {
+                    if let Err(error) = draft.apply(&mut self.settings) {
+                        self.focus = match error {
+                            WifiError::Ssid => Focus::WifiSsid,
+                            WifiError::Password => Focus::WifiPassword,
+                        };
+                        draft.error = Some(error);
+                        return;
+                    }
+                    self.save_settings();
                 }
                 self.advanced = None;
                 self.focus = Focus::Advanced;

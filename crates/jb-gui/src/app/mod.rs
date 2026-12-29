@@ -1,6 +1,7 @@
 //! Screen transitions and the UI side of the session protocol.
 mod input;
 mod journal;
+mod profiles;
 mod settings;
 #[cfg(test)]
 mod tests;
@@ -12,12 +13,14 @@ use crate::logger::SESSION;
 use jb_core::backend::{Backend, DeviceDisconnected};
 use jb_core::firmware::{FirmwareError, RecoveryAvailable};
 use jb_core::model::Model;
-use jb_core::progress::{DeviceWait, Progress};
+use jb_core::progress::{AdbStatus, DeviceWait, Progress};
 use jb_core::scenario::{BackupState, Params, WritePlan};
 use jb_core::session::{Event, Identity, Session};
 use journal::Journal;
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Sender, TryRecvError};
+use std::time::Instant;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Screen {
@@ -39,7 +42,7 @@ pub enum Busy {
     None,
     Jailbreak,
     /// Writing is over. We can safely exit during this read-only check.
-    WaitingForAdb,
+    WaitingForAdb(Option<AdbStatus>),
     InspectDevice,
     InspectBackup,
     Backup,
@@ -83,8 +86,13 @@ pub enum Confirm {
     },
     /// Local: delete the backup directory.
     DeleteBackup { dir: PathBuf },
+    /// Local: dismissing this dialog leaves the ADB check running.
+    WaitingForAdb { since: Instant },
     /// Local: offer to exit or inspect the journal after flashing.
-    FlashSuccess { adb_confirmed: bool },
+    FlashSuccess {
+        adb: Option<AdbStatus>,
+        copied_at: Option<Instant>,
+    },
 }
 
 impl Confirm {
@@ -97,7 +105,10 @@ impl Confirm {
             | Confirm::Reconnect { reply, .. } => {
                 let _ = reply.send(decision);
             }
-            Confirm::Firmware(_) | Confirm::DeleteBackup { .. } | Confirm::FlashSuccess { .. } => {}
+            Confirm::Firmware(_)
+            | Confirm::DeleteBackup { .. }
+            | Confirm::WaitingForAdb { .. }
+            | Confirm::FlashSuccess { .. } => {}
         }
     }
 }
@@ -125,6 +136,7 @@ pub struct App {
     /// Populated by the worker only for a verified five-partition recovery.
     pub recovery_backup_version: Option<String>,
     pub settings: Params,
+    settings_dir: Option<PathBuf>,
     pub advanced: Option<AdvancedSettings>,
     pub busy: Busy,
     /// After reset the old session can still describe the local backup.
@@ -135,6 +147,8 @@ pub struct App {
     pub progress: Option<ActiveProgress>,
 
     pub confirm: Option<Confirm>,
+    /// A one-shot clipboard request from either mouse or keyboard activation.
+    pub copy_ip: Option<Ipv4Addr>,
     pub error: Option<String>,
     pub notice: Option<String>,
 
@@ -143,7 +157,7 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(for_model: fn(Model) -> Box<dyn Backend>) -> Self {
+    pub fn new(for_model: fn(Model) -> Box<dyn Backend>, settings_dir: Option<PathBuf>) -> Self {
         App {
             for_model,
             session: None,
@@ -158,12 +172,14 @@ impl App {
             recovery: None,
             recovery_backup_version: None,
             settings: Params::default(),
+            settings_dir,
             advanced: None,
             busy: Busy::None,
             needs_reconnect: false,
             pending: None,
             progress: None,
             confirm: None,
+            copy_ip: None,
             error: None,
             notice: None,
             journal: Journal::default(),
@@ -228,11 +244,15 @@ impl App {
                     self.notice = None;
                     if expected.model != identity.model || expected.serial != identity.serial {
                         self.pending = None;
-                        self.settings = Params::default();
                         self.report_error(
                             "Подключена другая колонка. Выбранная операция отменена.".into(),
                         );
                     }
+                }
+                // A planned reconnect keeps the exact choices made for the
+                // pending operation, even if the config changed on disk.
+                if self.pending.is_none() {
+                    self.load_settings(&identity);
                 }
                 self.recovery = None;
                 self.recovery_backup_version = None;
@@ -290,6 +310,9 @@ impl App {
             }
             Event::Finished(result) => {
                 let finished = std::mem::replace(&mut self.busy, Busy::None);
+                if matches!(self.confirm, Some(Confirm::WaitingForAdb { .. })) {
+                    self.confirm = None;
+                }
                 let inspect_backup = finished == Busy::InspectDevice
                     || result.as_ref().is_err_and(|e| e.is::<RecoveryAvailable>());
                 self.write_confirmed = false;
@@ -316,10 +339,15 @@ impl App {
                     );
                 }
                 match result {
-                    Ok(()) if matches!(finished, Busy::Jailbreak | Busy::WaitingForAdb) => {
+                    Ok(()) if matches!(finished, Busy::Jailbreak | Busy::WaitingForAdb(_)) => {
                         self.needs_reconnect = true;
+                        let adb = match finished {
+                            Busy::WaitingForAdb(status) => status,
+                            _ => None,
+                        };
                         self.show_prompt(Confirm::FlashSuccess {
-                            adb_confirmed: finished == Busy::WaitingForAdb,
+                            adb,
+                            copied_at: None,
                         });
                     }
                     Ok(()) if matches!(finished, Busy::Restore | Busy::RestoreStock) => {
@@ -364,11 +392,6 @@ impl App {
                     Err(e) if e.is::<FirmwareError>() && self.recovery.is_none() => {
                         self.show_prompt(Confirm::Firmware(e.downcast::<FirmwareError>().unwrap()));
                     }
-                    Err(e) if finished == Busy::WaitingForAdb => {
-                        // The write already happened. Never retry it on the stale session.
-                        self.needs_reconnect = true;
-                        self.report_error(format!("{e:#}"));
-                    }
                     Err(e) if e.is::<DeviceDisconnected>() => {
                         log::warn!(target: SESSION, "{e:#}");
                         self.error = None;
@@ -389,7 +412,9 @@ impl App {
         self.advanced = None;
         // A second Enter must never approve a destructive action.
         self.focus = match prompt {
-            Confirm::Write { .. } | Confirm::DeleteBackup { .. } => Focus::ModalCancel,
+            Confirm::Write { .. }
+            | Confirm::DeleteBackup { .. }
+            | Confirm::WaitingForAdb { .. } => Focus::ModalCancel,
             Confirm::Firstgen { .. }
             | Confirm::Reconnect { .. }
             | Confirm::Firmware(_)
@@ -401,9 +426,16 @@ impl App {
     fn on_progress(&mut self, ev: Progress) {
         match ev {
             Progress::WaitingForAdb => {
-                self.busy = Busy::WaitingForAdb;
+                self.busy = Busy::WaitingForAdb(None);
                 self.notice = None;
                 self.progress = None;
+                self.show_prompt(Confirm::WaitingForAdb {
+                    since: Instant::now(),
+                });
+            }
+            Progress::AdbChecked(status) => {
+                status.log();
+                self.busy = Busy::WaitingForAdb(Some(status));
             }
             Progress::WaitingForDevice { hint, wait } => {
                 self.advanced = None;

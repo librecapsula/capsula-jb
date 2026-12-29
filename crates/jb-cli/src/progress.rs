@@ -37,6 +37,7 @@ impl CliProgress {
         match p {
             Progress::DeviceFound => {}
             Progress::WaitingForAdb => self.finish_bar(),
+            Progress::AdbChecked(status) => status.log(),
             Progress::Step(msg) | Progress::WaitingForDevice { hint: msg, .. } => {
                 self.finish_bar();
                 log::info!("{msg}");

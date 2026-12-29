@@ -4,6 +4,7 @@ members = [
     "crates/rockusb",
     "crates/amlogic",
     "crates/jb-core",
+    "crates/jb-adb",
     "crates/jb-rockchip",
     "crates/jb-amlogic",
     "crates/jb-cli",
@@ -22,6 +23,7 @@ repository = "https://github.com/LibreCapsula/capsula-jb"
 rockusb = { path = "crates/rockusb" }
 amlogic = { path = "crates/amlogic" }
 jb-core = { path = "crates/jb-core" }
+jb-adb = { path = "crates/jb-adb" }
 jb-rockchip = { path = "crates/jb-rockchip" }
 jb-amlogic = { path = "crates/jb-amlogic" }
 jb-gui = { path = "crates/jb-gui" }
@@ -29,6 +31,8 @@ win-drv = { path = "crates/win-drv" }
 
 # usb / protocol
 nusb = "0.2"
+rsadb = { version = "0.1.1", default-features = false, features = ["usb", "host-client"] }
+tokio = { version = "1", features = ["rt", "net", "time"] }
 
 # errors / misc
 anyhow = "1"

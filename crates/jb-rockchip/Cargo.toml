@@ -11,6 +11,7 @@ cc = { workspace = true }
 
 [dependencies]
 jb-core = { workspace = true }
+jb-adb = { workspace = true }
 rockusb = { workspace = true }
 win-drv = { workspace = true }
 anyhow = { workspace = true }

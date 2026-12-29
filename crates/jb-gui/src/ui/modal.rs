@@ -1,11 +1,40 @@
 use super::{
-    BACKGROUND, BLUE, BOLD, DANGER, INK, LINE, MUTED, SUCCESS, View, action, option, panel,
+    BACKGROUND, BLUE, BOLD, DANGER, INK, LINE, MUTED, SUCCESS, TINT, View, WARNING, action, option,
+    panel,
 };
 use crate::app::{AdvancedSettings, App, Confirm, Focus, Message};
 use iced::widget::{column, container, row, scrollable, text, text_input};
-use iced::{Fill, Theme, border};
+use iced::{Center, Fill, Font, Theme, border};
 use jb_core::format::humansize;
+use jb_core::progress::AdbStatus;
 use jb_core::scenario::WriteKind;
+use std::net::Ipv4Addr;
+
+fn wifi_access(app: &App, ip: Ipv4Addr, copied: bool) -> View<'static> {
+    let (label, tone) = if copied {
+        ("Скопировано", SUCCESS)
+    } else {
+        ("Копировать IP", BLUE)
+    };
+    let address = row![
+        text(format!("IP-адрес Wi-Fi: {ip}")).width(Fill),
+        container(action(app, Focus::CopyIp, label, tone)).width(152),
+    ]
+    .align_y(Center)
+    .spacing(10);
+    let commands = AdbStatus::wifi_commands(ip).join("\n");
+    let example = container(text(commands).font(Font::MONOSPACE).size(14))
+        .padding([10, 12])
+        .width(Fill)
+        .style(|theme| container::Style {
+            background: Some(TINT.get(theme).into()),
+            border: border::rounded(8),
+            ..Default::default()
+        });
+    column![address, text(AdbStatus::WIFI_HINT).size(15), example]
+        .spacing(10)
+        .into()
+}
 
 pub(super) fn view<'a>(app: &App, prompt: &'a Confirm) -> View<'a> {
     let (title, body, accept, accent) = match prompt {
@@ -24,16 +53,56 @@ pub(super) fn view<'a>(app: &App, prompt: &'a Confirm) -> View<'a> {
             "Понятно",
             BLUE,
         ),
-        Confirm::FlashSuccess { adb_confirmed } => (
-            "Прошивка успешно завершена",
-            column![text(if *adb_confirmed {
-                "Колонка перезагрузилась. Подключение ADB по USB стабильно."
-            } else {
-                "Колонка перезагружается. Проверка ADB отключена."
-            })],
-            "Закрыть программу",
-            SUCCESS,
-        ),
+        Confirm::WaitingForAdb { since } => {
+            let secs = since.elapsed().as_secs();
+            let timer = row![
+                text(format!("{:02}:{:02}", secs / 60, secs % 60))
+                    .font(Font::MONOSPACE)
+                    .size(20)
+                    .style(BLUE.text()),
+                text("Проверка может занять чуть больше минуты.")
+                    .size(15)
+                    .style(MUTED.text()),
+            ]
+            .align_y(Center)
+            .spacing(12);
+            let body = column![
+                text("Прошивка завершена. Пока колонка перезагружается, оставьте питание и USB-кабель подключёнными."),
+                timer,
+            ]
+            .spacing(16);
+            return dialog(
+                "Ждём появления колонки по ADB",
+                body.into(),
+                action(app, Focus::ModalCancel, "К журналу", BLUE),
+            );
+        }
+        Confirm::FlashSuccess { adb, copied_at } => {
+            let mut body = column![].spacing(10);
+            match adb {
+                None => body = body.push(text("Колонка перезагружается. Проверка ADB отключена.")),
+                Some(AdbStatus::Unavailable(_)) => {}
+                Some(status) => {
+                    body = body.push(text("ADB по USB работает."));
+                    if let AdbStatus::Connected(ip) = status {
+                        let copied = copied_at.is_some_and(|at| at.elapsed().as_secs() < 2);
+                        body = body.push(wifi_access(app, *ip, copied));
+                    } else if status.warning().is_none() {
+                        body =
+                            body.push(text("IP-адрес Wi-Fi пока неизвестен.").style(MUTED.text()));
+                    }
+                }
+            }
+            if let Some(warning) = adb.as_ref().and_then(AdbStatus::warning) {
+                body = body.push(text(format!("Предупреждение. {warning}")).style(WARNING.text()));
+            }
+            (
+                "Прошивка успешно завершена",
+                body,
+                "Закрыть программу",
+                SUCCESS,
+            )
+        }
         Confirm::Write { plan, .. } => {
             let mut body = column![].spacing(12);
             if let Some(update) = &plan.update {
@@ -145,7 +214,7 @@ pub(super) fn settings<'a>(app: &App, draft: &'a AdvancedSettings) -> View<'a> {
     .spacing(16);
     if draft.wifi {
         let password_hint = if draft.has_saved_key(&app.settings) {
-            "Оставьте пустым, чтобы сохранить пароль"
+            "Оставьте пустым, чтобы использовать сохранённый ключ"
         } else {
             "От 8 до 63 байт"
         };
@@ -187,6 +256,17 @@ pub(super) fn settings<'a>(app: &App, draft: &'a AdvancedSettings) -> View<'a> {
             body = body.push(text(error.to_string()).size(14).style(DANGER.text()));
         }
     }
+    body = body.push(
+        text(if draft.wifi {
+            "Настройки и ключ Wi-Fi сохранятся на компьютере для этой колонки."
+        } else if app.settings.wifi.is_some() {
+            "При сохранении ключ Wi-Fi этой колонки удалится из локальных настроек."
+        } else {
+            "Настройки сохранятся на компьютере для этой колонки."
+        })
+        .size(14)
+        .style(MUTED.text()),
+    );
     let actions = row![
         action(app, Focus::CancelSettings, "Отмена", MUTED),
         action(app, Focus::SaveSettings, "Сохранить", BLUE),

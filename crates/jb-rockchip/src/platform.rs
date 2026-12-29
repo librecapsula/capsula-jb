@@ -488,10 +488,26 @@ impl Platform for Rockchip {
         Ok(())
     }
 
-    fn wait_for_adb(&self, stable: Duration) -> Result<()> {
-        log::info!("жду ADB-гаджет 2207:0006 на USB");
-        rockusb::monitor::wait_gadget_stable(stable, self.wait)
-            .context("ADB-гаджет не поднялся (или мигнул и пропал) — проверьте загрузку колонки")
+    fn check_adb(&self, stable: Duration, marker: &str) -> Result<Option<std::net::Ipv4Addr>> {
+        // devinfo's serial is not necessarily the loader's USB serial.
+        let dev = self
+            .device
+            .as_ref()
+            .context("Нет данных USB-порта колонки.")?;
+        let (bus, path) = dev.session.usb_port();
+        let target = if bus.is_empty() || path.is_empty() {
+            // Some Windows controllers do not publish USB location paths.
+            jb_adb::Target::Serial(&dev.serial)
+        } else {
+            jb_adb::Target::Port { bus, path }
+        };
+        jb_adb::check(
+            (rockusb::USB_VID_ROCKCHIP, rockusb::USB_PID_LINUX_GADGET),
+            target,
+            stable,
+            self.wait,
+            marker,
+        )
     }
 
     fn report_backup(&self, prepared: &Prepared) {

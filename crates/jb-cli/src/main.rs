@@ -46,7 +46,7 @@ struct Cli {
     #[arg(long, value_name = "MODEL", global = true, value_parser = model_parser())]
     model: Option<Model>,
 
-    /// How many seconds to wait for the speaker on USB (0 = forever)
+    /// USB wait in seconds (0 = unlimited). Post-flash USB detection is capped at 60 s
     #[arg(long, value_name = "SEC", default_value = "0", global = true)]
     wait: u64,
 
@@ -63,7 +63,7 @@ struct Cli {
     #[arg(long, global = true)]
     no_backup: bool,
 
-    /// Do not put adbd into the overlay
+    /// Skip adbd installation and the post-flash ADB and Wi-Fi IP checks
     #[arg(long, global = true)]
     no_adbd: bool,
 

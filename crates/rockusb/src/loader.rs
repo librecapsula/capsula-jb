@@ -71,6 +71,13 @@ pub struct LoaderSession<T: Transport> {
     tag: u32,
 }
 
+impl LoaderSession<crate::NusbTransport> {
+    pub fn usb_port(&self) -> (&str, &[u8]) {
+        let info = &self.transport.info;
+        (info.bus_id(), info.port_chain())
+    }
+}
+
 impl<T: Transport> LoaderSession<T> {
     pub fn new(transport: T, ep_in: u8, ep_out: u8) -> Self {
         LoaderSession {

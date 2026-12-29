@@ -8,6 +8,7 @@ repository.workspace = true
 
 [dependencies]
 jb-core = { workspace = true }
+jb-adb = { workspace = true }
 amlogic = { workspace = true }
 anyhow = { workspace = true }
 thiserror = { workspace = true }

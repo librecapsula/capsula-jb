@@ -1,7 +1,7 @@
 //! Keyboard focus and Iced controls share action guards. A stale
 //! click cannot make a second request or bypass a confirmation.
 
-use super::{AdvancedSettings, App, Busy, Confirm, Screen};
+use super::{AdbStatus, AdvancedSettings, App, Busy, Confirm, Screen};
 use iced::keyboard::{Key, Modifiers, key::Named};
 use iced::widget::text_editor;
 use jb_core::model::Model;
@@ -38,6 +38,7 @@ pub enum Focus {
     SaveSettings,
     CancelSettings,
     Flash,
+    CopyIp,
     ModalOk,
     ModalCancel,
 }
@@ -48,8 +49,20 @@ impl App {
     }
 
     pub fn enabled(&self, focus: Focus) -> bool {
+        if focus == Focus::CopyIp {
+            return matches!(
+                self.confirm,
+                Some(Confirm::FlashSuccess {
+                    adb: Some(AdbStatus::Connected(_)),
+                    ..
+                })
+            );
+        }
         if matches!(self.confirm, Some(Confirm::Firmware(_))) {
             return focus == Focus::ModalOk;
+        }
+        if matches!(self.confirm, Some(Confirm::WaitingForAdb { .. })) {
+            return focus == Focus::ModalCancel;
         }
         if self.confirm.is_some() {
             return matches!(focus, Focus::ModalOk | Focus::ModalCancel);
@@ -114,7 +127,7 @@ impl App {
 
     fn move_focus(&mut self, backwards: bool) {
         let mut ring: Vec<_> = if self.confirm.is_some() {
-            vec![Focus::ModalCancel, Focus::ModalOk]
+            vec![Focus::CopyIp, Focus::ModalCancel, Focus::ModalOk]
         } else if self.advanced.is_some() {
             vec![
                 Focus::SetAdbd,
@@ -184,7 +197,7 @@ impl App {
     }
 
     pub fn request_quit(&mut self) {
-        if !matches!(self.busy, Busy::None | Busy::WaitingForAdb) {
+        if !matches!(self.busy, Busy::None | Busy::WaitingForAdb(_)) {
             self.notice = Some("Идёт операция. Дождитесь завершения перед выходом.".into());
             return;
         }
@@ -236,7 +249,7 @@ impl App {
                 *self = Self {
                     selected_model: self.selected_model,
                     focus: Focus::Model(selected),
-                    ..Self::new(self.for_model)
+                    ..Self::new(self.for_model, self.settings_dir.clone())
                 };
             }
             Focus::Advanced => {
@@ -262,6 +275,16 @@ impl App {
                     });
                 }
             }
+            Focus::CopyIp => {
+                if let Some(Confirm::FlashSuccess {
+                    adb: Some(AdbStatus::Connected(ip)),
+                    copied_at,
+                }) = &mut self.confirm
+                {
+                    self.copy_ip = Some(*ip);
+                    *copied_at = Some(std::time::Instant::now());
+                }
+            }
             Focus::ModalCancel => self.answer(Decision::Abort),
             Focus::ModalOk => self.answer(Decision::Proceed),
         }
@@ -271,7 +294,7 @@ impl App {
         self.advanced = None;
         if self.pending.is_none() {
             // Unplanned reconnects can attach a different speaker.
-            self.settings.wifi = None;
+            self.settings = Default::default();
         }
         // Release the previous worker's USB handle before starting discovery.
         self.session = None;
@@ -293,7 +316,7 @@ impl App {
         let Some(prompt) = self.confirm.take() else {
             return;
         };
-        if matches!(prompt, Confirm::Firmware(_)) {
+        if matches!(prompt, Confirm::Firmware(_) | Confirm::WaitingForAdb { .. }) {
             self.focus = Focus::Flash;
             return;
         }
