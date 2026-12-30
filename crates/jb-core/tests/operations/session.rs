@@ -2,7 +2,8 @@ use super::{Call, Device, SERIAL, catalog};
 use anyhow::{Result, anyhow};
 use jb_core::backend::ConnectError;
 use jb_core::firmware::{BootSlot, FirmwareError, REQUIRED_VERSION};
-use jb_core::progress::{DeviceWait, Progress};
+use jb_core::overlay::JailbreakStatus;
+use jb_core::progress::{DeviceWait, Progress, UserCancelled};
 use jb_core::scenario::{BackupState, Params};
 use jb_core::session::{Command, Decision, Event, Session};
 use std::sync::mpsc::RecvTimeoutError;
@@ -129,8 +130,10 @@ fn declined_or_expired_connection_does_not_run_queued_commands() {
 #[test]
 fn settings_read_the_device_without_a_backup_and_keep_it_when_the_manifest_changes() {
     let dir = tempdir().unwrap();
+    let installed = JailbreakStatus::Different("0.0.1".into());
     let device = Device {
         live: Some((BootSlot::B, REQUIRED_VERSION)),
+        jailbreak: Some(installed.clone()),
         capture: Some((dir.path().to_owned(), "32.70")),
         ..Device::default()
     };
@@ -139,7 +142,8 @@ fn settings_read_the_device_without_a_backup_and_keep_it_when_the_manifest_chang
     session.command(Command::InspectDevice);
     assert!(matches!(connected(&session), BackupState::None));
     finished(&session).unwrap();
-    assert_eq!(trace.take(), [Call::ReadFirmware]);
+    assert_eq!(trace.take(), [Call::ReadFirmware, Call::ReadJailbreak]);
+    assert_eq!(session.device_jailbreak(), Some(installed.clone()));
     assert!(session.backup_firmware().is_none());
     let live = session.device_firmware().unwrap();
     assert_eq!(live.active_slot, BootSlot::B);
@@ -168,19 +172,26 @@ fn settings_read_the_device_without_a_backup_and_keep_it_when_the_manifest_chang
     session.forget_backup();
     assert!(session.backup_firmware().is_none());
     assert_eq!(session.device_firmware(), Some(live));
+    assert_eq!(session.device_jailbreak(), Some(installed));
 }
 
 #[test]
 fn existing_old_or_unrecognised_backup_does_not_trigger_an_update_on_44_90() {
-    for (saved, no_backup) in [
-        ("32.7-prod", false),
-        ("invalid", false),
-        ("32.7-prod", true),
+    for (saved, no_backup, status) in [
+        ("32.7-prod", false, JailbreakStatus::Current),
+        (
+            "invalid",
+            false,
+            JailbreakStatus::Different("99.0.0".into()),
+        ),
+        ("32.7-prod", true, JailbreakStatus::Unknown),
+        ("32.7-prod", false, JailbreakStatus::Legacy),
     ] {
         let dir = tempdir().unwrap();
         let entry = catalog::publish_system(dir.path(), saved);
         let device = Device {
             live: Some((BootSlot::A, REQUIRED_VERSION)),
+            jailbreak: Some(status.clone()),
             capture: Some((dir.path().to_owned(), saved)),
             ..Device::default()
         };
@@ -191,7 +202,8 @@ fn existing_old_or_unrecognised_backup_does_not_trigger_an_update_on_44_90() {
         finished(&session).unwrap();
         session.command(Command::InspectBackup);
         finished(&session).unwrap();
-        assert_eq!(trace.take(), [Call::ReadFirmware]);
+        assert_eq!(trace.take(), [Call::ReadFirmware, Call::ReadJailbreak]);
+        assert_eq!(session.device_jailbreak(), Some(status));
         session.command(Command::Jailbreak(Params {
             no_backup,
             adbd: false,
@@ -203,6 +215,7 @@ fn existing_old_or_unrecognised_backup_does_not_trigger_an_update_on_44_90() {
         assert!(plan.update.is_none());
         reply.send(Decision::Proceed).unwrap();
         finished(&session).unwrap();
+        assert_eq!(session.device_jailbreak(), Some(JailbreakStatus::Current));
         assert_eq!(
             trace.take(),
             [
@@ -244,7 +257,10 @@ fn missing_rollback_image_stops_before_offering_an_update() {
     session.command(Command::Jailbreak(Params::default()));
     let error = finished(&session).unwrap_err();
     assert!(format!("{error:#}").contains("vbmeta_b"));
-    assert_eq!(trace.take(), [Call::Backup, Call::ReadFirmware]);
+    assert_eq!(
+        trace.take(),
+        [Call::Backup, Call::ReadFirmware, Call::ReadJailbreak]
+    );
 }
 
 #[test]
@@ -271,8 +287,14 @@ fn update_consent_covers_the_slot_and_userdata_with_one_reboot() {
         };
         assert_eq!(
             trace.take(),
-            [Call::Backup, Call::ReadFirmware, Call::Measure]
+            [
+                Call::Backup,
+                Call::ReadFirmware,
+                Call::ReadJailbreak,
+                Call::Measure
+            ]
         );
+        assert_eq!(session.device_jailbreak(), Some(JailbreakStatus::NotFound));
         let update = plan.update.unwrap();
         assert_eq!(update.slot(), BootSlot::B);
         assert!(update.description().contains("Capsule-14"));
@@ -299,7 +321,8 @@ fn update_consent_covers_the_slot_and_userdata_with_one_reboot() {
             finished(&session).unwrap();
             expected.extend([Call::Write, Call::Reboot, Call::CheckAdb]);
         } else {
-            finished(&session).unwrap_err();
+            let error = finished(&session).unwrap_err();
+            assert_eq!(error.is::<UserCancelled>(), decision == Decision::Abort);
         }
         assert_eq!(trace.take(), expected);
         assert_eq!(
@@ -309,6 +332,7 @@ fn update_consent_covers_the_slot_and_userdata_with_one_reboot() {
         let current = session.device_firmware();
         if fail_update {
             assert!(current.is_none());
+            assert!(session.device_jailbreak().is_none());
         } else {
             let expected = if decision == Decision::Proceed {
                 REQUIRED_VERSION
@@ -395,7 +419,8 @@ fn skipping_backup_does_not_authorize_an_update_even_with_a_cached_backup() {
             Call::Backup,
             Call::Report,
             Call::SkipBackup,
-            Call::ReadFirmware
+            Call::ReadFirmware,
+            Call::ReadJailbreak
         ]
     );
 }
@@ -439,6 +464,7 @@ fn a_flash_waits_for_explicit_consent_then_reports_the_wifi_address() {
         panic!("no write prompt")
     };
     assert!(plan.update.is_none()); // restricted loader
+    assert_eq!(session.device_jailbreak(), Some(JailbreakStatus::Unknown));
     assert_eq!(
         trace.take(),
         [Call::Backup, Call::ReadFirmware, Call::Measure]
@@ -473,7 +499,7 @@ fn only_the_current_reconnect_can_be_cancelled() {
     assert!(!stale.cancel());
     device.check().unwrap();
     assert!(current.cancel());
-    assert!(device.finish(&report).is_err());
+    assert!(device.finish(&report).unwrap_err().is::<UserCancelled>());
     assert!(rx.try_recv().is_err());
 }
 

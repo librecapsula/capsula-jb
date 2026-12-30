@@ -13,7 +13,7 @@ use crate::logger::SESSION;
 use jb_core::backend::{Backend, DeviceDisconnected};
 use jb_core::firmware::{FirmwareError, RecoveryAvailable};
 use jb_core::model::Model;
-use jb_core::progress::{AdbStatus, DeviceWait, Progress};
+use jb_core::progress::{AdbStatus, DeviceWait, Progress, UserCancelled};
 use jb_core::scenario::{BackupState, Params, WritePlan};
 use jb_core::session::{Event, Identity, Session};
 use journal::Journal;
@@ -381,6 +381,16 @@ impl App {
                     }
                     // The following BackupState reports whether the capture is complete.
                     Ok(()) => {}
+                    Err(e) if e.is::<UserCancelled>() => {
+                        log::info!(target: SESSION, "{e:#}");
+                        if self.identity.is_none() {
+                            // Declining a connection prompt ends the worker normally.
+                            // Do not report the subsequent channel close as a crash.
+                            self.session = None;
+                            self.screen = Screen::Waiting;
+                            self.focus = Focus::BackToModels;
+                        }
+                    }
                     Err(e) if finished == Busy::InspectDevice && !e.is::<DeviceDisconnected>() => {
                         // Backup and restore remain available. Flashing will retry the read.
                         if pending.is_some() {

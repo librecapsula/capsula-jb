@@ -288,10 +288,10 @@ fn live_system_read_resumes_across_a_bad_block_without_touching_flash() -> Resul
         }],
     };
     let mut retries = 0;
-    let (_, image) = read_active_system(
-        AmlogicSession::new(gadget, 0x81, 2),
+    let image = read_live_partition(
+        &mut Some(AmlogicSession::new(gadget, 0x81, 2)),
         &live,
-        BootSlot::B,
+        "system_b",
         &|_| {},
         |s| {
             retries += 1;

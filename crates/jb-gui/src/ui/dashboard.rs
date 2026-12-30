@@ -2,11 +2,14 @@ use super::{BLUE, BOLD, DANGER, INK, MUTED, SUCCESS, View, WARNING, action, opti
 use crate::app::{App, Busy, Focus};
 use iced::widget::{column, container, row, space, text};
 use iced::{Center, Fill, Right};
+use jb_core::overlay::JailbreakStatus;
 use jb_core::scenario::BackupState;
 
 pub(super) fn view(app: &App) -> View<'_> {
     let identity = app.identity.as_ref().expect("connected speaker");
+    let firmware = app.session.as_ref().and_then(|s| s.device_firmware());
     let status = match app.busy {
+        Busy::InspectDevice if firmware.is_some() => "Проверяем джейлбрейк…",
         Busy::InspectDevice => "Читаем версию прошивки…",
         Busy::InspectBackup => "Проверяем бэкап…",
         Busy::Backup => "Снимаем бэкап…",
@@ -18,7 +21,6 @@ pub(super) fn view(app: &App) -> View<'_> {
         Busy::None if app.session.is_none() => "Сессия завершена",
         Busy::None => "Подключено",
     };
-    let firmware = app.session.as_ref().and_then(|s| s.device_firmware());
     let detail = |value| text(value).size(14).style(MUTED.text());
     let mut details = row![detail("S/N"), detail(identity.serial.as_str())]
         .spacing(6)
@@ -63,6 +65,14 @@ pub(super) fn view(app: &App) -> View<'_> {
         .align_y(Center)
     ]
     .spacing(6);
+    if let Some(jailbreak) = app.session.as_ref().and_then(|s| s.device_jailbreak()) {
+        let color = match jailbreak {
+            JailbreakStatus::Current => SUCCESS,
+            JailbreakStatus::Different(_) | JailbreakStatus::Legacy => WARNING,
+            JailbreakStatus::NotFound | JailbreakStatus::Unknown => MUTED,
+        };
+        device = device.push(text(jailbreak.to_string()).size(14).style(color.text()));
+    }
     if app.needs_reconnect {
         device = device.push(
             text("Выберите следующее действие. Если потребуется подключение по USB, появится инструкция.")

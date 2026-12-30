@@ -242,6 +242,10 @@ impl App {
                     self.poll_events();
                     return;
                 }
+                if self.session.is_some() {
+                    // Dropping the session below also drops its final event.
+                    log::info!(target: super::SESSION, "Ожидание подключения отменено пользователем.");
+                }
                 let selected = Model::ALL
                     .iter()
                     .position(|&m| m == self.selected_model)
@@ -338,6 +342,7 @@ impl App {
         };
         self.focus = Focus::DeleteBackup;
         if decision == Decision::Abort {
+            log::info!(target: super::SESSION, "Удаление бэкапа отменено пользователем.");
             return;
         }
         self.error = None;

@@ -9,7 +9,7 @@ use jb_core::backend::{Backend, ConnectError};
 use jb_core::backup_catalog;
 use jb_core::firmware::{self, BootSlot, FirmwareInfo};
 use jb_core::model::Model;
-use jb_core::overlay::Overlay;
+use jb_core::overlay::{JailbreakStatus, Overlay};
 use jb_core::progress::ProgressFn;
 use jb_core::scenario::{BackupState, Platform, Prepared, RecoverySource, RestoreItem, RestoreSet};
 use jb_core::session::Identity;
@@ -25,6 +25,7 @@ enum Call {
     Report,
     CheckFirmware,
     ReadFirmware,
+    ReadJailbreak,
     Measure,
     Confirm,
     Build { base: Option<PathBuf>, adbd: bool },
@@ -65,6 +66,7 @@ struct Device {
     // Optional on-disk capture and the devinfo to publish on first backup.
     capture: Option<(PathBuf, &'static str)>,
     live: Option<(BootSlot, &'static str)>,
+    jailbreak: Option<JailbreakStatus>,
     base: Option<PathBuf>,
     restore: Option<RestoreSet>,
 }
@@ -113,6 +115,11 @@ impl Platform for Device {
         };
         let data = format!("\x7fELF\0Capsule-14\0PLATFORM=%s\n\0{version}\0FW_VERSION=%s\n\0");
         FirmwareInfo::from_device(slot, data.as_bytes(), |data| Ok(data.to_vec())).map(Some)
+    }
+
+    fn read_jailbreak(&mut self, _: ProgressFn) -> Result<JailbreakStatus> {
+        self.trace.push(Call::ReadJailbreak);
+        Ok(self.jailbreak.clone().unwrap_or(JailbreakStatus::NotFound))
     }
 
     fn ensure_backup(&mut self, no_backup: bool, _: ProgressFn) -> Result<Prepared> {

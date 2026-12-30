@@ -13,6 +13,7 @@ use clap::{CommandFactory, Parser, Subcommand};
 use jb_core::format::humansize;
 use jb_core::model::Model;
 use jb_core::overlay::WifiNetwork;
+use jb_core::progress::UserCancelled;
 use jb_core::scenario::{Params, WriteKind, WritePlan};
 use jb_core::session::{Command as SessionCommand, Decision, Event, Session};
 use std::sync::mpsc::Sender;
@@ -158,7 +159,11 @@ fn main() -> anyhow::Result<()> {
     // (otherwise the runtime prints «Error: …» without a timestamp).
     let result = run(cli, wait);
     if let Err(e) = &result {
-        log::error!("{e:?}");
+        if e.is::<UserCancelled>() {
+            log::info!("{e:#}");
+        } else {
+            log::error!("{e:?}");
+        }
     }
     // Launched from a normal console, Windows elevates the tool into a
     // NEW console window (see the UAC manifest note in .cargo/config.toml);
@@ -405,7 +410,7 @@ fn ask_yes(what: &str, not_done: &str) -> anyhow::Result<()> {
     std::io::stdin().read_line(&mut ans)?;
     let ans = ans.trim().to_lowercase();
     if ans != "y" && ans != "yes" {
-        bail!("прервано пользователем");
+        bail!(UserCancelled);
     }
     Ok(())
 }

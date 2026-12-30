@@ -4,7 +4,10 @@
 //! own the filesystem mechanics.
 
 use crate::scenario::Params;
+mod marker;
 mod wifi;
+pub(crate) use marker::overlay_marker;
+pub use marker::{JailbreakStatus, MARKER_PATH, MAX_MARKER_SIZE};
 pub use wifi::{MAX_WIFI_CONFIG, WIFI_CONFIG, WifiConfigError, WifiError, WifiNetwork};
 
 /// Prefix inside the data partition: the overlayfs upper layer. Files
@@ -55,7 +58,7 @@ impl Overlay {
             mode: 0o644,
         });
         files.push(OverlayFile {
-            path: format!("{UPPER_DIR}/etc/jailbreak"),
+            path: MARKER_PATH.into(),
             data: marker.into_bytes(),
             mode: 0o644,
         });

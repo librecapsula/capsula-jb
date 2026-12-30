@@ -14,6 +14,18 @@ pub fn read(entry: &BackupEntry) -> Result<FirmwareInfo> {
     FirmwareInfo::from_backup(entry, active_slot(&misc)?, read_devinfo)
 }
 
+fn partition<'a>(gpt: &'a Gpt, name: &str) -> Result<&'a GptEntry> {
+    let mut entries = gpt.entries.iter().filter(|part| part.name == name);
+    let part = entries
+        .next()
+        .with_context(|| format!("в GPT нет {name}"))?;
+    ensure!(
+        entries.next().is_none() && part.last_lba <= u32::MAX as u64,
+        "некорректный раздел {name} в GPT"
+    );
+    Ok(part)
+}
+
 /// Read just the A/B record and the selected system. The saved misc and
 /// GPT may describe a different slot, even for the same serial number.
 pub(crate) fn read_active_system(
@@ -21,30 +33,36 @@ pub(crate) fn read_active_system(
     mut read_lba: impl FnMut(u32, &mut [u8]) -> Result<()>,
     progress: ProgressFn,
 ) -> Result<(BootSlot, Vec<u8>)> {
-    let partition = |name: &str| -> Result<&GptEntry> {
-        let mut entries = gpt.entries.iter().filter(|part| part.name == name);
-        let part = entries
-            .next()
-            .with_context(|| format!("в GPT нет {name}"))?;
-        ensure!(
-            entries.next().is_none() && part.last_lba <= u32::MAX as u64,
-            "некорректный раздел {name} в GPT"
-        );
-        Ok(part)
-    };
-    let misc = partition("misc")?;
+    let misc = partition(gpt, "misc")?;
     ensure!(misc.sectors >= 5, "короткий раздел misc");
     let mut ab = [0; 5 * LBA_SIZE];
     read_lba(misc.first_lba as u32, &mut ab)?;
     let slot = active_slot(&ab)?;
-    let system = partition(slot.system_partition())?;
+    let image = read_partition(
+        gpt,
+        slot.system_partition(),
+        MAX_SYSTEM_SIZE,
+        read_lba,
+        progress,
+    )?;
+    Ok((slot, image))
+}
+
+pub(crate) fn read_partition(
+    gpt: &Gpt,
+    partition_name: &str,
+    max_size: u64,
+    mut read_lba: impl FnMut(u32, &mut [u8]) -> Result<()>,
+    progress: ProgressFn,
+) -> Result<Vec<u8>> {
+    let part = partition(gpt, partition_name)?;
     ensure!(
-        system.sectors <= MAX_SYSTEM_SIZE / LBA_SIZE as u64,
+        part.sectors <= max_size / LBA_SIZE as u64,
         "слишком большой раздел {}",
-        system.name
+        part.name
     );
-    let mut image = vec![0; system.sectors as usize * LBA_SIZE];
-    let name = format!("чтение {}", system.name);
+    let mut image = vec![0; part.sectors as usize * LBA_SIZE];
+    let name = format!("чтение {}", part.name);
     let bytes = image.len() as u64;
     progress(Progress::TransferStart {
         name: name.clone(),
@@ -52,7 +70,7 @@ pub(crate) fn read_active_system(
     });
     let mut done = 0;
     for chunk in image.chunks_mut(CHUNK_SECTORS as usize * LBA_SIZE) {
-        read_lba((system.first_lba + done / LBA_SIZE as u64) as u32, chunk)?;
+        read_lba((part.first_lba + done / LBA_SIZE as u64) as u32, chunk)?;
         done += chunk.len() as u64;
         progress(Progress::TransferProgress {
             name: name.clone(),
@@ -61,7 +79,7 @@ pub(crate) fn read_active_system(
         });
     }
     progress(Progress::TransferDone { name });
-    Ok((slot, image))
+    Ok(image)
 }
 
 pub(crate) fn read_devinfo(image: &[u8]) -> Result<Vec<u8>> {

@@ -63,6 +63,24 @@ fn repeated_enter_cannot_approve_a_write_or_deletion() {
 }
 
 #[test]
+fn cancelling_a_write_leaves_the_dashboard_clear_but_failures_are_visible() {
+    let (mut app, answer) = pending_write(None);
+    app.activate(Focus::ModalCancel);
+    assert_eq!(answer.try_recv().unwrap(), Decision::Abort);
+    app.on_session_event(Event::Finished(Err(
+        anyhow::Error::new(UserCancelled).context("подтверждение записи")
+    )));
+    assert_eq!(app.screen, Screen::Main);
+    assert_eq!(app.busy, Busy::None);
+    assert!(app.error.is_none() && app.notice.is_none() && app.confirm.is_none());
+    assert!(!app.needs_reconnect);
+
+    app.busy = Busy::Jailbreak;
+    app.on_session_event(Event::Finished(Err(std::io::Error::other("USB").into())));
+    assert!(app.error.is_some());
+}
+
+#[test]
 fn confirmed_write_cannot_be_cancelled_during_reconnect() {
     let (mut app, answer) = pending_write(None);
     app.activate(Focus::ModalOk);

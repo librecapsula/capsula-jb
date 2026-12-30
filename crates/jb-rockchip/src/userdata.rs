@@ -12,12 +12,31 @@
 //! userdata is not signed and can be rewritten freely — it is the only
 //! partition the tool writes.
 
-use ext4_lwext4::{Ext4Fs, FileBlockDevice, MkfsOptions, OpenFlags};
+use ext4_lwext4::{Ext4Fs, FileBlockDevice, MemoryBlockDevice, MkfsOptions, OpenFlags};
 use jb_core::overlay::{
-    LAYOUT_DIRS, MAX_WIFI_CONFIG, Overlay, OverlayFile, WIFI_CONFIG, WifiConfigError,
+    LAYOUT_DIRS, MARKER_PATH, MAX_MARKER_SIZE, MAX_WIFI_CONFIG, Overlay, OverlayFile, WIFI_CONFIG,
+    WifiConfigError,
 };
 use jb_core::progress::{Progress, ProgressFn};
 use std::path::Path;
+
+/// Inspect the live image in memory without mounting a writable copy.
+pub(crate) fn read_marker(image: Vec<u8>) -> anyhow::Result<Option<Vec<u8>>> {
+    let device = MemoryBlockDevice::from_vec(image, crate::gpt::LBA_SIZE as u32);
+    let fs = Ext4Fs::mount(device, true)?;
+    let meta = match fs.metadata(MARKER_PATH) {
+        Ok(meta) => meta,
+        Err(ext4_lwext4::Error::NotFound(_)) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    anyhow::ensure!(
+        meta.is_file() && meta.size <= MAX_MARKER_SIZE,
+        "некорректный маркер"
+    );
+    let mut data = vec![0; meta.size as usize];
+    std::io::Read::read_exact(&mut fs.open(MARKER_PATH, OpenFlags::READ)?, &mut data)?;
+    Ok(Some(data))
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum UserDataError {
@@ -208,6 +227,45 @@ mod tests {
 
     // Parallel mounts conflict inside lwext4.
     static LWEXT4_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn reads_only_the_live_ext2_marker_even_without_adbd() {
+        let _guard = LWEXT4_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("userdata.img");
+        let marker = b"capsula-jb userspace 2026-01-03T00:00:00Z version=1.2.3\n";
+        let mut overlay = Overlay::default();
+        let file = |path: &str, data: Vec<u8>| OverlayFile {
+            path: path.into(),
+            data,
+            mode: 0o644,
+        };
+        overlay
+            .files
+            .push(file("/overlay/upper/etc/jailbreak.old", marker.to_vec()));
+        let inspect = |overlay: &Overlay| {
+            build_image(
+                Path::new(""),
+                &image,
+                true,
+                4 * 1024 * 1024,
+                overlay,
+                &|_| {},
+            )
+            .unwrap();
+            read_marker(std::fs::read(&image).unwrap())
+        };
+        assert_eq!(inspect(&overlay).unwrap(), None);
+        overlay
+            .files
+            .push(file("/overlay/upper/etc/jailbreak", marker.to_vec()));
+        assert_eq!(
+            inspect(&overlay).unwrap().as_deref(),
+            Some(marker.as_slice())
+        );
+        overlay.files.last_mut().unwrap().data = vec![0; MAX_MARKER_SIZE as usize + 1];
+        assert!(inspect(&overlay).is_err());
+    }
 
     #[test]
     fn fresh_overlay_can_be_repatched_without_modifying_the_backup() {

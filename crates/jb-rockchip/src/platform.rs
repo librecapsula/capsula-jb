@@ -19,8 +19,8 @@ use jb_core::config::Config;
 use jb_core::firmware::FirmwareInfo;
 use jb_core::format::humansize;
 use jb_core::model::Model;
-use jb_core::overlay::Overlay;
-use jb_core::progress::ProgressFn;
+use jb_core::overlay::{JailbreakStatus, Overlay};
+use jb_core::progress::{ProgressFn, UserCancelled};
 use jb_core::scenario::{BackupState, Platform, Prepared, RestoreItem, RestoreSet};
 use jb_core::session::Identity;
 use rockusb::NusbTransport;
@@ -250,6 +250,25 @@ impl Platform for Rockchip {
             progress,
         )?;
         FirmwareInfo::from_device(slot, &image, crate::firmware::read_devinfo).map(Some)
+    }
+
+    fn read_jailbreak(&mut self, progress: ProgressFn) -> Result<JailbreakStatus> {
+        let dev = self.device.as_mut().context(DeviceDisconnected)?;
+        if !dev.usbplug || dev.firstgen {
+            return Ok(JailbreakStatus::Unknown);
+        }
+        let s = &mut dev.session;
+        let (gpt, _) = crate::session::read_gpt(s, progress).map_err(device_error)?;
+        let image = crate::firmware::read_partition(
+            &gpt,
+            "userdata",
+            256 * 1024 * 1024,
+            |lba, buf| s.read_lba(lba, buf).map_err(device_error),
+            progress,
+        )?;
+        Ok(JailbreakStatus::inspect(|| {
+            crate::userdata::read_marker(image)
+        }))
     }
 
     fn ensure_backup(&mut self, no_backup: bool, progress: ProgressFn) -> Result<Prepared> {
@@ -642,8 +661,10 @@ impl Rockchip {
             };
             let up = crate::session::bring_up(&mut bus, self.config, &loader, wait, goal, progress)
                 .map_err(|e| match e {
-                    crate::session::BringUpError::Cancelled
-                    | crate::session::BringUpError::UnknownIdentity => {
+                    crate::session::BringUpError::Cancelled => {
+                        ConnectError::WaitEnded(UserCancelled.into())
+                    }
+                    crate::session::BringUpError::UnknownIdentity => {
                         ConnectError::WaitEnded(anyhow!(e))
                     }
                     // bring_up never surfaces a raw LoaderRejected
@@ -826,6 +847,7 @@ impl Rockchip {
         let mut bus = crate::session::UsbBus;
         let s = crate::session::reattach(&mut bus, self.config, &loader, &serial, false, progress)
             .map_err(|e| match e {
+                crate::session::BringUpError::Cancelled => UserCancelled.into(),
                 crate::session::BringUpError::Usb(e) => device_error(e),
                 crate::session::BringUpError::LoaderRejected => anyhow!(
                     "usbplug не запустился: BootROM отклонил лоадер (неподдерживаемая \

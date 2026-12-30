@@ -15,7 +15,8 @@
 
 use anyhow::{Context, Result, anyhow, ensure};
 use jb_core::overlay::{
-    LAYOUT_DIRS, MAX_WIFI_CONFIG, Overlay, OverlayFile, WIFI_CONFIG, WifiConfigError, WifiNetwork,
+    LAYOUT_DIRS, MARKER_PATH, MAX_MARKER_SIZE, MAX_WIFI_CONFIG, Overlay, OverlayFile, WIFI_CONFIG,
+    WifiConfigError, WifiNetwork,
 };
 use jb_core::progress::{Progress, ProgressFn};
 use sha2::{Digest, Sha256};
@@ -290,6 +291,22 @@ fn build(
     pending.persist(out).map_err(|e| e.error)?;
     progress(Progress::Step("data: проверка пройдена".into()));
     Ok(Sha256::digest(&raw).into())
+}
+
+/// Use the current UBIFS index and journal, including deletions since the
+/// last commit. Never scan raw NAND for marker strings.
+pub(crate) fn read_marker(raw: &[u8]) -> Result<Option<Vec<u8>>> {
+    let dump = parse_data_dump(raw)?;
+    let fs = Ubifs::new_with_volume_size(dump.volume_lebs(0), dump.vtbl[0].reserved_pebs)?;
+    let Some(inum) = fs.lookup(MARKER_PATH)? else {
+        return Ok(None);
+    };
+    let inode = fs.ino_node(inum)?.context("нет inode маркера")?;
+    ensure!(
+        inode.mode & 0o170000 == 0o100000 && inode.size <= MAX_MARKER_SIZE,
+        "некорректный маркер"
+    );
+    Ok(Some(fs.read_file(inum, inode.size)?))
 }
 
 /// Check the UBI layout of a complete data partition before mapping its LEBs.
@@ -638,8 +655,15 @@ mod tests {
     fn patch_keeps_stock_content_and_exact_size() {
         let d = tmpdir("patch");
         let base = synthetic_base(&d);
+        assert_eq!(read_marker(&std::fs::read(&base).unwrap()).unwrap(), None);
         let out = d.join("userdata.img");
         build_image(Some(&base), &out, CAPACITY, &files(), &quiet).unwrap();
+        assert_eq!(
+            read_marker(&std::fs::read(&out).unwrap())
+                .unwrap()
+                .as_deref(),
+            Some(b"test-marker\n".as_slice())
+        );
         assert_eq!(std::fs::metadata(&out).unwrap().len(), CAPACITY);
         let fs = open_image(&out);
         fs.verify().unwrap();
@@ -670,6 +694,7 @@ mod tests {
             .position(|w| w == idx.as_slice())
             .expect("the index LEB is in the dump");
         raw[at..at + idx.len()].fill(0xFF);
+        assert!(read_marker(&raw).is_err());
         let broken = d.join("capture-broken.bin");
         std::fs::write(&broken, &raw).unwrap();
 

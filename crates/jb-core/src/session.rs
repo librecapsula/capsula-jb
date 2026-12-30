@@ -14,7 +14,8 @@ use crate::backup_catalog::{self, BackupEntry};
 use crate::firmware::{self, FirmwareInfo, RecoveryAvailable};
 use crate::model::Model;
 use crate::ota::Update;
-use crate::progress::{Progress, ProgressFn};
+use crate::overlay::JailbreakStatus;
+use crate::progress::{Progress, ProgressFn, UserCancelled};
 use crate::scenario::{
     self, BackupState, Params, Platform, Prepared, RecoverySource, WriteKind, WritePlan,
 };
@@ -47,7 +48,7 @@ pub struct Identity {
 pub enum Command {
     Jailbreak(Params),
     Backup,
-    /// Read the active firmware before showing the flash plan, even when
+    /// Read the active firmware and jailbreak before showing the flash plan, even when
     /// the speaker does not have a local backup yet.
     InspectDevice,
     /// Validate the connected speaker's existing backup on disk only.
@@ -130,8 +131,14 @@ pub struct Session {
 /// USB reads nor filesystem decoding may hold a lock used by the UI.
 #[derive(Clone, Default)]
 struct FirmwareCache {
-    device: Arc<Mutex<Option<FirmwareInfo>>>,
+    device: Arc<Mutex<DeviceInfo>>,
     backup: Arc<Mutex<Option<InspectedBackup>>>,
+}
+
+#[derive(Clone, Default)]
+struct DeviceInfo {
+    firmware: Option<FirmwareInfo>,
+    jailbreak: Option<JailbreakStatus>,
 }
 
 struct InspectedBackup {
@@ -141,20 +148,53 @@ struct InspectedBackup {
 }
 
 impl FirmwareCache {
+    fn clear_device(&self) {
+        *self.device.lock().unwrap() = DeviceInfo::default();
+    }
+
     fn read_device(
         &self,
         platform: &mut dyn Platform,
         progress: ProgressFn,
     ) -> Result<Option<FirmwareInfo>> {
-        *self.device.lock().unwrap() = None;
+        self.clear_device();
         let info = platform
             .read_firmware(progress)
             .context("чтение прошивки колонки")?;
         if let Some(info) = &info {
             log::info!("прошивка на колонке: {info}");
         }
-        *self.device.lock().unwrap() = info.clone();
+        self.device.lock().unwrap().firmware = info.clone();
         Ok(info)
+    }
+
+    /// The GUI preloads both values. Mini preflight in the CLI may already
+    /// have read just the system. Restore never needs to inspect data.
+    fn inspect_device(
+        &self,
+        platform: &mut dyn Platform,
+        progress: ProgressFn,
+    ) -> Result<Option<FirmwareInfo>> {
+        let cached = self.device.lock().unwrap().clone();
+        if cached.jailbreak.is_some() && cached.firmware.is_some() {
+            return Ok(cached.firmware);
+        }
+        let firmware = match cached.firmware {
+            Some(info) => Some(info),
+            None => self.read_device(platform, progress)?,
+        };
+        let status = if firmware.is_some() {
+            platform.read_jailbreak(progress)?
+        } else {
+            JailbreakStatus::Unknown // restricted stock loader
+        };
+        log::info!("{status}");
+        // A verified reconnect during the transfer clears the old cache.
+        *self.device.lock().unwrap() = DeviceInfo {
+            firmware: firmware.clone(),
+            jailbreak: Some(status),
+        };
+        Ok(firmware)
     }
 
     fn planned_update(
@@ -299,7 +339,11 @@ impl Session {
     }
 
     pub fn device_firmware(&self) -> Option<FirmwareInfo> {
-        self.firmware.device.lock().unwrap().clone()
+        self.firmware.device.lock().unwrap().firmware.clone()
+    }
+
+    pub fn device_jailbreak(&self) -> Option<JailbreakStatus> {
+        self.firmware.device.lock().unwrap().jailbreak.clone()
     }
 
     pub fn backup_firmware(&self) -> Option<FirmwareInfo> {
@@ -356,7 +400,7 @@ fn worker(
     };
     let progress = |ev: Progress| {
         if matches!(ev, Progress::WaitingForDevice { .. }) {
-            *firmware.device.lock().unwrap() = None;
+            firmware.clear_device();
         }
         let _ = events.send(Event::Progress(ev));
     };
@@ -365,9 +409,11 @@ fn worker(
             plan: plan.clone(),
             reply,
         })?;
-        // A failed or interrupted write can also change the active system.
+        // Even a failed write may have replaced data or the active system.
+        let mut device = firmware.device.lock().unwrap();
+        device.jailbreak = None;
         if plan.kind != WriteKind::Jailbreak || plan.update.is_some() {
-            *firmware.device.lock().unwrap() = None;
+            device.firmware = None;
         }
         Ok(())
     };
@@ -376,13 +422,7 @@ fn worker(
     let check_firmware =
         |platform: &mut dyn Platform, prepared: &Prepared| -> Result<Option<Update>> {
             firmware.inspect_prepared(prepared, &identity, reader)?;
-            // The GUI preloads this on entry. CLI and failed probes read here.
-            let cached = firmware.device.lock().unwrap().clone();
-            let current = match cached {
-                Some(info) => Some(info),
-                None => firmware.read_device(platform, &progress)?,
-            };
-            match current {
+            match firmware.inspect_device(platform, &progress)? {
                 Some(info) => firmware.planned_update(prepared, &info),
                 None => Ok(None), // restricted stock loader
             }
@@ -402,7 +442,7 @@ fn worker(
                 // In the CLI there is no initial InspectDevice. Avoid taking
                 // a rollback snapshot of an unknown Mini installation.
                 if identity.model == Model::CapsulaMiniAmlogic
-                    && firmware.device.lock().unwrap().is_none()
+                    && firmware.device.lock().unwrap().firmware.is_none()
                 {
                     firmware.read_device(backend.as_mut(), &progress)?;
                 }
@@ -413,14 +453,19 @@ fn worker(
                     &confirm,
                     &progress,
                 )?;
+                let mut device = firmware.device.lock().unwrap();
                 if let Some(update) = update {
-                    *firmware.device.lock().unwrap() = Some(update.installed());
+                    device.firmware = Some(update.installed());
                 }
+                device.jailbreak = Some(JailbreakStatus::Current);
                 Ok(())
             })(),
-            Command::InspectDevice => firmware
-                .read_device(backend.as_mut(), &progress)
-                .map(|_| ()),
+            Command::InspectDevice => {
+                firmware.clear_device();
+                firmware
+                    .inspect_device(backend.as_mut(), &progress)
+                    .map(|_| ())
+            }
             Command::Restore | Command::RestoreStock => (|| {
                 let ota = matches!(cmd, Command::RestoreStock);
                 if identity.model != Model::CapsulaMiniAmlogic {
@@ -431,7 +476,7 @@ fn worker(
                 // permits layout recovery. Never convert an I/O error into one.
                 let available = match offer.take() {
                     Some(offer) => Some(offer),
-                    None if firmware.device.lock().unwrap().is_some() => None,
+                    None if firmware.device.lock().unwrap().firmware.is_some() => None,
                     None => match firmware.read_device(backend.as_mut(), &progress) {
                         Err(err) => Some(err.downcast::<RecoveryAvailable>()?),
                         Ok(_) => None,
@@ -487,8 +532,8 @@ fn worker(
 }
 
 /// One blocking user round trip: emit the event carrying a fresh reply
-/// channel and wait for the decision. Ok = Proceed; an abort (or the
-/// UI dropping its end) is Err("прервано пользователем").
+/// channel and wait for the decision. An abort or a dropped reply
+/// channel returns [`UserCancelled`].
 fn ask_user(
     events: &Sender<Event>,
     mk_event: impl FnOnce(Sender<Decision>) -> Event,
@@ -497,7 +542,7 @@ fn ask_user(
     if events.send(mk_event(reply)).is_ok() && answer.recv() == Ok(Decision::Proceed) {
         Ok(())
     } else {
-        bail!("прервано пользователем")
+        bail!(UserCancelled)
     }
 }
 
@@ -521,12 +566,12 @@ fn wait_for_backend(
     let mut hint_shown = false;
     loop {
         if !waiting.load(Ordering::SeqCst) {
-            bail!("прервано пользователем");
+            bail!(UserCancelled);
         }
         if backend.present()? {
             // Cancellation may have won while present() was enumerating USB.
             if !waiting.swap(false, Ordering::SeqCst) {
-                bail!("прервано пользователем");
+                bail!(UserCancelled);
             }
             log::info!("платформа: {}", backend.name());
             let progress = |ev: Progress| {

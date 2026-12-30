@@ -6,6 +6,11 @@ use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+/// A declined prompt or cancelled wait. A timeout is a separate failure.
+#[derive(Debug, thiserror::Error)]
+#[error("прервано пользователем")]
+pub struct UserCancelled;
+
 /// A separate cancellation gate for each wait inside an operation.
 /// A late click cannot cancel a later wait or an already resumed transfer.
 #[derive(Debug, Clone)]
@@ -26,15 +31,12 @@ impl DeviceWait {
     }
 
     pub fn check(&self) -> anyhow::Result<()> {
-        anyhow::ensure!(self.0.load(Ordering::SeqCst), "прервано пользователем");
+        anyhow::ensure!(self.0.load(Ordering::SeqCst), UserCancelled);
         Ok(())
     }
 
     pub fn finish(self, progress: ProgressFn) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            self.0.swap(false, Ordering::SeqCst),
-            "прервано пользователем"
-        );
+        anyhow::ensure!(self.0.swap(false, Ordering::SeqCst), UserCancelled);
         progress(Progress::DeviceFound);
         Ok(())
     }
@@ -50,7 +52,7 @@ pub enum AdbStatus {
 }
 
 impl AdbStatus {
-    pub const WIFI_HINT: &str = "На компьютере в той же сети откройте терминал и выполните обе команды. Нужен adb из Android SDK Platform-Tools.";
+    pub const WIFI_HINT: &str = "Для подключения к adb по WiFi на компьютере в той же сети откройте терминал и выполните обе команды. Нужен adb из Android SDK Platform-Tools.";
 
     /// Select the network transport explicitly. USB can still be connected.
     pub fn wifi_commands(ip: Ipv4Addr) -> [String; 2] {

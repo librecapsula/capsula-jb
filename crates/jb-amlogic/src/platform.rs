@@ -30,7 +30,7 @@ use jb_core::config::Config;
 use jb_core::firmware::{BootSlot, FirmwareInfo, MAX_SYSTEM_SIZE};
 use jb_core::format::humansize;
 use jb_core::model::Model;
-use jb_core::overlay::Overlay;
+use jb_core::overlay::{JailbreakStatus, Overlay};
 use jb_core::progress::{DeviceWait, Progress, ProgressFn};
 use jb_core::scenario::{BackupState, Platform, Prepared, RecoverySource, RestoreItem, RestoreSet};
 use jb_core::session::Identity;
@@ -420,11 +420,13 @@ impl Platform for Amlogic {
         let live = self.preflight_live_layout(progress)?;
         let env = self.env_raw.as_deref().context(DeviceDisconnected)?;
         let slot = crate::firmware::active_slot(capture::environment_text(env)?)?;
-        let s = self.session.take().context(DeviceDisconnected)?;
-        let (s, image) = read_active_system(s, &live, slot, progress, |old| {
-            Self::reconnect_verified(old, env, &live, progress)
-        })?;
-        self.session = Some(s);
+        let image = read_live_partition(
+            &mut self.session,
+            &live,
+            slot.system_partition(),
+            progress,
+            |old| Self::reconnect_verified(old, env, &live, progress),
+        )?;
         let info = match FirmwareInfo::from_device(slot, &image, crate::firmware::read_devinfo) {
             Ok(info) => info,
             Err(e) => {
@@ -447,6 +449,18 @@ impl Platform for Amlogic {
                 .ok();
         }
         Ok(Some(info))
+    }
+
+    fn read_jailbreak(&mut self, progress: ProgressFn) -> Result<JailbreakStatus> {
+        let live = self.last_live.as_ref().context("разметка не проверена")?;
+        anyhow::ensure!(live.source == LayoutSource::Device, "нет штатной разметки");
+        let env = self.env_raw.as_deref().context(DeviceDisconnected)?;
+        let image = read_live_partition(&mut self.session, live, "data", progress, |old| {
+            Self::reconnect_verified(old, env, live, progress)
+        })?;
+        Ok(JailbreakStatus::inspect(|| {
+            crate::data_image::read_marker(&image)
+        }))
     }
 
     fn ensure_backup(&mut self, no_backup: bool, progress: ProgressFn) -> Result<Prepared> {
@@ -739,22 +753,28 @@ impl Platform for Amlogic {
 
 /// Completed NAND runs survive a dropped window. Reconnect verifies the
 /// speaker, slot and BBT before resuming at the next logical byte.
-fn read_active_system<T: Transport>(
-    mut s: AmlogicSession<T>,
+fn read_live_partition<T: Transport>(
+    session: &mut Option<AmlogicSession<T>>,
     live: &LiveLayout,
-    slot: BootSlot,
+    partition: &str,
     progress: ProgressFn,
     mut reconnect: impl FnMut(AmlogicSession<T>) -> Result<AmlogicSession<T>>,
-) -> Result<(AmlogicSession<T>, Vec<u8>)> {
+) -> Result<Vec<u8>> {
     let part = live
-        .partition(slot.system_partition())
-        .context("нет активного system")?;
+        .partition(partition)
+        .with_context(|| format!("в живой разметке нет {partition}"))?;
     let total = u64::from(part.logical_size);
+    let limit = if partition == "data" {
+        u64::from(amlogic::nand::NAND_SIZE)
+    } else {
+        MAX_SYSTEM_SIZE
+    };
     anyhow::ensure!(
-        (1..=MAX_SYSTEM_SIZE).contains(&total),
+        (1..=limit).contains(&total),
         "неверный размер {}",
         part.name
     );
+    let mut s = session.take().context(DeviceDisconnected)?;
     let name = format!("чтение {}", part.name);
     progress(Progress::TransferStart {
         name: name.clone(),
@@ -787,7 +807,8 @@ fn read_active_system<T: Transport>(
                     part.name
                 );
                 progress(Progress::TransferDone { name });
-                return Ok((s, image));
+                *session = Some(s);
+                return Ok(image);
             }
             Err(e) if e.is_transport_loss() => {
                 stalls = if image.len() == start as usize {

@@ -13,7 +13,7 @@
 use crate::backup_catalog::{BackupEntry, Status};
 use crate::firmware::{FirmwareInfo, REQUIRED_VERSION, RecoveryAvailable};
 use crate::ota::Update;
-use crate::overlay::{Overlay, WifiNetwork};
+use crate::overlay::{JailbreakStatus, Overlay, WifiNetwork, overlay_marker};
 use crate::progress::{AdbStatus, Progress, ProgressFn};
 use anyhow::{Context, Result, bail};
 use std::net::Ipv4Addr;
@@ -164,6 +164,10 @@ pub trait Platform {
     /// Read the active system from the speaker. Only a restricted loader
     /// that cannot access system may return None. Read errors must propagate.
     fn read_firmware(&mut self, progress: ProgressFn) -> Result<Option<FirmwareInfo>>;
+
+    /// Inspect live data after a successful firmware read. An unreadable
+    /// filesystem gives Unknown, while USB and reconnect errors propagate.
+    fn read_jailbreak(&mut self, progress: ProgressFn) -> Result<JailbreakStatus>;
 
     /// Settle the backup: capture it (a checkpoint loop where the
     /// platform needs one) or find the verified capture of this column.
@@ -487,10 +491,4 @@ pub fn backup(platform: &mut dyn Platform, progress: ProgressFn) -> Result<Prepa
     let prepared = platform.ensure_backup(false, progress)?;
     platform.report_backup(&prepared);
     Ok(prepared)
-}
-
-/// The jailbreak marker written into the overlay: the tool and the run
-/// time, so a booted column can tell who unlocked it.
-fn overlay_marker() -> String {
-    format!("capsula-jb userspace {}\n", crate::format::utc_now_iso())
 }
