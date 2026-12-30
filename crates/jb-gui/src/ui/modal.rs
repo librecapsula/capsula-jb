@@ -2,12 +2,12 @@ use super::{
     BACKGROUND, BLUE, BOLD, DANGER, INK, LINE, MUTED, SUCCESS, TINT, View, WARNING, action, option,
     panel,
 };
-use crate::app::{AdvancedSettings, App, Confirm, Focus, Message};
+use crate::app::{AdvancedSettings, App, Confirm, DataMode, Focus, Message};
 use iced::widget::{column, container, row, scrollable, text, text_input};
 use iced::{Center, Fill, Font, Theme, border};
 use jb_core::format::humansize;
 use jb_core::progress::AdbStatus;
-use jb_core::scenario::WriteKind;
+use jb_core::scenario::{DataAction, WriteKind};
 use std::net::Ipv4Addr;
 
 fn wifi_access(app: &App, ip: Ipv4Addr, copied: bool) -> View<'static> {
@@ -77,11 +77,14 @@ pub(super) fn view<'a>(app: &App, prompt: &'a Confirm) -> View<'a> {
                 action(app, Focus::ModalCancel, "К журналу", BLUE),
             );
         }
-        Confirm::FlashSuccess { adb, copied_at } => {
-            let mut body = column![].spacing(10);
+        Confirm::FlashSuccess {
+            message,
+            adb,
+            copied_at,
+        } => {
+            let mut body = column![text(message)].spacing(10);
             match adb {
-                None => body = body.push(text("Колонка перезагружается. Проверка ADB отключена.")),
-                Some(AdbStatus::Unavailable(_)) => {}
+                None | Some(AdbStatus::Unavailable(_)) => {}
                 Some(status) => {
                     body = body.push(text("ADB по USB работает."));
                     if let AdbStatus::Connected(ip) = status {
@@ -96,12 +99,7 @@ pub(super) fn view<'a>(app: &App, prompt: &'a Confirm) -> View<'a> {
             if let Some(warning) = adb.as_ref().and_then(AdbStatus::warning) {
                 body = body.push(text(format!("Предупреждение. {warning}")).style(WARNING.text()));
             }
-            (
-                "Прошивка успешно завершена",
-                body,
-                "Закрыть программу",
-                SUCCESS,
-            )
+            ("Результат прошивки", body, "Закрыть программу", SUCCESS)
         }
         Confirm::Write { plan, .. } => {
             let mut body = column![].spacing(12);
@@ -112,13 +110,15 @@ pub(super) fn view<'a>(app: &App, prompt: &'a Confirm) -> View<'a> {
             }
             body = body
                 .push(text(format!("{} · {}", plan.partition, humansize(plan.size))).font(BOLD))
-                .push(text(&plan.mode));
-            if plan.fresh && plan.kind == WriteKind::Jailbreak {
-                body =
-                    body.push(text("Текущие данные раздела будут удалены.").style(DANGER.text()));
-            }
-            if plan.no_backup {
-                body = body.push(text("Запись без бэкапа.").style(DANGER.text()));
+                .push(
+                    if plan.data == DataAction::Format && plan.kind == WriteKind::Jailbreak {
+                        text(&plan.mode).style(DANGER.text())
+                    } else {
+                        text(&plan.mode)
+                    },
+                );
+            if plan.kind == WriteKind::RestoreStock && plan.no_backup {
+                body = body.push(text("Новый бэкап не создаётся.").style(DANGER.text()));
             }
             body = body
                 .push(text("Запись ещё не началась. Можно отменить операцию.").style(MUTED.text()));
@@ -149,20 +149,21 @@ pub(super) fn view<'a>(app: &App, prompt: &'a Confirm) -> View<'a> {
                 ("Записать образ на колонку?", body, "Записать", DANGER)
             }
         }
-        Confirm::DeleteBackup { dir } => (
+        Confirm::DeleteBackup { entry } => (
             "Удалить бэкап колонки?",
             column![
-                text(dir.display().to_string()),
+                text(format!("Копия от {}", entry.manifest.created_utc)),
+                text(entry.dir.display().to_string()),
                 text("Все файлы из этой папки будут удалены.").style(DANGER.text()),
             ]
             .spacing(12),
             "Удалить",
             DANGER,
         ),
-        Confirm::Firstgen { notice, .. } => (
-            "Полный бэкап невозможен",
+        Confirm::RestrictedLoader { notice, .. } => (
+            "Подключить с ограниченным загрузчиком?",
             column![text(notice.join("\n"))],
-            "Продолжить",
+            "Подключить",
             BLUE,
         ),
         Confirm::Reconnect { why, .. } => (
@@ -220,16 +221,12 @@ pub(super) fn settings<'a>(app: &App, draft: &'a AdvancedSettings) -> View<'a> {
         };
         body = body.push(
             column![
-                text(
-                    if app.settings.format_userdata
-                        || app.settings.no_backup
-                        || app.identity.as_ref().is_some_and(|id| id.firstgen)
-                    {
-                        "В чистом разделе будет только эта сеть."
-                    } else {
-                        "У этой сети будет приоритет над сетями из бэкапа."
-                    }
-                )
+                text(match app.data_mode() {
+                    DataMode::Preserve =>
+                        "Эта сеть получит приоритет. Остальные сети на колонке сохранятся.",
+                    DataMode::OptionsRequired | DataMode::Format =>
+                        "После форматирования останется только эта сеть.",
+                })
                 .size(14)
                 .style(MUTED.text()),
                 text("Имя сети (SSID)").font(BOLD).size(14),

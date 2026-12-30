@@ -6,7 +6,7 @@
 //! plus an arm in the binary's platform dispatch (`for_model`).
 
 use crate::progress::ProgressFn;
-use crate::scenario::Platform;
+use crate::scenario::{BackupState, Platform};
 use crate::session::Identity;
 use anyhow::Result;
 use std::time::Duration;
@@ -52,9 +52,15 @@ pub trait Backend: Platform + Send {
     /// Offline only. Does not use the live USB connection.
     fn firmware_reader(&self) -> crate::firmware::Reader;
 
+    /// Offline view shared by the connected speaker and the CLI catalog.
+    /// `parent` is the backup root for this model.
+    fn backup_state_at(&self, parent: &std::path::Path, serial: &str) -> BackupState {
+        self.backup_format().state(parent, serial)
+    }
+
     /// Check an existing catalog entry without starting or resuming a dump.
     fn verify_backup(&self, entry: &crate::backup_catalog::BackupEntry) -> Result<()> {
-        Ok(entry.verify()?)
+        (self.backup_format().verify)(entry)
     }
 
     /// Is a device of this platform on the bus right now. The session

@@ -1,6 +1,6 @@
 //! The platform-agnostic jailbreak scenario. One skeleton drives the
 //! flow — ensure the backup → check firmware → measure data → confirm →
-//! build data → optionally install a stock OTA → write data → finish.
+//! read current data → build → optionally install a stock OTA → write → finish.
 //! A platform fills in the device-specific steps through the [`Platform`]
 //! trait. The session bring-up itself is the backend's
 //! [`crate::backend::Backend::connect`]: the scenario starts with the
@@ -10,7 +10,8 @@
 //! Only a flash that includes adbd gets a read-only check after reboot.
 //! The result of that check cannot invalidate a successful write.
 
-use crate::backup_catalog::{BackupEntry, Status};
+use crate::backup::{Format, InvalidBackup};
+use crate::backup_catalog::BackupEntry;
 use crate::firmware::{FirmwareInfo, REQUIRED_VERSION, RecoveryAvailable};
 use crate::ota::Update;
 use crate::overlay::{JailbreakStatus, Overlay, WifiNetwork, overlay_marker};
@@ -26,7 +27,7 @@ pub const ADB_STABLE: Duration = Duration::from_secs(10);
 /// Run modifiers, straight from the CLI flags / the GUI settings.
 #[derive(Debug, Clone)]
 pub struct Params {
-    /// Build the image from scratch even when a verified base exists
+    /// Build the image from scratch instead of preserving the live data
     /// (--format-userdata): the partition content does not survive.
     pub format_userdata: bool,
     /// Skip both the check and the capture of the backup (--no-backup).
@@ -34,8 +35,15 @@ pub struct Params {
     /// Put adbd into the overlay and check it after reboot.
     pub adbd: bool,
     pub disable_voice_agent: bool,
-    /// Leave the captured network configuration untouched unless requested.
+    /// Leave the current network configuration untouched unless requested.
     pub wifi: Option<WifiNetwork>,
+}
+
+impl Params {
+    /// Connecting to a restricted loader grants no consent to lose data.
+    pub fn allows_restricted_flash(&self) -> bool {
+        self.no_backup && self.format_userdata
+    }
 }
 
 impl Default for Params {
@@ -53,69 +61,39 @@ impl Default for Params {
 /// The backup situation of the CONNECTED column, as the local catalog
 /// sees it (no device I/O). This is what a UI shows next to the
 /// column; the real checksum verification still happens in
-/// [`Platform::ensure_backup`] before a capture becomes the base of
-/// the only copy.
+/// [`Platform::ensure_backup`] to check the rollback point.
 #[derive(Debug, Clone)]
 pub enum BackupState {
     None,
-    /// An unfinished capture is a checkpoint, not a published backup.
-    Incomplete {
-        resumable: bool,
+    /// An unfinished capture left by an older version.
+    Incomplete,
+    /// A conflicting or unverified directory must never enable restore or deletion.
+    Invalid {
+        dir: PathBuf,
+        reason: String,
     },
     /// Listed as complete. Verify checksums before using any images.
     Complete {
         dir: PathBuf,
     },
-    /// A published partial capture cannot serve as a base, but may
-    /// still contain intact partitions for restore.
-    Partial {
-        dir: PathBuf,
-        why: Vec<String>,
-    },
 }
 
 impl BackupState {
+    /// Preserve the distinction between an absent directory and a failed lookup.
+    pub fn checked(dir: PathBuf, result: Result<Self>) -> Self {
+        result.unwrap_or_else(|err| Self::Invalid {
+            dir,
+            reason: format!("{err:#}"),
+        })
+    }
+
     /// Only published backups can be restored or deleted.
     pub fn dir(&self) -> Option<&Path> {
         match self {
-            Self::Complete { dir } | Self::Partial { dir, .. } => Some(dir),
-            Self::None | Self::Incomplete { .. } => None,
+            Self::Complete { dir } => Some(dir),
+            Self::None | Self::Incomplete | Self::Invalid { .. } => None,
         }
     }
-}
-
-impl From<BackupEntry> for BackupState {
-    fn from(entry: BackupEntry) -> Self {
-        let BackupEntry { dir, manifest } = entry;
-        match manifest.status {
-            Status::Complete => Self::Complete { dir },
-            Status::Partial => {
-                let mut why = manifest.notes;
-                if why.is_empty() {
-                    why.push("бэкап снят с оговорками".into());
-                }
-                Self::Partial { dir, why }
-            }
-        }
-    }
-}
-
-/// What [`Platform::ensure_backup`] delivers: the backup decision is
-/// made (a new capture taken or an existing one reused).
-pub struct Prepared {
-    /// Verified capture of the data partition usable as the patch base.
-    /// None = build from scratch (no capture, a capture that cannot
-    /// serve as a base, or --no-backup).
-    pub base: Option<PathBuf>,
-    /// A new capture was taken this run.
-    pub dumped: bool,
-    /// The capture directory, for the backup-only report. None when no
-    /// capture was considered (--no-backup).
-    pub dir: Option<PathBuf>,
-    /// The capture is fully intact; false = taken with caveats the
-    /// platform warns about (the first-generation 0xCC mask, bad
-    /// blocks...).
-    pub complete: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,9 +104,33 @@ pub enum WriteKind {
     RestoreStock,
 }
 
-/// The write about to happen, as the confirmation prompt sees it. The
-/// platform wording (filesystem, what survives) is baked into `mode`
-/// by [`Platform::describe_write`].
+impl WriteKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Jailbreak => "прошивка",
+            Self::RestoreBackup => "откат",
+            Self::RecoverBackup => "восстановление разметки из бэкапа",
+            Self::RestoreStock => "восстановление из OTA",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DataAction {
+    ApplyToCurrent,
+    Format,
+    Restore,
+}
+
+/// What actually completed, independent of which screen requested it.
+#[derive(Debug, Clone)]
+pub struct WriteOutcome {
+    pub kind: WriteKind,
+    pub message: String,
+    pub adb: Option<AdbStatus>,
+}
+
+/// The write about to happen, as the confirmation prompt sees it.
 #[derive(Clone, Debug)]
 pub struct WritePlan {
     /// The partition name as the platform calls it (userdata on
@@ -137,9 +139,7 @@ pub struct WritePlan {
     /// Image size in bytes — exactly the partition size: the image must
     /// cover the partition and fit it.
     pub size: u64,
-    /// The image is built from scratch: the current partition content
-    /// does not survive.
-    pub fresh: bool,
+    pub data: DataAction,
     /// --no-backup run.
     pub no_backup: bool,
     pub kind: WriteKind,
@@ -149,12 +149,44 @@ pub struct WritePlan {
     pub mode: String,
 }
 
+impl WritePlan {
+    /// Also used in public issue reports. Do not copy the free-form prompt,
+    /// backup metadata or values read from the device here.
+    pub fn summary(&self) -> String {
+        let data = match self.data {
+            DataAction::ApplyToCurrent => "текущие",
+            DataAction::Format => "очистить",
+            DataAction::Restore => "из бэкапа",
+        };
+        let backup = if self.no_backup {
+            "пропущен"
+        } else {
+            "проверен"
+        };
+        let mut line = format!(
+            "{} · {} байт · данные — {data} · бэкап {backup}",
+            self.kind.label(),
+            self.size
+        );
+        if let Some(update) = &self.update {
+            line.push_str(&format!(
+                " · OTA {REQUIRED_VERSION} · слот {}",
+                update.slot()
+            ));
+        } else if self.kind == WriteKind::RestoreStock {
+            line.push_str(&format!(" · {REQUIRED_VERSION} · оба слота"));
+        }
+        line
+    }
+}
+
 /// Confirmation callback: log the prompt and ask; an error aborts the
 /// run before anything is written. The CLI accepts the plan with --yes.
 pub type Confirm<'a> = &'a dyn Fn(&WritePlan) -> Result<()>;
 
 /// Resolve the live firmware and verify rollback coverage before confirmation.
-pub type CheckFirmware<'a> = &'a dyn Fn(&mut dyn Platform, &Prepared) -> Result<Option<Update>>;
+pub type CheckFirmware<'a> =
+    &'a dyn Fn(&mut dyn Platform, Option<&BackupEntry>) -> Result<Option<Update>>;
 
 /// The device-specific steps of the scenario: every hook may talk to
 /// the device (on amlogic, through reconnect windows) — the skeleton
@@ -169,31 +201,50 @@ pub trait Platform {
     /// filesystem gives Unknown, while USB and reconnect errors propagate.
     fn read_jailbreak(&mut self, progress: ProgressFn) -> Result<JailbreakStatus>;
 
-    /// Settle the backup: capture it (a checkpoint loop where the
-    /// platform needs one) or find the verified capture of this column.
-    /// `no_backup` skips both the check and the capture; the session
-    /// the hooks run over is kept in the platform state.
-    fn ensure_backup(&mut self, no_backup: bool, progress: ProgressFn) -> Result<Prepared>;
+    fn backup_format(&self) -> &'static Format;
+    fn backup_serial(&self) -> Result<String>;
 
-    /// The connected column's [`BackupState`] from the local catalog
-    /// (pure filesystem, no device I/O).
-    fn backup_state(&self) -> BackupState;
+    /// Capture into an empty working directory, verify and seal the manifest.
+    fn capture_backup(&mut self, dir: &Path, progress: ProgressFn) -> Result<BackupEntry>;
+
+    fn ensure_backup(&mut self, progress: ProgressFn) -> Result<BackupEntry> {
+        let format = self.backup_format();
+        let serial = self.backup_serial()?;
+        format.ensure(&format.parent(), &serial, |dir| {
+            self.capture_backup(dir, progress)
+        })
+    }
+
+    fn backup_state(&self) -> BackupState {
+        let format = self.backup_format();
+        self.backup_serial().map_or(BackupState::None, |serial| {
+            format.state(&format.parent(), &serial)
+        })
+    }
 
     /// Logical size of the data partition, bytes (the size the image
     /// must be built to).
-    fn data_size(&mut self, progress: ProgressFn) -> Result<u64>;
+    fn data_size(&mut self, backup: Option<&BackupEntry>, progress: ProgressFn) -> Result<u64>;
 
     /// The partition name as the platform calls it, for the
     /// confirmation line.
     fn data_partition(&self) -> &'static str;
 
-    fn describe_write(&self, fresh: bool, no_backup: bool) -> String;
+    /// A restricted loader cannot read the data partition at all.
+    fn restricted_loader(&self) -> bool {
+        false
+    }
 
-    fn describe_restore(&self) -> String;
+    /// The entire current partition, independent of previews and backup files.
+    fn read_data(&mut self, progress: ProgressFn) -> Result<Vec<u8>>;
+
+    /// Only these devices need to probe their installed system to route restore.
+    fn supports_layout_recovery(&self) -> bool {
+        false
+    }
 
     /// Build the data partition image with the overlay files: EXACTLY
-    /// `size` bytes, patching `base` when given (and `fresh` is false),
-    /// from scratch otherwise.
+    /// `size` bytes. Return the verified bytes, never reopen a file after OTA.
     fn build_data_image(
         &self,
         base: Option<&Path>,
@@ -201,29 +252,31 @@ pub trait Platform {
         size: u64,
         overlay: &Overlay,
         progress: ProgressFn,
-    ) -> Result<()>;
+    ) -> Result<Vec<u8>>;
 
     /// Download, validate and install the stock slot images without rebooting.
-    fn update_firmware(&mut self, update: &Update, progress: ProgressFn) -> Result<()>;
+    fn update_firmware(
+        &mut self,
+        update: &Update,
+        backup: &BackupEntry,
+        progress: ProgressFn,
+    ) -> Result<()>;
 
     /// Write the built image, including platform-specific verification.
-    fn write_data_image(&mut self, image: &Path, progress: ProgressFn) -> Result<()>;
+    fn write_data_image(&mut self, image: &[u8], progress: ProgressFn) -> Result<()>;
 
-    /// The full-restore set of the connected column: every INTACT
-    /// partition image of the verified capture, with the partitions
-    /// whose capture is garbage/short (the first-generation 0xCC mask,
-    /// amlogic bad blocks) reported in `skipped` — those must never be
-    /// flashed back. An Err means there is no verified capture at all.
-    fn restore_set(&mut self) -> Result<RestoreSet>;
+    /// Verify the entire backup and its compatibility with the live target.
+    fn restore_set(&mut self, progress: ProgressFn) -> Result<RestoreSet>;
 
     /// Write the restore set back to the device — everything that can
     /// be restored (plus the restorable platform metadata: the GPT and
     /// the idblock on rockchip; the device-unique AML-reserved areas
     /// and the environment on amlogic are NEVER written). Called after
     /// the confirmation. The platform owns read-back verification.
-    fn write_restore(&mut self, items: &[RestoreItem], progress: ProgressFn) -> Result<()>;
+    fn write_restore(&mut self, set: &RestoreSet, progress: ProgressFn) -> Result<()>;
 
-    /// Validate the capture against the previously probed target, without USB I/O.
+    /// Check a fully verified local backup against the recovery target.
+    /// This is the intended stock layout, even when the current OS is foreign.
     fn verify_recovery_backup(&self, _entry: &BackupEntry, _info: &FirmwareInfo) -> Result<()> {
         bail!("восстановление разметки из бэкапа не поддерживается для этой модели")
     }
@@ -238,45 +291,14 @@ pub trait Platform {
 
     /// Verify the running overlay over ADB and read wlan0 when available.
     fn check_adb(&self, stable: Duration, marker: &str) -> Result<Option<Ipv4Addr>>;
-
-    /// The backup-only flow's result line (platform wording: what was
-    /// captured, where, and the caveats).
-    fn report_backup(&self, prepared: &Prepared);
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RestoreItem {
-    pub partition: String,
-    pub image: PathBuf,
-    pub size: u64,
-    pub sha256: String,
-}
-
-/// Intact images in manifest order, plus the omissions for the write prompt.
+/// The confirmed manifest is the only inventory used for normal restore.
 pub struct RestoreSet {
-    pub items: Vec<RestoreItem>,
-    pub skipped: Vec<String>,
-}
-
-impl RestoreSet {
-    /// Each platform verifies its capture before selecting the images.
-    pub fn from_verified(entry: BackupEntry) -> Self {
-        let mut items = Vec::new();
-        let mut skipped = Vec::new();
-        for img in entry.manifest.images {
-            if img.complete {
-                items.push(RestoreItem {
-                    partition: img.partition,
-                    image: entry.dir.join(img.file),
-                    size: img.size,
-                    sha256: img.sha256,
-                });
-            } else {
-                skipped.push(img.partition);
-            }
-        }
-        Self { items, skipped }
-    }
+    pub entry: BackupEntry,
+    /// Platform-specific metadata included in or excluded from the write.
+    pub note: &'static str,
+    pub extra_bytes: u64,
 }
 
 /// The jailbreak flow over any platform. Return the stock update, if
@@ -287,16 +309,35 @@ pub fn jailbreak(
     check_firmware: CheckFirmware,
     confirm: Confirm,
     progress: ProgressFn,
-) -> Result<Option<Update>> {
-    let prepared = platform.ensure_backup(params.no_backup, progress)?;
-    let update = check_firmware(platform, &prepared)?;
-    let size = platform.data_size(progress)?;
-    let base = prepared
-        .base
-        .as_deref()
-        .filter(|_| !params.format_userdata && !params.no_backup);
-    let fresh = base.is_none();
-    let mut mode = platform.describe_write(fresh, params.no_backup);
+) -> Result<(Option<Update>, WriteOutcome)> {
+    anyhow::ensure!(
+        !platform.restricted_loader() || params.allows_restricted_flash(),
+        "Загрузчик не позволяет снять бэкап или прочитать текущие данные. \
+         Для прошивки с удалением всех данных укажите --no-backup --format-userdata."
+    );
+    let backup = if params.no_backup {
+        None
+    } else {
+        let entry = platform.ensure_backup(progress)?;
+        entry
+            .require_rollback_image(platform.data_partition())
+            .context("проверка возможности отката")?;
+        Some(entry)
+    };
+    let update = check_firmware(platform, backup.as_ref())?;
+    let size = platform.data_size(backup.as_ref(), progress)?;
+    let fresh = params.format_userdata;
+    let mut mode = String::from(if fresh {
+        "Раздел данных будет отформатирован. Все текущие данные будут удалены."
+    } else {
+        "Джейлбрейк будет применён к текущим данным колонки."
+    });
+    if params.no_backup {
+        mode.push_str("\nБез проверки и создания бэкапа.");
+    }
+    if platform.restricted_loader() {
+        mode.push_str("\nЗагрузчик не позволит проверить запись данных чтением.");
+    }
     if params.adbd {
         mode.push_str("\nADB по USB и Wi-Fi будет доступен без пароля.");
     } else {
@@ -309,13 +350,17 @@ pub fn jailbreak(
         mode.push_str(if fresh {
             "\nВ чистом разделе будет только выбранная сеть Wi-Fi."
         } else {
-            "\nСети Wi-Fi из бэкапа сохранятся. Выбранная сеть получит наивысший приоритет."
+            "\nНастройки выбранной сети Wi-Fi обновятся. Остальные сети на колонке сохранятся."
         });
     }
     let plan = WritePlan {
         partition: platform.data_partition(),
         size,
-        fresh,
+        data: if fresh {
+            DataAction::Format
+        } else {
+            DataAction::ApplyToCurrent
+        },
         no_backup: params.no_backup,
         kind: WriteKind::Jailbreak,
         update,
@@ -324,43 +369,63 @@ pub fn jailbreak(
     // Nothing has been written at this point, so a refusal is safe.
     confirm(&plan)?;
 
+    log::info!(
+        "{}: {}",
+        plan.partition,
+        if fresh {
+            "подтверждено форматирование"
+        } else {
+            "читаю текущие данные колонки для прошивки"
+        }
+    );
     let marker = overlay_marker();
     let overlay = Overlay::new(marker.clone(), params);
-    // A configured image contains a usable network key. Keep it private
-    // and discard it on both success and failure.
-    let private_dir = if params.wifi.is_some() {
-        std::fs::create_dir_all("work")?;
-        let mut builder = tempfile::Builder::new();
-        builder.prefix("wifi-");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            builder.permissions(std::fs::Permissions::from_mode(0o700));
-        }
-        Some(builder.tempdir_in("work")?)
-    } else {
+    // Even an unmodified Wi-Fi profile contains credentials. Both images
+    // are private to this operation and dropped on any return, including errors.
+    let private_dir = crate::backup_store::private_tempdir(Path::new("work"), "flash-")?;
+    let out = private_dir.path().join("userdata.img");
+    let base = if fresh {
         None
+    } else {
+        // A preview or rollback point can be stale. Always read after consent.
+        let data = platform
+            .read_data(progress)
+            .context("чтение текущих данных колонки")?;
+        anyhow::ensure!(
+            size > 0 && data.len() as u64 == size,
+            "размер текущего раздела {} не совпал: прочитано {} из {size} байт",
+            plan.partition,
+            data.len()
+        );
+        let path = private_dir.path().join("current.img");
+        std::fs::write(&path, data).context("сохранение временного снимка данных")?;
+        Some(path)
     };
-    let out = private_dir
-        .as_ref()
-        .map_or(Path::new("work"), |dir| dir.path())
-        .join("userdata.img");
     // A bad overlay or a full work disk must fail before the first flash write.
-    platform.build_data_image(base, &out, size, &overlay, progress)?;
+    let image = platform.build_data_image(base.as_deref(), &out, size, &overlay, progress)?;
+    anyhow::ensure!(
+        size > 0 && image.len() as u64 == size,
+        "размер собранного образа не совпадает с размером раздела {}",
+        plan.partition
+    );
+    drop(private_dir);
     if let Some(update) = &plan.update {
         platform
-            .update_firmware(update, progress)
+            .update_firmware(
+                update,
+                backup.as_ref().context("для обновления нужен бэкап")?,
+                progress,
+            )
             .context("обновление прошивки")?;
         log::info!(
             "прошивка записана и проверена, перехожу к записи {}",
             plan.partition
         );
     }
-    platform.write_data_image(&out, progress)?;
-    drop(private_dir);
+    platform.write_data_image(&image, progress)?;
+    drop(image);
     platform.finish(progress)?;
-    if params.adbd {
-        log::info!("Прошивка успешно завершена.");
+    let adb = if params.adbd {
         progress(Progress::WaitingForAdb);
         log::info!("Ждём появления колонки по ADB через USB, затем проверим IP-адрес Wi-Fi…");
         let status = match platform.check_adb(ADB_STABLE, &marker) {
@@ -372,58 +437,75 @@ pub fn jailbreak(
                 AdbStatus::Unavailable(format!("Не удалось проверить ADB по USB. {error}"))
             }
         };
-        progress(Progress::AdbChecked(status));
+        progress(Progress::AdbChecked(status.clone()));
+        Some(status)
     } else {
-        log::info!("Прошивка успешно завершена. Проверка ADB отключена.");
-    }
-    Ok(plan.update)
+        None
+    };
+    let message = match &adb {
+        Some(AdbStatus::Unavailable(_)) => "Запись завершена. Проверить запуск не удалось.",
+        Some(_) => "Запись завершена. Запуск подтверждён.",
+        None => "Запись завершена. Проверка запуска отключена.",
+    };
+    Ok((
+        plan.update,
+        WriteOutcome {
+            kind: plan.kind,
+            message: message.into(),
+            adb,
+        },
+    ))
 }
 
-/// Restore only an existing, verified capture. Never call ensure_backup:
-/// it can create a snapshot of the current device or replace a damaged
-/// backup with it, destroying the very rollback point we need.
-pub fn restore(platform: &mut dyn Platform, confirm: Confirm, progress: ProgressFn) -> Result<()> {
-    let RestoreSet { items, skipped } = platform.restore_set()?;
-    if items.is_empty() {
-        bail!(
-            "восстановление невозможно: в захвате этой колонки нет ни \
-             одного целого образа{}",
-            if skipped.is_empty() {
-                String::new()
-            } else {
-                format!(" (все нецелые: {})", skipped.join(", "))
-            }
-        );
-    }
-    // The per-image size sanity (the capture must fit the partition as
-    // it is now — bad blocks may have grown it) is the platform's, in
-    // write_restore: only it knows the live tables.
-    let total = items
+/// Restore only an existing, verified capture. Never take a new backup here.
+pub fn restore(
+    platform: &mut dyn Platform,
+    confirm: Confirm,
+    progress: ProgressFn,
+) -> Result<WriteOutcome> {
+    anyhow::ensure!(
+        !platform.restricted_loader(),
+        "Загрузчик не позволяет проверить запись всех разделов. Восстановление недоступно."
+    );
+    let set = platform.restore_set(progress)?;
+    set.entry
+        .require_rollback_image(platform.data_partition())
+        .context(InvalidBackup)?;
+    let manifest = &set.entry.manifest;
+    let total = manifest
+        .images
         .iter()
-        .try_fold(0_u64, |sum, item| sum.checked_add(item.size))
+        .try_fold(set.extra_bytes, |sum, image| sum.checked_add(image.size))
         .context("суммарный размер образов выходит за допустимые пределы")?;
-    let mut mode = platform.describe_restore();
-    if !skipped.is_empty() {
-        mode.push_str(&format!(
-            "; пропущены (захват нецелый): {}",
-            skipped.join(", ")
-        ));
-    }
+    let date = &manifest.created_utc;
+    let names = manifest
+        .images
+        .iter()
+        .map(|i| i.partition.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    log::info!("Бэкап от {date} · разделы {names}");
     let plan = WritePlan {
         partition: "все разделы",
         size: total,
-        fresh: false,
+        data: DataAction::Restore,
         no_backup: false,
         kind: WriteKind::RestoreBackup,
         update: None,
-        mode,
+        mode: format!(
+            "Бэкап от {date}. Текущие данные и настройки будут заменены содержимым бэкапа.\n{}",
+            set.note
+        ),
     };
     // Nothing has been written at this point, so a refusal is safe.
     confirm(&plan)?;
-    platform.write_restore(&items, progress)?;
+    platform.write_restore(&set, progress)?;
     platform.finish(progress)?;
-    log::info!("восстановление завершено");
-    Ok(())
+    Ok(WriteOutcome {
+        kind: plan.kind,
+        message: format!("Восстановление завершено. Данные возвращены из бэкапа от {date}."),
+        adb: None,
+    })
 }
 
 /// A separate destructive operation. Neither source can fall back to the other.
@@ -442,7 +524,7 @@ pub fn recover_layout(
     source: RecoverySource<'_>,
     confirm: Confirm,
     progress: ProgressFn,
-) -> Result<()> {
+) -> Result<WriteOutcome> {
     let (kind, mode) = match source {
         RecoverySource::Ota => (
             WriteKind::RestoreStock,
@@ -466,29 +548,39 @@ pub fn recover_layout(
         kind,
         partition: "boot_a, boot_b, system_a, system_b, data",
         size: offer.size,
-        fresh: matches!(source, RecoverySource::Ota),
+        data: match source {
+            RecoverySource::Ota => DataAction::Format,
+            RecoverySource::Backup { .. } => DataAction::Restore,
+        },
         no_backup: matches!(source, RecoverySource::Ota),
         update: None,
         mode,
     })?;
     platform.write_recovery(source, progress)?;
     platform.finish(progress)?;
-    match source {
+    let message = match source {
         RecoverySource::Ota => {
-            log::info!("штатная прошивка {REQUIRED_VERSION} восстановлена в обоих слотах")
+            format!("Оба слота восстановлены из OTA {REQUIRED_VERSION}. Данные очищены.")
         }
-        RecoverySource::Backup { .. } => {
-            log::info!("разметка, оба слота и данные восстановлены из бэкапа")
-        }
-    }
-    Ok(())
+        RecoverySource::Backup { entry, .. } => format!(
+            "Разметка, оба слота и данные восстановлены из бэкапа от {}.",
+            entry.manifest.created_utc
+        ),
+    };
+    Ok(WriteOutcome {
+        kind,
+        message,
+        adb: None,
+    })
 }
 
-/// The backup-only flow: ensure the backup (capture, never writes to
-/// the column) and report. `--no-backup` is rejected by the CLI for
-/// this subcommand, so `no_backup` is always false here.
-pub fn backup(platform: &mut dyn Platform, progress: ProgressFn) -> Result<Prepared> {
-    let prepared = platform.ensure_backup(false, progress)?;
-    platform.report_backup(&prepared);
-    Ok(prepared)
+/// Capture or verify a backup without writing to the speaker.
+pub fn backup(platform: &mut dyn Platform, progress: ProgressFn) -> Result<BackupEntry> {
+    anyhow::ensure!(
+        !platform.restricted_loader(),
+        "Загрузчик не позволяет прочитать все разделы. Создание бэкапа недоступно."
+    );
+    let entry = platform.ensure_backup(progress)?;
+    log::info!("Данные колонки не изменены.");
+    Ok(entry)
 }

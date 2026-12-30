@@ -27,6 +27,9 @@ pub const OVERLAY_ADBD: &[u8] = include_bytes!("../../../resources/overlay/usr/b
 /// USB gadget flag for firmwares that parse it; harmless elsewhere.
 pub const OVERLAY_USB_CONFIG: &[u8] =
     include_bytes!("../../../resources/overlay/etc/init.d/.usb_config");
+const ADBD_PATH: &str = "/overlay/upper/usr/bin/adbd";
+const VOICE_PATH: &str = "/overlay/upper/etc/init.d/S97voice-agent.sh";
+const VOICE_STUB: &[u8] = b"#!/bin/sh\nexit 0\n";
 
 /// One overlay file (the path is inside the data partition).
 pub struct OverlayFile {
@@ -47,7 +50,7 @@ impl Overlay {
         let mut files = Vec::with_capacity(4);
         if params.adbd {
             files.push(OverlayFile {
-                path: format!("{UPPER_DIR}/usr/bin/adbd"),
+                path: ADBD_PATH.into(),
                 data: OVERLAY_ADBD.to_vec(),
                 mode: 0o755,
             });
@@ -65,8 +68,8 @@ impl Overlay {
         if params.disable_voice_agent {
             // rcS sources this script in a subshell on both stock systems.
             files.push(OverlayFile {
-                path: format!("{UPPER_DIR}/etc/init.d/S97voice-agent.sh"),
-                data: b"#!/bin/sh\nexit 0\n".to_vec(),
+                path: VOICE_PATH.into(),
+                data: VOICE_STUB.to_vec(),
                 mode: 0o755,
             });
         }
@@ -77,9 +80,56 @@ impl Overlay {
     }
 }
 
+/// On a reinstall, remove only disabled overrides that still match our bytes.
+/// The reader skips missing, non-regular and oversized files.
+pub fn obsolete_overrides<E>(
+    files: &[OverlayFile],
+    read: impl Fn(&str, u64) -> Result<Option<Vec<u8>>, E>,
+) -> Result<Vec<&'static str>, E> {
+    let mut remove = Vec::new();
+    if !files.iter().any(|f| f.path == MARKER_PATH) {
+        return Ok(remove);
+    }
+    let marker = read(MARKER_PATH, MAX_MARKER_SIZE)?;
+    if !matches!(
+        JailbreakStatus::inspect(|| Ok(marker)),
+        JailbreakStatus::Legacy | JailbreakStatus::Current | JailbreakStatus::Different(_)
+    ) {
+        return Ok(remove);
+    }
+    for (path, expected) in [(ADBD_PATH, OVERLAY_ADBD), (VOICE_PATH, VOICE_STUB)] {
+        if !files.iter().any(|f| f.path == path)
+            && read(path, expected.len() as u64)?.as_deref() == Some(expected)
+        {
+            remove.push(path);
+        }
+    }
+    Ok(remove)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removing_an_override_requires_a_previous_installation_and_a_new_marker() {
+        let next = Overlay::new(overlay_marker(), &Params::default());
+        for (marker, files) in [
+            (None, next.files.as_slice()),
+            (Some(b"other".to_vec()), next.files.as_slice()),
+            (Some(overlay_marker().into_bytes()), &[][..]),
+        ] {
+            let paths = obsolete_overrides(files, |path, _| {
+                Ok::<_, ()>(if path == MARKER_PATH {
+                    marker.clone()
+                } else {
+                    Some(VOICE_STUB.to_vec())
+                })
+            })
+            .unwrap();
+            assert!(paths.is_empty());
+        }
+    }
 
     #[test]
     fn optional_overrides_match_stock_init_paths_and_keep_secrets_out_of_logs() {

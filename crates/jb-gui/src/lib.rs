@@ -5,7 +5,7 @@ mod app;
 mod logger;
 mod ui;
 
-use app::{App, Focus, Message, Screen};
+use app::{App, Focus, LogCopy, Message, Screen};
 use iced::advanced::widget;
 use iced::widget::{operation, text_editor};
 use iced::{Size, Subscription, Task, keyboard, time, window};
@@ -39,7 +39,7 @@ pub fn run(for_model: fn(Model) -> Box<dyn Backend>) -> anyhow::Result<()> {
                     app.journal.extend(rx.try_iter());
                 }
                 Message::Journal(action) => {
-                    if app.can_copy_log() {
+                    if app.can_copy(LogCopy::Full) {
                         let select_all = action == text_editor::Action::SelectAll;
                         app.journal.interact(action);
                         if select_all {
@@ -47,9 +47,9 @@ pub fn run(for_model: fn(Model) -> Box<dyn Backend>) -> anyhow::Result<()> {
                         }
                     }
                 }
-                Message::CopyLog => {
-                    if app.can_copy_log() {
-                        return app.journal.copy_all();
+                Message::CopyLog(kind) => {
+                    if app.can_copy(kind) {
+                        return app.journal.copy(kind, app.selected_model);
                     }
                 }
                 Message::Activate(focus) => app.activate(focus),
@@ -115,7 +115,7 @@ fn subscription(app: &App) -> Subscription<Message> {
     let close = window::close_requests().map(|_| Message::Close);
     // Session and logger are std channels. Don't wake the UI behind
     // the model picker or block the window loop on recv().
-    let tick = if app.session.is_some() || app.journal.recently_copied() {
+    let tick = if app.session.is_some() || app.journal.recently_copied().is_some() {
         time::every(Duration::from_millis(50)).map(|_| Message::Tick)
     } else {
         Subscription::none()

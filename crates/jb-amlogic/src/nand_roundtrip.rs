@@ -1,11 +1,12 @@
 //! Exercise the real transport commands and disk formats against a physical
 //! NAND array. The reference placement below is independent of good_runs.
 use super::*;
-use crate::test_support::{mini_dtb, test_env};
+use crate::test_support::{mini_dtb, mini_env, store_size, test_env};
 use amlogic::{Error, Result as UsbResult, req};
 use jb_core::overlay::OverlayFile;
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
+use std::path::PathBuf;
 use std::rc::Rc;
 
 const SERIAL: &str = "0123456789ABCDEF";
@@ -46,6 +47,11 @@ impl Flash {
         for &i in &bad {
             nand[20 * P + i] = 2;
         }
+        if stock.is_none() {
+            // This loader compensates a used-bad block in boot_a. A second
+            // valid layout with the very same BBT would leave it uncompensated.
+            nand[20 * P + 219] = amlogic::bbt::BLOCK_USED_BAD;
+        }
         if let Some(dir) = stock {
             assert!(std::fs::read(dir.join("rsv-bbt.bin")).unwrap() == nand[20 * P..24 * P]);
         }
@@ -79,6 +85,8 @@ impl Flash {
             }
             if let Some(bytes) = input {
                 assert_eq!(cursor, bytes.len());
+            } else if matches!(name, "boot_a" | "boot_b") {
+                nand[first * P..first * P + 8].copy_from_slice(b"ANDROID!");
             }
         }
         Self {
@@ -326,31 +334,46 @@ fn backup_modify_fresh_and_restore() -> Result<()> {
     let live = live_layout_once_with(&env, &mut s).map_err(|e| match e {
         PreflightError::Fatal(e) | PreflightError::Window(e) => e,
     })?;
-    let OpenedCapture::Run(dir) = capture::open_or_start(tmp.path(), &env)? else {
-        panic!()
-    };
-    assert!(matches!(
-        capture::capture_pass(&mut s, &dir, &|_| {})?,
-        Pass::Interrupted(_)
-    ));
-    assert!(!dir.join("backup.json").exists());
-    assert!(dir.join("08_data.img.partial").metadata()?.len() > 8 * 1024 * 1024);
-    assert!(matches!(
-        capture::capture_pass(&mut s, &dir, &|_| {})?,
-        Pass::Done(_)
-    ));
-    let entry = jb_core::backup_catalog::read(&dir).unwrap();
-    let (plan, RestoreSet { items, skipped }) = RestorePlan::prepare(entry, SERIAL)?;
-    assert!(skipped.is_empty());
-    assert_eq!(items.len(), 8);
-    assert_eq!(items.last().unwrap().partition, "bootloader");
-    for item in &items {
+    let dir = capture::start_capture(tmp.path(), &env)?;
+    // Two empty windows on either side of real progress must not add
+    // up to a stall. Only the completed pass can return a backup.
+    let mut slot = Some(s);
+    let mut window = 0;
+    let published = run_capture_loop(
+        &mut slot,
+        &dir,
+        |session, dir| {
+            window += 1;
+            assert!(!dir.join("backup.json").exists());
+            match window {
+                1 | 2 | 4 | 5 => Ok(Pass::Interrupted("window expired".into())),
+                3 => {
+                    let pass = capture::capture_pass(session, dir, &|_| {})?;
+                    assert!(matches!(pass, Pass::Interrupted(_)));
+                    assert!(dir.join("08_data.img.partial").metadata()?.len() > 8 * 1024 * 1024);
+                    Ok(pass)
+                }
+                _ => capture::capture_pass(session, dir, &|_| {}),
+            }
+        },
+        Ok,
+    )?;
+    assert_eq!(window, 6);
+    let mut s = slot.unwrap();
+    let entry = capture::FORMAT.verified_existing(tmp.path(), SERIAL)?;
+    let mut set = live.restore_set(entry)?;
+    assert_eq!(set.entry.manifest, published.manifest);
+    assert_eq!(set.entry.manifest.images.len(), 8);
+    for item in &set.entry.manifest.images {
+        assert!(item.complete);
         assert!(
-            std::fs::read(&item.image)? == flash.borrow().logical(&item.partition),
+            std::fs::read(dir.join(&item.file))? == flash.borrow().logical(&item.partition),
             "{}",
             item.partition
         );
     }
+    check_restore_mismatches(&live, &mut set, stock.is_none())?;
+    assert_eq!(flash.borrow().erases, 0);
     let data = live.partition("data").unwrap();
     let base = dir.join(capture::image_file("data"));
     let files = Overlay::new("roundtrip\n".into(), &Default::default());
@@ -364,19 +387,33 @@ fn backup_modify_fresh_and_restore() -> Result<()> {
     for (name, input) in [("modified.ubi", Some(base.as_path())), ("fresh.ubi", None)] {
         let out = tmp.path().join(name);
         let app = Amlogic::new();
-        app.build_data_image(input, &out, data.logical_size.into(), &files, &|_| {})?;
-        let image = read_verified(
-            &out,
-            data.logical_size.into(),
-            &hex::encode(app.built_digest.take().unwrap()),
-        )?;
+        let image = app.build_data_image(input, &out, data.logical_size.into(), &files, &|_| {})?;
+        std::fs::remove_file(&out)?;
         flash.borrow_mut().disconnect = Some(data.off as usize + 64 * P);
         let before = flash.borrow().erases;
         let mut retries = 0;
-        s = Amlogic::program(s, &live, data, &image, &|_| {}, |s| {
+        let phases = RefCell::new(Vec::new());
+        let track = |event| match event {
+            Progress::WriteStarted { name } => {
+                assert_eq!(flash.borrow().erases, before);
+                phases.borrow_mut().push(("write", name));
+            }
+            Progress::VerifyStarted { name } => phases.borrow_mut().push(("verify", name)),
+            Progress::Verified { name } => phases.borrow_mut().push(("verified", name)),
+            _ => {}
+        };
+        s = Amlogic::program(s, &live, data, &image, &track, |s| {
             retries += 1;
             Ok(s)
         })?;
+        assert_eq!(
+            phases.into_inner(),
+            [
+                ("write", "data".into()),
+                ("verify", "data".into()),
+                ("verified", "data".into())
+            ]
+        );
         assert_eq!((flash.borrow().erases - before, retries), (1, 1));
         let bytes = flash.borrow().logical("data");
         assert!(bytes == image);
@@ -390,7 +427,7 @@ fn backup_modify_fresh_and_restore() -> Result<()> {
             &live,
             live.partition(name).unwrap(),
             &bytes,
-            &|_| {},
+            &|event| assert!(!matches!(event, Progress::WriteStarted { .. })),
             |_| panic!("unexpected reconnect"),
         )?;
     }
@@ -427,7 +464,25 @@ fn backup_modify_fresh_and_restore() -> Result<()> {
             }
         }
     }
-    for (rp, bytes) in plan.load(&live, &items)? {
+    let images = live.load_restore(&set)?;
+    assert_eq!(
+        images
+            .iter()
+            .map(|(p, _)| p.name.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "misc",
+            "boot_a",
+            "boot_b",
+            "system_a",
+            "system_b",
+            "data",
+            "tpl",
+            "bootloader"
+        ]
+    );
+    assert_eq!(set.entry.manifest, published.manifest);
+    for (rp, bytes) in images {
         s = Amlogic::program(s, &live, rp, &bytes, &|_| {}, |_| {
             panic!("unexpected reconnect")
         })?;
@@ -438,13 +493,144 @@ fn backup_modify_fresh_and_restore() -> Result<()> {
     flash.borrow_mut().corrupt = true;
     let image = flash.borrow().logical("data");
     let before = flash.borrow().erases;
-    let err = Amlogic::program(s, &live, data, &image, &|_| {}, |_| {
-        panic!("must not retry")
-    })
+    let err = Amlogic::program(
+        s,
+        &live,
+        data,
+        &image,
+        &|event| assert!(!matches!(event, Progress::Verified { .. })),
+        |_| panic!("must not retry"),
+    )
     .err()
     .unwrap();
     assert!(format!("{err:#}").contains("отличается"));
     assert_eq!(flash.borrow().erases, before + 1);
+    drop(image);
+    if stock.is_none() {
+        recover_alpine_from_backup(gadget(), &set.entry)?;
+    }
+    let first = &set.entry.manifest.images[0];
+    let path = dir.join(&first.file);
+    std::fs::write(&path, vec![42; first.size as usize])?;
+    let error = live.load_restore(&set).unwrap_err();
+    assert!(error.is::<InvalidBackup>() && format!("{error:#}").contains("SHA256"));
+    std::fs::write(&path, [0; 2048])?;
+    assert!(live.load_restore(&set).unwrap_err().is::<InvalidBackup>());
+    Ok(())
+}
+
+// Reuse the full NAND round trip above for checks that need a verified
+// capture, so the suite never has to build another 256 MiB fixture.
+fn check_restore_mismatches(
+    live: &LiveLayout,
+    set: &mut RestoreSet,
+    synthetic: bool,
+) -> Result<()> {
+    // Neither edited targets nor a different layout may be accepted
+    // between confirmation and the first write.
+    let original = set.entry.manifest.clone();
+    set.entry.manifest.images[0].size -= 2048;
+    assert!(live.load_restore(set).unwrap_err().is::<InvalidBackup>());
+    set.entry.manifest = original.clone();
+    set.entry.manifest.images.pop();
+    assert!(live.load_restore(set).unwrap_err().is::<InvalidBackup>());
+    set.entry.manifest = original.clone();
+    set.entry.manifest.images[0].complete = false;
+    assert!(live.load_restore(set).unwrap_err().is::<InvalidBackup>());
+    set.entry.manifest = original;
+    let mut changed = live.clone();
+    changed.bbt = BadBlockTable::empty();
+    assert!(!changed.load_restore(set).unwrap_err().is::<InvalidBackup>());
+    if synthetic {
+        let other_layout = LiveLayout {
+            partitions: capture::checked_stock_layout(&live.bbt, |name, _| {
+                Ok(if name == "boot_a" {
+                    127 * P
+                } else {
+                    store_size(name, 621 * P)
+                })
+            })?,
+            ..live.clone()
+        };
+        assert!(
+            other_layout
+                .check_backup_layout(&set.entry)
+                .unwrap_err()
+                .is::<jb_core::backup::IncompatibleLayout>()
+        );
+        assert!(other_layout.restore_set(set.entry.clone()).is_err());
+        assert!(
+            !other_layout
+                .load_restore(set)
+                .unwrap_err()
+                .is::<InvalidBackup>()
+        );
+    }
+    Ok(())
+}
+
+fn recover_alpine_from_backup(gadget: Gadget, entry: &BackupEntry) -> Result<()> {
+    let flash = gadget.flash.clone();
+    let mut s = AmlogicSession::new(gadget, 0x81, 2);
+    let raw = mini_env(SERIAL, Some("run alpine"));
+    let active = env::require_mini(&raw)?;
+    {
+        let mut f = flash.borrow_mut();
+        f.env = raw.clone();
+        f.erases = 0;
+        f.corrupt = false;
+        f.nand[144 * P..].fill(0x33);
+    }
+    let target = live_layout_once_with(&raw, &mut s).map_err(|e| match e {
+        PreflightError::Fatal(e) | PreflightError::Window(e) => e,
+    })?;
+    assert_eq!(target.source, LayoutSource::Recovery);
+    assert!(target.clone().require_current().is_err());
+    target.verify_backup(entry, &raw)?;
+    // A bad OTA must fail independently, even with an eligible backup.
+    let package = jb_core::ota::Package::new(Model::CapsulaMiniAmlogic, recovery::PLATFORM)?;
+    let error = target
+        .recovery_images(recovery::Inputs::Ota(&package, &[]), active, &|_| {})
+        .unwrap_err();
+    assert!(!error.is::<InvalidBackup>());
+    let images = target.recovery_images(recovery::Inputs::Backup(entry), active, &|_| {})?;
+    assert_eq!(
+        images
+            .iter()
+            .map(|(p, _)| p.name.as_str())
+            .collect::<Vec<_>>(),
+        ["system_a", "boot_a", "data", "system_b", "boot_b"]
+    );
+    assert_eq!(flash.borrow().erases, 0);
+    let writes = RefCell::new(Vec::new());
+    let observe = |event| {
+        if let Progress::WriteStarted { name } = event {
+            let f = flash.borrow();
+            assert_eq!(writes.borrow().len(), f.erases + f.saves);
+            writes.borrow_mut().push(name);
+        }
+    };
+    recovery::install(s, &raw, &target, images, &observe, |_| {
+        panic!("unexpected reconnect")
+    })?;
+    assert_eq!(
+        writes.into_inner(),
+        [
+            "system_a",
+            "boot_a",
+            "data",
+            "system_b",
+            "boot_b",
+            "U-Boot env"
+        ]
+    );
+    let f = flash.borrow();
+    assert_eq!((f.erases, f.saves), (5, 1));
+    assert_eq!(
+        env::value(capture::environment_text(&f.env)?, "bootcmd"),
+        Some(env::STOCK_BOOT)
+    );
+    assert!(f.logical("data") == entry.read_image("data", u64::MAX)?);
     Ok(())
 }
 
@@ -546,6 +732,7 @@ fn real_backup_layout_recovery() -> Result<()> {
         std::env::var_os("CAPSULA_TEST_MINI_BACKUP").context("CAPSULA_TEST_MINI_BACKUP")?,
     );
     let entry = jb_core::backup_catalog::read(&dir).context("backup.json")?;
+    capture::verify_catalog_entry(&entry).context(InvalidBackup)?;
     let layout: Layout = serde_json::from_slice(&std::fs::read(dir.join("manifest.json"))?)?;
     let tmp = tempfile::tempdir()?;
     let mut device = Flash::new(None, tmp.path());
@@ -605,7 +792,7 @@ fn real_backup_layout_recovery() -> Result<()> {
     let error = live
         .recovery_images(recovery::Inputs::Backup(&stale), active, &|_| {})
         .unwrap_err();
-    assert!(error.to_string().contains("SHA256"));
+    assert!(error.is::<InvalidBackup>() && format!("{error:#}").contains("SHA256"));
     let images = live.recovery_images(recovery::Inputs::Backup(&entry), active, &|_| {})?;
     assert_eq!(images.last().unwrap().0.name, active.boot_partition());
     assert_eq!(flash.borrow().erases, 0);

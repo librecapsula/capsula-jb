@@ -2,8 +2,9 @@
 //! the v2 catalog decides and, if it fails, the exact reason. Run from
 //! the repository root:
 //!
-//!   cargo run -p jb-rockchip --example store_check --release -- backup/capsule/<serial>
+//!   cargo run -p jb-rockchip --example store_check --release -- backup/capsula/<serial>
 
+use jb_core::backend::Backend;
 use jb_core::backup_catalog;
 use std::path::Path;
 
@@ -18,20 +19,13 @@ fn main() {
         std::process::exit(1);
     };
     println!(
-        "open: ок, {}: {} ({}), образов: {}, метаданных: {}",
+        "{} · {} · образов {} · служебных файлов {}",
         entry.manifest.model.label(),
         entry.manifest.serial,
-        match entry.manifest.status {
-            backup_catalog::Status::Complete => "полный",
-            backup_catalog::Status::Partial => "с оговорками",
-        },
         entry.manifest.images.len(),
         entry.manifest.extras.len(),
     );
-    for note in &entry.manifest.notes {
-        println!("  заметка: {note}");
-    }
-    match entry.verify() {
+    match jb_rockchip::platform::Rockchip::new().verify_backup(&entry) {
         Ok(()) => println!("ВАЛИДЕН: суммы полны и сходятся"),
         Err(e) => {
             println!("НЕВАЛИДЕН (verify): {e}");

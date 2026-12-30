@@ -9,13 +9,12 @@
 //! partition appear at the root of the running system; a factory reset
 //! wipes /data and reverts the jailbreak.
 //!
-//! userdata is not signed and can be rewritten freely — it is the only
-//! partition the tool writes.
+//! Other partitions are handled separately by the OTA and restore paths.
 
 use ext4_lwext4::{Ext4Fs, FileBlockDevice, MemoryBlockDevice, MkfsOptions, OpenFlags};
 use jb_core::overlay::{
     LAYOUT_DIRS, MARKER_PATH, MAX_MARKER_SIZE, MAX_WIFI_CONFIG, Overlay, OverlayFile, WIFI_CONFIG,
-    WifiConfigError,
+    WifiConfigError, obsolete_overrides,
 };
 use jb_core::progress::{Progress, ProgressFn};
 use std::path::Path;
@@ -49,6 +48,8 @@ pub enum UserDataError {
     NoSpace(String),
     #[error("файл {path} не совпал после записи")]
     Verify { path: String },
+    #[error("размер образа userdata не совпал с размером раздела")]
+    Size,
     #[error(transparent)]
     Wifi(#[from] WifiConfigError),
     #[error(transparent)]
@@ -57,48 +58,42 @@ pub enum UserDataError {
     Io(#[from] std::io::Error),
 }
 
-/// Build the userdata image with the overlay.
-///
-/// - `dump` — the dumped partition (never modified; work happens on a copy);
-/// - `out` — where to put the result (`work/userdata.img`);
-/// - `fresh` — format a clean ext2 instead of patching the dump;
-/// - `part_size` — partition size in bytes (used by `fresh`).
+/// Patch a private copy of the live image, or create a clean filesystem
+/// when explicitly requested. Return the exact, verified partition bytes.
 pub fn build_image(
-    dump: &Path,
+    base: Option<&Path>,
     out: &Path,
-    fresh: bool,
     part_size: u64,
     overlay: &Overlay,
     progress: ProgressFn,
-) -> Result<(), UserDataError> {
+) -> Result<Vec<u8>, UserDataError> {
+    if part_size == 0 || !part_size.is_multiple_of(crate::gpt::LBA_SIZE as u64) {
+        return Err(UserDataError::Size);
+    }
     if let Some(parent) = out.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    if !fresh
-        && let (Ok(a), Ok(b)) = (std::fs::canonicalize(dump), std::fs::canonicalize(out))
-        && a == b
-    {
-        return Err(UserDataError::NotExt(
-            "пути дампа и результата совпадают — дамп не модифицируется".into(),
-        ));
-    }
-    let device = if fresh {
+    if let Some(base) = base {
+        if let (Ok(a), Ok(b)) = (std::fs::canonicalize(base), std::fs::canonicalize(out))
+            && a == b
+        {
+            return Err(UserDataError::NotExt(
+                "пути дампа и результата совпадают — дамп не модифицируется".into(),
+            ));
+        }
+        progress(Progress::Step("userdata: копирую исходный образ".into()));
+        if std::fs::copy(base, out)? != part_size {
+            return Err(UserDataError::Size);
+        }
+    } else {
         progress(Progress::Step(format!(
             "userdata: собираю с нуля (чистый ext2, {} байт)",
             part_size
         )));
         let device = FileBlockDevice::create(out, part_size)?;
         ext4_lwext4::mkfs(device, &MkfsOptions::ext2())?;
-        FileBlockDevice::open(out)?
-    } else {
-        progress(Progress::Step(format!(
-            "userdata: беру за основу бэкап {}",
-            dump.display()
-        )));
-        std::fs::copy(dump, out)?;
-        FileBlockDevice::open(out)?
-    };
-
+    }
+    let device = FileBlockDevice::open(out)?;
     let fs = Ext4Fs::mount(device, false).map_err(|e| UserDataError::NotExt(e.to_string()))?;
     for dir in LAYOUT_DIRS {
         mkdir_all(&fs, Path::new(dir))?;
@@ -107,6 +102,19 @@ pub fn build_image(
         Some(network) => Some(network.file(&saved_wifi(&fs)?)?),
         None => None,
     };
+    let removed = obsolete_overrides(&overlay.files, |path, limit| -> Result<_, UserDataError> {
+        let meta = match fs.metadata(path) {
+            Ok(meta) if meta.is_file() && meta.size <= limit => meta,
+            Ok(_) | Err(ext4_lwext4::Error::NotFound(_)) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let mut data = vec![0; meta.size as usize];
+        std::io::Read::read_exact(&mut fs.open(path, OpenFlags::READ)?, &mut data)?;
+        Ok(Some(data))
+    })?;
+    for path in &removed {
+        fs.remove(path)?;
+    }
     let files = overlay.files.iter().chain(&wifi);
     for f in files.clone() {
         write_file(&fs, f).map_err(|e| no_space(e, &f.path))?;
@@ -116,12 +124,18 @@ pub fn build_image(
             f.data.len()
         )));
     }
-    let _ = fs.sync();
+    fs.sync()?;
     fs.umount()?;
 
-    verify(out, files)?;
+    // The path can disappear or change during a subsequent update. Verify
+    // a copy of the exact bytes that the caller will retain for writing.
+    let image = std::fs::read(out)?;
+    if image.is_empty() || image.len() as u64 != part_size {
+        return Err(UserDataError::Size);
+    }
+    verify(&image, files, &removed)?;
     progress(Progress::Step("userdata: проверка пройдена".into()));
-    Ok(())
+    Ok(image)
 }
 
 /// Only a missing file is equivalent to an unconfigured speaker.
@@ -195,11 +209,17 @@ fn mkdir_all(fs: &Ext4Fs, dir: &Path) -> Result<(), UserDataError> {
 
 /// Re-read the result read-only and compare every file.
 fn verify<'a>(
-    out: &Path,
+    image: &[u8],
     files: impl Iterator<Item = &'a OverlayFile>,
+    removed: &[&str],
 ) -> Result<(), UserDataError> {
-    let device = FileBlockDevice::open_read_only(out)?;
+    let device = MemoryBlockDevice::from_vec(image.to_vec(), crate::gpt::LBA_SIZE as u32);
     let fs = Ext4Fs::mount(device, true).map_err(|e| UserDataError::NotExt(e.to_string()))?;
+    for &path in removed {
+        if !matches!(fs.metadata(path), Err(ext4_lwext4::Error::NotFound(_))) {
+            return Err(UserDataError::Verify { path: path.into() });
+        }
+    }
     for f in files {
         let mut buf = Vec::new();
         let mut file = fs.open(&f.path, OpenFlags::READ)?;
@@ -216,7 +236,7 @@ fn verify<'a>(
             });
         }
     }
-    let _ = fs.umount();
+    fs.umount()?;
     Ok(())
 }
 
@@ -244,16 +264,9 @@ mod tests {
             .files
             .push(file("/overlay/upper/etc/jailbreak.old", marker.to_vec()));
         let inspect = |overlay: &Overlay| {
-            build_image(
-                Path::new(""),
-                &image,
-                true,
-                4 * 1024 * 1024,
-                overlay,
-                &|_| {},
-            )
-            .unwrap();
-            read_marker(std::fs::read(&image).unwrap())
+            let bytes = build_image(None, &image, 4 * 1024 * 1024, overlay, &|_| {}).unwrap();
+            std::fs::remove_file(&image).unwrap();
+            read_marker(bytes)
         };
         assert_eq!(inspect(&overlay).unwrap(), None);
         overlay
@@ -276,14 +289,14 @@ mod tests {
         let size = 4 * 1024 * 1024;
         let mut files = Overlay::new("original".into(), &Default::default());
         files.wifi = Some(jb_core::overlay::WifiNetwork::new("old", "password").unwrap());
-        build_image(&out, &base, true, size, &files, &|_| {}).unwrap();
+        build_image(None, &base, size, &files, &|_| {}).unwrap();
         assert_eq!(base.metadata().unwrap().len(), size);
         let before = jb_core::backup_store::file_sha256(&base).unwrap();
 
         // Replacing an existing file must also truncate the old contents.
         let mut updated = Overlay::new("new".into(), &Default::default());
         updated.wifi = Some(jb_core::overlay::WifiNetwork::new("new", "password").unwrap());
-        build_image(&base, &out, false, size, &updated, &|_| {}).unwrap();
+        build_image(Some(&base), &out, size, &updated, &|_| {}).unwrap();
         assert_eq!(jb_core::backup_store::file_sha256(&base).unwrap(), before);
         let dev = FileBlockDevice::open_read_only(&out).unwrap();
         let fs = Ext4Fs::mount(dev, true).unwrap();
@@ -306,13 +319,49 @@ mod tests {
     }
 
     #[test]
+    fn reinstall_removes_disabled_adbd_and_keeps_a_modified_voice_script() {
+        use jb_core::scenario::Params;
+
+        let _guard = LWEXT4_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("base.img");
+        let out = dir.path().join("out.img");
+        let size = 4 * 1024 * 1024;
+        let next = Params {
+            adbd: false,
+            ..Params::default()
+        };
+        let marker = "capsula-jb userspace 2026-01-03T00:00:00Z version=1.2.3\n";
+        let mut original = Overlay::new(marker.into(), &Params::default());
+        let script = "/overlay/upper/etc/init.d/S97voice-agent.sh";
+        let custom = b"#!/bin/sh\nexit 1\n"; // same length as the stub
+        original.files.push(OverlayFile {
+            path: script.into(),
+            data: custom.to_vec(),
+            mode: 0o755,
+        });
+        build_image(None, &base, size, &original, &|_| {}).unwrap();
+        let updated = Overlay::new(marker.into(), &next);
+        build_image(Some(&base), &out, size, &updated, &|_| {}).unwrap();
+        let fs = Ext4Fs::mount(FileBlockDevice::open_read_only(&out).unwrap(), true).unwrap();
+        assert!(!fs.exists("/overlay/upper/usr/bin/adbd"));
+        let mut bytes = Vec::new();
+        fs.open(script, OpenFlags::READ)
+            .unwrap()
+            .read_to_end(&mut bytes)
+            .unwrap();
+        assert_eq!(bytes, custom);
+    }
+
+    #[test]
     fn garbage_dump_is_rejected_without_formatting_it() {
         let _guard = LWEXT4_LOCK.lock().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let dump = dir.path().join("dump.img");
         std::fs::write(&dump, vec![0xffu8; 1024 * 1024]).unwrap();
         let out = dir.path().join("out.img");
-        let err = build_image(&dump, &out, false, 0, &Overlay::default(), &|_| {}).unwrap_err();
+        let err =
+            build_image(Some(&dump), &out, 1024 * 1024, &Overlay::default(), &|_| {}).unwrap_err();
         assert!(matches!(err, UserDataError::NotExt(_)), "{err}");
     }
 }

@@ -10,8 +10,8 @@ use jb_core::backup_catalog;
 use jb_core::firmware::{self, BootSlot, FirmwareInfo};
 use jb_core::model::Model;
 use jb_core::overlay::{JailbreakStatus, Overlay};
-use jb_core::progress::ProgressFn;
-use jb_core::scenario::{BackupState, Platform, Prepared, RecoverySource, RestoreItem, RestoreSet};
+use jb_core::progress::{Progress, ProgressFn};
+use jb_core::scenario::{BackupState, Platform, RecoverySource, RestoreSet};
 use jb_core::session::Identity;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -21,14 +21,13 @@ use std::time::Duration;
 #[derive(Debug, PartialEq)]
 enum Call {
     Backup,
-    SkipBackup,
-    Report,
     CheckFirmware,
     ReadFirmware,
     ReadJailbreak,
+    ReadData,
     Measure,
     Confirm,
-    Build { base: Option<PathBuf>, adbd: bool },
+    Build { base: Option<u8>, adbd: bool },
     Update(BootSlot),
     Write,
     SelectImages,
@@ -59,6 +58,8 @@ struct Device {
     trace: Trace,
     absent: bool,
     fail_update: bool,
+    fail_write: bool,
+    incompatible_target: bool,
     adb: Option<Result<std::net::Ipv4Addr, &'static str>>,
     marker: std::cell::RefCell<Vec<u8>>,
     recovery: bool,
@@ -67,7 +68,12 @@ struct Device {
     capture: Option<(PathBuf, &'static str)>,
     live: Option<(BootSlot, &'static str)>,
     jailbreak: Option<JailbreakStatus>,
-    base: Option<PathBuf>,
+    restricted_loader: bool,
+    live_byte: u8,
+    read_size: Option<usize>,
+    fail_read: bool,
+    short_build: bool,
+    work_dir: std::cell::RefCell<Option<PathBuf>>,
     restore: Option<RestoreSet>,
 }
 
@@ -94,8 +100,12 @@ impl Backend for Device {
             },
             serial: SERIAL.into(),
             firstgen: false,
-            caveats: vec![],
+            restricted_loader: self.restricted_loader,
         })
+    }
+
+    fn verify_backup(&self, entry: &backup_catalog::BackupEntry) -> Result<()> {
+        Ok(entry.verify()?)
     }
 
     fn firmware_reader(&self) -> firmware::Reader {
@@ -122,26 +132,29 @@ impl Platform for Device {
         Ok(self.jailbreak.clone().unwrap_or(JailbreakStatus::NotFound))
     }
 
-    fn ensure_backup(&mut self, no_backup: bool, _: ProgressFn) -> Result<Prepared> {
-        self.trace.push(if no_backup {
-            Call::SkipBackup
-        } else {
-            Call::Backup
-        });
-        let mut dumped = false;
-        let mut dir = None;
-        if !no_backup && let Some((path, version)) = &self.capture {
-            if backup_catalog::read(path).is_none() {
-                catalog::publish_system(path, version);
-                dumped = true;
-            }
-            dir = Some(path.clone());
+    fn backup_format(&self) -> &'static jb_core::backup::Format {
+        unreachable!()
+    }
+    fn backup_serial(&self) -> Result<String> {
+        Ok(SERIAL.to_owned())
+    }
+    fn capture_backup(&mut self, _: &Path, _: ProgressFn) -> Result<backup_catalog::BackupEntry> {
+        unreachable!()
+    }
+
+    fn ensure_backup(&mut self, _: ProgressFn) -> Result<backup_catalog::BackupEntry> {
+        self.trace.push(Call::Backup);
+        if let Some((path, version)) = &self.capture {
+            let entry = backup_catalog::read(path)
+                .unwrap_or_else(|| catalog::publish_system(path, version));
+            entry.verify().context(jb_core::backup::InvalidBackup)?;
+            return Ok(entry);
         }
-        Ok(Prepared {
-            base: if no_backup { None } else { self.base.clone() },
-            dumped,
-            dir,
-            complete: !no_backup,
+        let mut manifest = catalog::manifest(Model::Capsula);
+        manifest.images.push(catalog::data_image());
+        Ok(backup_catalog::BackupEntry {
+            dir: PathBuf::new(),
+            manifest,
         })
     }
 
@@ -149,10 +162,12 @@ impl Platform for Device {
         self.capture
             .as_ref()
             .and_then(|(path, _)| backup_catalog::read(path))
-            .map_or(BackupState::None, BackupState::from)
+            .map_or(BackupState::None, |entry| BackupState::Complete {
+                dir: entry.dir,
+            })
     }
 
-    fn data_size(&mut self, _: ProgressFn) -> Result<u64> {
+    fn data_size(&mut self, _: Option<&backup_catalog::BackupEntry>, _: ProgressFn) -> Result<u64> {
         self.trace.push(Call::Measure);
         Ok(4096)
     }
@@ -161,22 +176,28 @@ impl Platform for Device {
         "data"
     }
 
-    fn describe_write(&self, fresh: bool, _: bool) -> String {
-        if fresh { "fresh" } else { "patch" }.into()
+    fn restricted_loader(&self) -> bool {
+        self.restricted_loader
     }
 
-    fn describe_restore(&self) -> String {
-        "restore".into()
+    fn read_data(&mut self, _: ProgressFn) -> Result<Vec<u8>> {
+        self.trace.push(Call::ReadData);
+        anyhow::ensure!(!self.fail_read, "read failed");
+        Ok(vec![self.live_byte; self.read_size.unwrap_or(4096)])
+    }
+
+    fn supports_layout_recovery(&self) -> bool {
+        self.recovery
     }
 
     fn build_data_image(
         &self,
         base: Option<&Path>,
-        _: &Path,
+        out: &Path,
         size: u64,
         overlay: &Overlay,
         _: ProgressFn,
-    ) -> Result<()> {
+    ) -> Result<Vec<u8>> {
         assert_eq!(size, 4096);
         *self.marker.borrow_mut() = overlay
             .files
@@ -185,35 +206,79 @@ impl Platform for Device {
             .unwrap()
             .data
             .clone();
+        let dir = out.parent().unwrap();
+        self.work_dir.replace(Some(dir.to_owned()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(dir.metadata()?.permissions().mode() & 0o077, 0);
+        }
+        let source = base.map(|path| {
+            assert_eq!(path.parent(), Some(dir));
+            let data = std::fs::read(path).unwrap();
+            assert_eq!(data, vec![self.live_byte; 4096]);
+            data[0]
+        });
+        std::fs::write(out, vec![0; if self.short_build { 2048 } else { 4096 }])?;
         self.trace.push(Call::Build {
-            base: base.map(Path::to_owned),
+            base: source,
             adbd: overlay
                 .files
                 .iter()
                 .any(|f| f.path.ends_with("/usr/bin/adbd")),
         });
-        Ok(())
+        Ok(std::fs::read(out)?)
     }
 
-    fn update_firmware(&mut self, update: &jb_core::ota::Update, _: ProgressFn) -> Result<()> {
+    fn update_firmware(
+        &mut self,
+        update: &jb_core::ota::Update,
+        _: &backup_catalog::BackupEntry,
+        progress: ProgressFn,
+    ) -> Result<()> {
+        assert!(!self.work_dir.borrow().as_ref().unwrap().exists());
+        let name = update.slot().system_partition().to_owned();
+        progress(Progress::WriteStarted { name: name.clone() });
         self.trace.push(Call::Update(update.slot()));
         anyhow::ensure!(!self.fail_update, "update failed");
+        progress(Progress::Verified { name });
         Ok(())
     }
 
-    fn write_data_image(&mut self, _: &Path, _: ProgressFn) -> Result<()> {
+    fn write_data_image(&mut self, image: &[u8], progress: ProgressFn) -> Result<()> {
+        assert_eq!(image, vec![0; 4096]);
+        let name = self.data_partition().to_owned();
+        progress(Progress::WriteStarted { name: name.clone() });
         self.trace.push(Call::Write);
+        if self.fail_write {
+            progress(Progress::TransferProgress {
+                name,
+                done: 1024,
+                total: 4096,
+            });
+            anyhow::bail!(jb_core::backend::DeviceDisconnected);
+        }
+        progress(if self.restricted_loader {
+            Progress::Unverified { name }
+        } else {
+            Progress::Verified { name }
+        });
         Ok(())
     }
 
-    fn restore_set(&mut self) -> Result<RestoreSet> {
+    fn restore_set(&mut self, _: ProgressFn) -> Result<RestoreSet> {
         self.trace.push(Call::SelectImages);
         self.restore.take().context("missing capture")
     }
 
-    fn write_restore(&mut self, items: &[RestoreItem], _: ProgressFn) -> Result<()> {
+    fn write_restore(&mut self, set: &RestoreSet, _: ProgressFn) -> Result<()> {
         self.trace.push(Call::Restore(
-            items.iter().map(|item| item.partition.clone()).collect(),
+            set.entry
+                .manifest
+                .images
+                .iter()
+                .map(|item| item.partition.clone())
+                .collect(),
         ));
         Ok(())
     }
@@ -224,7 +289,9 @@ impl Platform for Device {
         _: &FirmwareInfo,
     ) -> Result<()> {
         self.trace.push(Call::CheckRecoveryBackup);
-        Ok(entry.verify()?)
+        anyhow::ensure!(!self.incompatible_target, "different layout");
+        assert_eq!(entry.manifest.serial, SERIAL);
+        Ok(())
     }
 
     fn write_recovery(&mut self, source: RecoverySource<'_>, _: ProgressFn) -> Result<()> {
@@ -245,9 +312,5 @@ impl Platform for Device {
         assert_eq!(marker.as_bytes(), self.marker.borrow().as_slice());
         self.trace.push(Call::CheckAdb);
         self.adb.transpose().map_err(|why| anyhow::anyhow!(why))
-    }
-
-    fn report_backup(&self, _: &Prepared) {
-        self.trace.push(Call::Report);
     }
 }

@@ -42,49 +42,37 @@ impl CliProgress {
                 self.finish_bar();
                 log::info!("{msg}");
             }
-            Progress::PartitionStart { name, sectors } => {
-                self.finish_bar();
-                let pb = ProgressBar::new(sectors);
-                pb.set_style(
-                    ProgressStyle::with_template(
-                        "{msg} [{elapsed_precise}] {bar:30.cyan/blue} {pos}/{len} sectors",
-                    )
-                    .unwrap(),
-                );
-                pb.set_message(name);
-                set_active_bar(Some(pb.clone()));
-                *self.bar.borrow_mut() = Some(pb);
-            }
-            Progress::PartitionProgress { done, total, .. } => {
-                if let Some(b) = self.bar.borrow().as_ref() {
-                    b.set_position(done.min(total));
-                }
-            }
-            Progress::PartitionDone { .. } => {
-                self.finish_bar();
-            }
+            Progress::WriteStarted { .. }
+            | Progress::VerifyStarted { .. }
+            | Progress::Verified { .. }
+            | Progress::Unverified { .. } => {}
             Progress::TransferStart { name, bytes } => {
                 self.finish_bar();
-                let pb = ProgressBar::new(bytes);
-                pb.set_style(
-                    ProgressStyle::with_template(
-                        "{msg} [{elapsed_precise}] {bar:30.cyan/blue} {bytes}/{total_bytes}",
-                    )
-                    .unwrap(),
-                );
-                pb.set_message(name);
-                set_active_bar(Some(pb.clone()));
-                *self.bar.borrow_mut() = Some(pb);
+                self.transfer(name, 0, bytes);
             }
-            Progress::TransferProgress { done, total, .. } => {
-                if let Some(b) = self.bar.borrow().as_ref() {
-                    b.set_position(done.min(total));
-                }
-            }
+            Progress::TransferProgress { name, done, total } => self.transfer(name, done, total),
             Progress::TransferDone { .. } => {
                 self.finish_bar();
             }
         }
+    }
+
+    // A reconnect can interrupt the bar without restarting the transfer.
+    fn transfer(&self, name: String, done: u64, total: u64) {
+        let mut active = self.bar.borrow_mut();
+        let bar = active.get_or_insert_with(|| {
+            let pb = ProgressBar::new(total);
+            pb.set_style(
+                ProgressStyle::with_template(
+                    "{msg} [{elapsed_precise}] {bar:30.cyan/blue} {bytes}/{total_bytes}",
+                )
+                .unwrap(),
+            );
+            pb.set_message(name);
+            set_active_bar(Some(pb.clone()));
+            pb
+        });
+        bar.set_position(done.min(total));
     }
 
     fn finish_bar(&self) {
@@ -99,4 +87,26 @@ impl Default for CliProgress {
     fn default() -> Self {
         Self::new()
     }
+}
+
+#[test]
+fn progress_resumes_at_the_current_byte_after_a_reconnect() {
+    let p = CliProgress::new();
+    let send = |event| p.handle(event);
+    send(Progress::TransferStart {
+        name: "data".into(),
+        bytes: 4096,
+    });
+    let wait = jb_core::progress::DeviceWait::begin("reconnect", &send);
+    wait.finish(&send).unwrap();
+    send(Progress::TransferProgress {
+        name: "data".into(),
+        done: 2048,
+        total: 4096,
+    });
+    assert_eq!(p.bar.borrow().as_ref().unwrap().position(), 2048);
+    send(Progress::TransferDone {
+        name: "data".into(),
+    });
+    assert!(p.bar.borrow().is_none());
 }

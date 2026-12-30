@@ -81,9 +81,7 @@ pub fn inspect(entry: &BackupEntry, reader: Reader) -> Option<FirmwareInfo> {
     match result {
         Ok(info) => Some(info),
         Err(e) => {
-            if entry.manifest.status == crate::backup_catalog::Status::Complete {
-                log::warn!("не удалось определить прошивку из бэкапа: {e:#}");
-            }
+            log::warn!("не удалось определить прошивку из бэкапа: {e:#}");
             None
         }
     }

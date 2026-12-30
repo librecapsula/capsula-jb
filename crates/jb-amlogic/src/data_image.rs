@@ -16,10 +16,9 @@
 use anyhow::{Context, Result, anyhow, ensure};
 use jb_core::overlay::{
     LAYOUT_DIRS, MARKER_PATH, MAX_MARKER_SIZE, MAX_WIFI_CONFIG, Overlay, OverlayFile, WIFI_CONFIG,
-    WifiConfigError, WifiNetwork,
+    WifiConfigError, WifiNetwork, obsolete_overrides,
 };
 use jb_core::progress::{Progress, ProgressFn};
-use sha2::{Digest, Sha256};
 use std::io::Write;
 use std::path::Path;
 use ubifs::Compr;
@@ -76,7 +75,7 @@ pub(crate) fn build_verified(
     capacity: u64,
     overlay: &Overlay,
     progress: ProgressFn,
-) -> Result<[u8; 32]> {
+) -> Result<Vec<u8>> {
     build(
         base,
         out,
@@ -108,7 +107,7 @@ fn build(
     wifi: Option<&WifiNetwork>,
     progress: ProgressFn,
     salvage: bool,
-) -> Result<[u8; 32]> {
+) -> Result<Vec<u8>> {
     ensure!(
         capacity > 0 && capacity.is_multiple_of(PEB_SIZE as u64),
         "ёмкость раздела не кратна PEB ({capacity} байт)"
@@ -138,16 +137,12 @@ fn build(
     let mut saved_wifi = Vec::new();
     let (mut plan, opts, ec, image_seq) = match base {
         Some(dump) => {
-            progress(Progress::Step(format!(
-                "data: читаю захват {}",
-                dump.display()
-            )));
+            progress(Progress::Step("data: читаю исходный образ".into()));
             ensure!(
                 std::fs::metadata(dump)?.len() <= u64::from(amlogic::nand::NAND_SIZE),
                 "захват раздела больше NAND"
             );
-            let raw = std::fs::read(dump)
-                .with_context(|| format!("чтение захвата {}", dump.display()))?;
+            let raw = std::fs::read(dump).context("чтение исходного образа data")?;
             let dump = parse_data_dump(&raw)?;
             let lebs = dump.volume_lebs(0);
             let opts = capture_options(&read_superblock(&lebs)?, leb_size)?;
@@ -171,7 +166,22 @@ fn build(
                     );
                     saved_wifi = fs.read_file(inum, ino.size)?;
                 }
-                fs.extract_plan()?
+                let mut plan = fs.extract_plan()?;
+                let removed = obsolete_overrides(files, |path, limit| -> Result<_> {
+                    let Some(inum) = fs.lookup(path)? else {
+                        return Ok(None);
+                    };
+                    let ino = fs.ino_node(inum)?.context("нет inode в исходном образе")?;
+                    if ino.mode & 0o170000 != 0o100000 || ino.size > limit {
+                        return Ok(None);
+                    }
+                    Ok(Some(fs.read_file(inum, ino.size)?))
+                })?;
+                for path in removed {
+                    let components: Vec<_> = path.split('/').skip(1).map(String::from).collect();
+                    plan.unlink(&components)?;
+                }
+                plan
             };
             ensure!(
                 dump.max_ec() < i32::MAX as u64,
@@ -290,7 +300,7 @@ fn build(
     }
     pending.persist(out).map_err(|e| e.error)?;
     progress(Progress::Step("data: проверка пройдена".into()));
-    Ok(Sha256::digest(&raw).into())
+    Ok(raw)
 }
 
 /// Use the current UBIFS index and journal, including deletions since the
@@ -621,6 +631,42 @@ mod tests {
             let ino = fs.ino_node(inum).unwrap().unwrap();
             assert_eq!(ino.mode & 0o170000, 0o040000, "{dir} is a directory");
         }
+    }
+
+    #[test]
+    fn reinstall_removes_disabled_voice_stub_and_keeps_a_modified_adbd() {
+        use jb_core::scenario::Params;
+
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("base.img");
+        let out = dir.path().join("out.img");
+        let next = Params {
+            adbd: false,
+            ..Params::default()
+        };
+        let old = Params {
+            disable_voice_agent: true,
+            ..next.clone()
+        };
+        let marker = "capsula-jb userspace 2026-01-03T00:00:00Z\n";
+        let mut original = Overlay::new(marker.into(), &old);
+        let adbd = "/overlay/upper/usr/bin/adbd";
+        original.files.push(OverlayFile {
+            path: adbd.into(),
+            data: b"custom".to_vec(),
+            mode: 0o755,
+        });
+        build_verified(None, &base, CAPACITY, &original, &quiet).unwrap();
+        let updated = Overlay::new(marker.into(), &next);
+        build_verified(Some(&base), &out, CAPACITY, &updated, &quiet).unwrap();
+        let fs = open_image(&out);
+        assert_eq!(
+            fs.lookup("/overlay/upper/etc/init.d/S97voice-agent.sh")
+                .unwrap(),
+            None
+        );
+        let inum = fs.lookup(adbd).unwrap().unwrap();
+        assert_eq!(fs.read_file(inum, 6).unwrap(), b"custom");
     }
 
     #[test]

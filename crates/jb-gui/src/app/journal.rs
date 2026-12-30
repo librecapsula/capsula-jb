@@ -5,6 +5,12 @@ use std::time::{Duration, Instant};
 
 const LOG_CAP: usize = 2000;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LogCopy {
+    Full,
+    Report,
+}
+
 #[derive(Default)]
 pub struct Journal {
     content: Content,
@@ -12,22 +18,35 @@ pub struct Journal {
     record_lines: VecDeque<usize>,
     /// Iced's cursor alone doesn't distinguish double and triple clicks.
     selection_mode: Option<Action>,
-    copied_at: Option<Instant>,
+    pub(super) report: jb_core::report::Report,
+    copied_at: Option<(LogCopy, Instant)>,
 }
 
 impl Journal {
+    pub fn has_report(&self) -> bool {
+        !self.report.is_empty()
+    }
+
     pub fn content(&self) -> &Content {
         &self.content
     }
 
-    pub fn copy_all(&mut self) -> iced::Task<super::Message> {
-        self.copied_at = Some(Instant::now());
-        iced::clipboard::write(self.content.text())
+    pub fn copy(
+        &mut self,
+        kind: LogCopy,
+        model: jb_core::model::Model,
+    ) -> iced::Task<super::Message> {
+        self.copied_at = Some((kind, Instant::now()));
+        iced::clipboard::write(match kind {
+            LogCopy::Full => self.content.text(),
+            LogCopy::Report => self.report.text(model, "GUI"),
+        })
     }
 
-    pub fn recently_copied(&self) -> bool {
+    pub fn recently_copied(&self) -> Option<LogCopy> {
         self.copied_at
-            .is_some_and(|t| t.elapsed() < Duration::from_secs(2))
+            .filter(|(_, t)| t.elapsed() < Duration::from_secs(2))
+            .map(|(kind, _)| kind)
     }
 
     pub fn interact(&mut self, action: Action) {

@@ -36,10 +36,25 @@ fn system_image(dir: &Path, slot: BootSlot, version: &str) -> ImageEntry {
     }
 }
 
+pub(super) fn data_image() -> ImageEntry {
+    ImageEntry {
+        partition: "data".into(),
+        file: "data.img".into(),
+        sha256: String::new(),
+        size: 4096,
+        complete: true,
+    }
+}
+
 pub(super) fn publish_system(dir: &Path, version: &str) -> BackupEntry {
     let mut m = manifest(Model::Capsula);
     m.images.push(system_image(dir, BootSlot::A, version));
     m.images.push(system_image(dir, BootSlot::B, "28.7-prod"));
+    let mut data = data_image();
+    let path = dir.join(&data.file);
+    fs::write(&path, [1; 4096]).unwrap();
+    data.sha256 = file_sha256(&path).unwrap();
+    m.images.push(data);
     for partition in ["boot_a", "vbmeta_a", "boot_b", "vbmeta_b"] {
         let file = format!("{partition}.img");
         let path = dir.join(&file);
@@ -104,6 +119,11 @@ fn legacy_dump_without_a_v2_manifest_is_invisible() {
 
 #[test]
 fn lookup_requires_both_model_and_serial_even_after_a_directory_move() {
+    let manifest = |model| {
+        let mut m = manifest(model);
+        m.images.push(data_image());
+        m
+    };
     let root = tempdir().unwrap();
     for &model in Model::ALL {
         let dir = root.path().join(model.name()).join(SERIAL);
@@ -120,9 +140,10 @@ fn lookup_requires_both_model_and_serial_even_after_a_directory_move() {
 
     let model = Model::Capsula;
     let dir = root.path().join(model.name()).join(SERIAL);
+    let confirmed = backup_catalog::open(root.path(), model, SERIAL).unwrap();
     backup_catalog::publish(&dir, manifest(Model::CapsulaMiniAmlogic)).unwrap();
     assert!(backup_catalog::open(root.path(), model, SERIAL).is_none());
-    assert!(backup_catalog::delete(&dir, model, SERIAL).is_err());
+    assert!(backup_catalog::delete(&confirmed, model, SERIAL).is_err());
     assert!(dir.join(backup_catalog::MANIFEST).exists());
     backup_catalog::publish(&dir, manifest(model)).unwrap();
     fs::rename(&dir, dir.with_file_name("OTHER")).unwrap();
@@ -130,19 +151,136 @@ fn lookup_requires_both_model_and_serial_even_after_a_directory_move() {
 }
 
 #[test]
-fn patch_base_requires_one_intact_image_in_a_complete_backup() {
+fn deletion_requires_the_confirmed_inventory_even_for_the_same_speaker_and_date() {
+    let root = tempdir().unwrap();
+    let dir = root.path().join(SERIAL);
+    fs::create_dir(&dir).unwrap();
+    let confirmed = publish_system(&dir, "41.40");
+    let replacement = publish_system(&dir, "44.90");
+    assert_eq!(confirmed.total_bytes(), replacement.total_bytes());
+    assert!(backup_catalog::delete(&confirmed, Model::Capsula, SERIAL).is_err());
+    replacement.verify().unwrap();
+
+    backup_catalog::delete(&replacement, Model::Capsula, SERIAL).unwrap();
+    assert!(!dir.exists());
+}
+
+#[test]
+fn rollback_requires_one_intact_image_in_a_complete_backup() {
     let dir = tempdir().unwrap();
     let mut entry = publish_system(dir.path(), "44.90");
-    assert_eq!(
-        entry.patch_base("system_a").unwrap(),
-        dir.path().join("system_a.img")
-    );
-    entry.manifest.status = Status::Partial;
-    assert!(entry.patch_base("system_a").is_err());
+    entry.require_rollback_image("system_a").unwrap();
+    entry.manifest.status = Status::LegacyPartial;
+    assert!(entry.require_rollback_image("system_a").is_err());
     entry.manifest.status = Status::Complete;
     entry.manifest.images[0].complete = false;
-    assert!(entry.patch_base("system_a").is_err());
+    assert!(entry.require_rollback_image("system_a").is_err());
     entry.manifest.images[0].complete = true;
     entry.manifest.images.push(entry.manifest.images[0].clone());
-    assert!(entry.patch_base("system_a").is_err());
+    assert!(entry.require_rollback_image("system_a").is_err());
+}
+
+#[test]
+fn both_models_restart_interrupted_captures_and_protect_published_backups() {
+    use jb_core::backup::Format;
+    use jb_core::scenario::BackupState;
+
+    for &model in Model::ALL {
+        let root = tempdir().unwrap();
+        let parent = root.path();
+        let dir = parent.join(SERIAL);
+        let format = Format {
+            model,
+            check_incomplete: |path, _| {
+                anyhow::ensure!(path.join("unfinished").is_file(), "unrecognized directory");
+                Ok(())
+            },
+            inspect: |_, _| Ok(()),
+            verify: |entry| Ok(entry.verify()?),
+        };
+        let attempt = |path: &Path| {
+            assert!(!path.exists());
+            fs::create_dir(path)?;
+            fs::write(path.join("data.img"), [2; 4096])?;
+            let mut m = manifest(model);
+            let mut image = data_image();
+            image.sha256 = file_sha256(&path.join("data.img"))?;
+            m.images.push(image);
+            Ok(backup_catalog::publish(path, m)?)
+        };
+
+        // A failure even after the first image was fully written leaves
+        // no data for the next operation to mistake for current content.
+        assert!(
+            format
+                .ensure(parent, SERIAL, |work| {
+                    fs::create_dir(work)?;
+                    fs::write(work.join("data.img"), [1; 4096])?;
+                    assert!(!dir.exists());
+                    anyhow::bail!("disconnected")
+                })
+                .is_err()
+        );
+        assert_eq!(fs::read_dir(parent).unwrap().count(), 0);
+        let saved = format.ensure(parent, SERIAL, attempt).unwrap();
+        assert_eq!(fs::read(dir.join("data.img")).unwrap(), [2; 4096]);
+        assert_eq!(saved.dir, dir);
+        let never = |_: &Path| panic!("must not replace a published backup");
+        assert_eq!(
+            format.ensure(parent, SERIAL, never).unwrap().manifest,
+            saved.manifest
+        );
+        fs::write(dir.join("data.img"), [3; 4096]).unwrap();
+        assert!(format.ensure(parent, SERIAL, never).is_err());
+        assert_eq!(fs::read(dir.join("data.img")).unwrap(), [3; 4096]);
+        for kind in ["partial", "short", "empty", "no images"] {
+            let mut bad = saved.manifest.clone();
+            match kind {
+                "partial" => bad.status = Status::LegacyPartial,
+                "short" => bad.images[0].complete = false,
+                "empty" => bad.images[0].size = 0,
+                _ => bad.images.clear(),
+            }
+            let json = serde_json::to_vec(&bad).unwrap();
+            let path = dir.join(backup_catalog::MANIFEST);
+            let before = fs::read(&path).unwrap();
+            assert!(backup_catalog::publish(&dir, bad).is_err());
+            assert_eq!(fs::read(&path).unwrap(), before);
+            // Simulate a published v2 file written by an older version.
+            fs::write(&path, &json).unwrap();
+            assert!(matches!(
+                format.state(parent, SERIAL),
+                BackupState::Invalid { .. }
+            ));
+            assert!(format.verified_existing(parent, SERIAL).is_err());
+            assert!(format.ensure(parent, SERIAL, never).is_err());
+            assert_eq!(fs::read(path).unwrap(), json);
+        }
+        fs::write(dir.join(backup_catalog::MANIFEST), b"{").unwrap();
+        assert!(format.ensure(parent, SERIAL, never).is_err());
+        assert!(matches!(
+            format.state(parent, SERIAL),
+            BackupState::Invalid { .. }
+        ));
+
+        // A recognized legacy attempt is kept aside, never used for input.
+        let root = tempdir().unwrap();
+        let parent = root.path();
+        let dir = parent.join(SERIAL);
+        fs::create_dir(&dir).unwrap();
+        assert!(format.ensure(parent, SERIAL, never).is_err());
+        fs::write(dir.join("unfinished"), b"old").unwrap();
+        assert!(matches!(
+            format.state(parent, SERIAL),
+            BackupState::Incomplete
+        ));
+        assert!(format.existing(parent, SERIAL).is_err());
+        assert_eq!(format.ensure(parent, SERIAL, attempt).unwrap().dir, dir);
+        assert!(!dir.join("unfinished").exists());
+        assert!(
+            fs::read_dir(parent)
+                .unwrap()
+                .any(|e| { e.unwrap().path().join(SERIAL).join("unfinished").is_file() })
+        );
+    }
 }

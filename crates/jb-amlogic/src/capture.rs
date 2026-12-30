@@ -5,7 +5,8 @@
 //! an identify-keepalive between chunks (measured 2026-10-31: 160 MiB
 //! in one session, 20 × 8 MiB).
 //!
-//! Each [`capture_pass`] captures as much as one session allows and
+//! Each [`start_capture`] creates a fresh directory for one operation.
+//! Each [`capture_pass`] captures as much as one USB session allows and
 //! saves a checkpoint to disk (the manifest + `.partial` files are
 //! the state); a session death returns [`Pass::Interrupted`], and the
 //! caller asks for the board to be reconnected and continues from the
@@ -38,9 +39,13 @@
 
 use amlogic::bbt::{self, BadBlockTable};
 use amlogic::{AmlogicSession, Transport, fdt, nand};
-use anyhow::{Context, bail, ensure};
+use anyhow::{Context, ensure};
+use jb_core::backup::Format;
+use jb_core::backup_catalog::{self as catalog, BackupEntry};
 use jb_core::backup_store::{CaptureDirectory, file_sha256, image_name, safe_capture_name};
+use jb_core::model::Model;
 use jb_core::progress::{Progress, ProgressFn};
+#[cfg(test)]
 use jb_core::scenario::BackupState;
 use serde::{Deserialize, Serialize};
 use std::io::Write;
@@ -71,15 +76,15 @@ pub fn image_file(partition: &str) -> String {
 /// offsets and sizes are page-multiples, so the division is exact).
 /// Like rockchip's, this is the device truth (the DTB layout), not
 /// the captured logical sizes — those live in the manifest.
-fn layout_tsv(layout: &Layout) -> String {
+fn layout_tsv(layout: &[PartitionRecord]) -> String {
     let mut out = String::new();
-    for (i, (name, off, size)) in layout.partitions.iter().enumerate() {
+    for (i, part) in layout.iter().enumerate() {
         out.push_str(&format!(
             "{}\t{}\t{}\t{}\n",
             i + 1,
-            name,
-            off / 512,
-            size / 512
+            part.name,
+            part.off / 512,
+            part.physical_size / 512
         ));
     }
     out
@@ -102,27 +107,22 @@ const SCHEMA: u32 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Status {
+enum Status {
     Running,
+    // An old, unsealed short capture can only be set aside and retaken.
+    #[serde(alias = "warnings")]
     Failed,
     Complete,
-    Warnings,
 }
 
 /// The outcome of one window pass.
 #[derive(Debug)]
 pub enum Pass {
     /// Everything captured, the manifest finalized and verified.
-    Done(BackupReport),
+    Done(BackupEntry),
     /// The session died (the window ended); the checkpoint is saved —
     /// reconnect the board and call [`capture_pass`] again.
     Interrupted(String),
-}
-
-#[derive(Debug)]
-pub struct BackupReport {
-    pub path: PathBuf,
-    pub status: Status,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -164,13 +164,6 @@ struct Manifest {
     status: Status,
     files: Vec<FileRecord>,
     error: Option<String>,
-}
-
-#[derive(Debug, Clone)]
-struct Layout {
-    partitions: Vec<(String, u32, u32)>,
-    reserved: Vec<(String, u32, u32)>,
-    nand_size: u32,
 }
 
 /// Derive the partition map from the device DTB: fip_size +
@@ -329,35 +322,15 @@ pub(crate) fn checked_stock_layout(
     Ok(maps.remove(0))
 }
 
-impl Layout {
-    fn to_records(&self) -> Vec<PartitionRecord> {
-        self.partitions
-            .iter()
-            .map(|(name, off, size)| PartitionRecord {
-                name: name.clone(),
-                off: *off,
-                physical_size: *size,
-            })
-            .collect()
-    }
-
-    fn from_records(
-        partitions: &[PartitionRecord],
-        reserved: &[PartitionRecord],
-        nand_size: u32,
-    ) -> Layout {
-        Layout {
-            partitions: partitions
-                .iter()
-                .map(|r| (r.name.clone(), r.off, r.physical_size))
-                .collect(),
-            reserved: reserved
-                .iter()
-                .map(|r| (r.name.clone(), r.off, r.physical_size))
-                .collect(),
-            nand_size,
-        }
-    }
+fn partition_records(parts: &[bbt::ResolvedPartition]) -> Vec<PartitionRecord> {
+    parts
+        .iter()
+        .map(|p| PartitionRecord {
+            name: p.name.clone(),
+            off: p.off,
+            physical_size: p.physical_size,
+        })
+        .collect()
 }
 
 /// The device within one session. All methods are short; transport
@@ -458,48 +431,64 @@ fn fresh_manifest() -> Manifest {
     }
 }
 
-/// The result of opening a capture directory.
-#[derive(Debug)]
-pub enum OpenedCapture {
-    /// The capture is not finished — run [`capture_pass`] on this
-    /// directory (new, or resumable from the checkpoint of previous
-    /// runs).
-    Run(PathBuf),
-    /// A full verified capture is already in the directory — nothing
-    /// left to capture.
-    Done(BackupReport),
-}
+pub(crate) const FORMAT: Format = Format {
+    model: Model::CapsulaMiniAmlogic,
+    check_incomplete,
+    inspect,
+    verify: verify_catalog_entry,
+};
 
-fn peek_manifest(dir: &Path) -> Option<Manifest> {
-    serde_json::from_slice(&std::fs::read(dir.join("manifest.json")).ok()?).ok()
-}
-
-/// Read the checkpoint status without creating or verifying a capture.
-pub fn peek_status(parent: &Path, serial: &str) -> Option<(PathBuf, Status)> {
-    let dir = parent.join(serial);
-    let status = peek_manifest(&dir)?.status;
-    Some((dir, status))
-}
-
-/// A checkpoint alone cannot be restored. Check the published inventory
-/// here and leave expensive checksum verification to the operation itself.
-pub(crate) fn peek_backup_state(parent: &Path, serial: &str) -> BackupState {
-    let dir = parent.join(serial);
-    let Some(m) = peek_manifest(&dir) else {
-        return BackupState::None;
-    };
-    if matches!(m.status, Status::Running | Status::Failed) {
-        return BackupState::Incomplete {
-            resumable: m.status == Status::Running,
-        };
+/// Cheap metadata and ownership checks, shared by previews and opening.
+/// An unfinished directory must already identify this speaker on disk.
+fn manifest_for(dir: &Path, serial: &str) -> anyhow::Result<Manifest> {
+    let legacy = std::iter::once("nand-full.raw.bin".to_owned()).chain(
+        amlogic::PARTITIONS
+            .iter()
+            .map(|(name, _, _)| format!("{name}.bin")),
+    );
+    for file in legacy {
+        ensure!(
+            !dir.join(&file).try_exists()? && !dir.join(format!("{file}.partial")).try_exists()?,
+            "захват старого формата (v1), переместите каталог, чтобы снять новый бэкап"
+        );
     }
-    let Some(entry) = jb_core::backup_catalog::read(&dir) else {
-        return BackupState::None;
-    };
-    if check_catalog(&m, &entry).is_err() {
-        return BackupState::None;
-    }
-    BackupState::from(entry)
+    let m = load_manifest(dir)?;
+    let env = dir.join("env-export.bin");
+    let meta =
+        std::fs::symlink_metadata(&env).context("нет env-export.bin для проверки колонки")?;
+    ensure!(
+        meta.is_file() && meta.len() == amlogic::ENV_SIZE as u64,
+        "некорректный файл env-export.bin"
+    );
+    let raw = std::fs::read(env)?;
+    let stored = serial_number(&raw)?;
+    ensure!(
+        dir.file_name().and_then(|n| n.to_str()) == Some(serial) && stored == serial,
+        "каталог {} принадлежит колонке {stored}, а на шине {serial}",
+        dir.display()
+    );
+    ensure!(
+        ["env-export.bin", "env.txt"]
+            .iter()
+            .all(|name| m.files.iter().any(|f| f.name == *name)),
+        "в манифесте нет окружения колонки"
+    );
+    let text = std::fs::symlink_metadata(dir.join("env.txt")).context("нет env.txt")?;
+    ensure!(
+        text.is_file() && text.len() == environment_text(&raw)?.len() as u64,
+        "некорректный файл env.txt"
+    );
+    Ok(m)
+}
+
+/// Recognize a pre-staging directory before the core sets it aside.
+fn check_incomplete(dir: &Path, serial: &str) -> anyhow::Result<()> {
+    manifest_for(dir, serial).map(drop)
+}
+
+fn inspect(entry: &BackupEntry, serial: &str) -> anyhow::Result<()> {
+    let m = manifest_for(&entry.dir, serial)?;
+    check_catalog(&m, entry)
 }
 
 /// The v2 role of a non-partition capture file.
@@ -534,40 +523,37 @@ fn partition_of_image(file: &str) -> Option<&'static str> {
 /// layout, BBT and checksums), even when a `backup.json` already
 /// exists — a tampered or legacy bad-block capture must not be
 /// republished blindly.
-pub fn publish_v2(path: &Path) -> anyhow::Result<Option<jb_core::backup_catalog::BackupEntry>> {
-    publish_v2_after_verify(path, &load_verified_manifest(path)?)
+pub fn publish_v2(path: &Path) -> anyhow::Result<BackupEntry> {
+    let serial = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .context("нет имени каталога захвата")?;
+    let m = manifest_for(path, serial)?;
+    validate(path, &m)?;
+    publish_v2_after_verify(path, &m)
 }
 
-/// Publish v2 after the caller already verified the manifest (the
-/// capture finalize path and `open_or_start`). An existing `backup.json`
-/// is only returned because the manifest was verified by this caller.
-fn publish_v2_after_verify(
-    path: &Path,
-    m: &Manifest,
-) -> anyhow::Result<Option<jb_core::backup_catalog::BackupEntry>> {
-    use jb_core::backup_catalog as catalog;
-    if path.join(catalog::MANIFEST).is_file() {
-        let entry = catalog::read(path).context("backup.json не читается")?;
+/// Keep the same inventory that passed verification, including when a
+/// previous run completed the device-specific manifest but not publication.
+fn publish_v2_after_verify(path: &Path, m: &Manifest) -> anyhow::Result<BackupEntry> {
+    let serial = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .context("нет имени каталога захвата")?;
+    if let Some(entry) = catalog::published(path, FORMAT.model, serial)? {
         check_catalog(m, &entry)?;
-        return Ok(Some(entry));
+        return Ok(entry);
     }
-    anyhow::ensure!(
-        matches!(m.status, Status::Complete | Status::Warnings),
-        "v2 публикуется только для завершённого захвата (сейчас {:?})",
-        m.status
-    );
     let mut images = Vec::new();
     let mut extras = Vec::new();
     for f in &m.files {
-        let partition = partition_of_image(f.name.trim_end_matches(".partial"));
-        match partition {
+        match partition_of_image(&f.name) {
             Some(p) => images.push(catalog::ImageEntry {
                 partition: p.to_string(),
                 file: f.name.clone(),
                 sha256: f.sha256.clone(),
                 size: f.actual,
-                // an under-read partition (bad blocks) is noted
-                complete: f.actual == f.expected,
+                complete: true,
             }),
             _ => extras.push(catalog::FileEntry {
                 file: f.name.clone(),
@@ -577,191 +563,34 @@ fn publish_v2_after_verify(
             }),
         }
     }
-    let shortened: Vec<String> = images
-        .iter()
-        .filter(|i| !i.complete)
-        .map(|i| i.partition.clone())
-        .collect();
-    let (status, notes) = if m.status == Status::Complete {
-        (catalog::Status::Complete, vec![])
-    } else {
-        (
-            catalog::Status::Partial,
-            vec![format!(
-                "захват с укороченными разделами (бед-блоки): {}",
-                shortened.join(", ")
-            )],
-        )
-    };
     let manifest = catalog::BackupManifest {
         format: catalog::FORMAT,
-        model: jb_core::model::Model::CapsulaMiniAmlogic,
-        serial: path
-            .file_name()
-            .map(|k| k.to_string_lossy().into_owned())
-            .unwrap_or_default(),
+        model: FORMAT.model,
+        serial: serial.to_string(),
         created_utc: jb_core::format::utc_now_iso(),
         tool_version: env!("CARGO_PKG_VERSION").to_string(),
-        status,
-        notes,
+        status: catalog::Status::Complete,
+        notes: vec![],
         images,
         extras,
     };
-    Ok(Some(catalog::publish(path, manifest)?))
+    Ok(catalog::publish(path, manifest)?)
 }
 
-fn start_capture(parent: &Path, serial: &str, env_raw: &[u8]) -> anyhow::Result<OpenedCapture> {
-    let dir = CaptureDirectory::create_with_name(parent, serial)?;
-    let mut m = fresh_manifest();
-    let text = environment_text(env_raw)?;
-    bytes(&dir, &mut m, "env-export.bin", env_raw)?;
-    bytes(&dir, &mut m, "env.txt", text.as_bytes())?;
-    save_manifest(&dir, &m)?;
-    Ok(OpenedCapture::Run(dir.path().into()))
-}
-
-/// Open (or create) the backup directory by serial — the per-model
-/// v2 layout is the caller's business (`backup/capsula-mini-amlogic/<serial>/`).
-/// The environment is read from the device exactly once per run (the
-/// caller passes it here) and is written into the directory right
-/// away, so `drive()` skips that step. Behavior with an existing
-/// directory:
-/// - a full and verified capture — [`OpenedCapture::Done`];
-/// - unfinished (`Running`) — continues from the checkpoint; the
-///   environment in the directory is checked against the serial of
-///   the freshly read one (someone else's directory is refused —
-///   continuing someone else's capture is not allowed);
-/// - an old-format capture (plain `<partition>.bin` names, the raw
-///   NAND dump) — refused: no migration, the backup is re-taken;
-/// - `Failed` — preserve this device's unpublished attempt separately
-///   and start fresh. Never resume it or move a published backup.
-pub fn open_or_start(parent: &Path, env_raw: &[u8]) -> anyhow::Result<OpenedCapture> {
+/// Start one capture in the temporary parent supplied by the core.
+/// Only USB windows within this operation share the returned directory.
+pub fn start_capture(parent: &Path, env_raw: &[u8]) -> anyhow::Result<PathBuf> {
     let serial = serial_number(env_raw)?;
-    let dir_path = parent.join(&serial);
-    if !dir_path.exists() {
-        return start_capture(parent, &serial, env_raw);
-    }
-    // a pre-v2 capture (files named <partition>.bin / the raw NAND
-    // dump): not migrated — the backup is simpler to re-take
-    let legacy_names: Vec<String> = ["nand-full.raw.bin".to_string()]
-        .into_iter()
-        .chain(
-            amlogic::PARTITIONS
-                .iter()
-                .map(|(n, _, _)| format!("{n}.bin")),
-        )
-        .collect();
-    let legacy_marker = legacy_names
-        .iter()
-        .any(|n| dir_path.join(n).is_file() || dir_path.join(format!("{n}.partial")).is_file());
-    ensure!(
-        !legacy_marker,
-        "каталог {} — захват старого формата (v1); миграции нет, \
-         переместите каталог, чтобы снять новый бэкап",
-        dir_path.display()
-    );
-    // the directory already exists — parse its state
-    let mp = dir_path.join("manifest.json");
-    ensure!(
-        mp.is_file(),
-        "каталог {} есть, но манифеста в нём нет — разберитесь вручную",
-        dir_path.display()
-    );
-    let m: Manifest = serde_json::from_slice(&std::fs::read(&mp)?)
-        .with_context(|| format!("манифест в {} не читается", dir_path.display()))?;
-    ensure!(
-        matches!(m.schema, 2 | SCHEMA) && m.profile == PROFILE,
-        "каталог {} чужой схемы ({} schema {}) — разберитесь вручную",
-        dir_path.display(),
-        m.profile,
-        m.schema
-    );
-    if matches!(m.status, Status::Failed | Status::Running) {
-        ensure!(
-            !dir_path
-                .join(jb_core::backup_catalog::MANIFEST)
-                .try_exists()?,
-            "в каталоге {} есть backup.json, но захват не завершён. Проверьте файлы вручную",
-            dir_path.display()
-        );
-    }
-    match m.status {
-        Status::Complete | Status::Warnings | Status::Failed => {
-            let dir_serial = dir_path
-                .file_name()
-                .and_then(|k| k.to_str())
-                .unwrap_or_default();
-            let stored_raw = std::fs::read(dir_path.join("env-export.bin")).with_context(|| {
-                format!(
-                    "в каталоге {} нет env-export.bin — проверить колонку нельзя",
-                    dir_path.display()
-                )
-            })?;
-            let stored_serial = serial_number(&stored_raw)
-                .context("серийный номер в сохранённом env-export.bin")?;
-            ensure!(
-                dir_serial == serial && stored_serial == serial,
-                "каталог {} принадлежит колонке {stored_serial}, а на шине {serial} — \
-                 использовать чужой захват нельзя",
-                dir_path.display()
-            );
-            if m.status == Status::Failed {
-                ensure!(
-                    m.schema == SCHEMA,
-                    "сохраните каталог старого захвата отдельно"
-                );
-                let failed = CaptureDirectory::open(&dir_path)?;
-                let archive = CaptureDirectory::create(parent, "failed")?;
-                let saved = archive.path().join(&serial);
-                std::fs::rename(failed.path(), &saved)
-                    .context("не удалось сохранить файлы неудачной попытки")?;
-                log::info!("файлы неудачной попытки сохранены в {}", saved.display());
-                return start_capture(parent, &serial, env_raw);
-            }
-            let report = verify(&dir_path)?;
-            // a capture finished by an older build has no v2 manifest
-            // yet — publish it from the verified manifest (instant)
-            publish_v2_after_verify(&dir_path, &m)
-                .context("проверка или публикация backup.json")?;
-            Ok(OpenedCapture::Done(report))
-        }
-        Status::Running => {
-            ensure!(
-                m.schema == SCHEMA,
-                "незавершённый захват в {} старого формата (schema {}): \
-                 продолжить его нельзя, сохраните каталог отдельно и снимите новый бэкап",
-                dir_path.display(),
-                m.schema
-            );
-            // someone else's directory is not continued: the serial
-            // of the stored environment is checked against the one
-            // just read
-            match std::fs::read(dir_path.join("env-export.bin")) {
-                Ok(raw) => {
-                    let recorded = serial_number(&raw)?;
-                    ensure!(
-                        recorded == serial,
-                        "каталог {} принадлежит колонке {}, а на шине {serial} — \
-                         продолжать чужой захват нельзя",
-                        dir_path.display(),
-                        recorded
-                    );
-                }
-                // an old unfinished capture without an environment —
-                // append the fresh one (the serial already matched
-                // via the directory name)
-                Err(_) => {
-                    let dir = CaptureDirectory::open(&dir_path)?;
-                    let mut m = m;
-                    let text = environment_text(env_raw)?.to_string();
-                    bytes(&dir, &mut m, "env-export.bin", env_raw)?;
-                    bytes(&dir, &mut m, "env.txt", text.as_bytes())?;
-                    save_manifest(&dir, &m)?;
-                }
-            }
-            Ok(OpenedCapture::Run(dir_path))
-        }
-    }
+    let dir = CaptureDirectory::create_with_name(parent, &serial)?;
+    let mut m = fresh_manifest();
+    bytes(&dir, &mut m, "env-export.bin", env_raw)?;
+    bytes(
+        &dir,
+        &mut m,
+        "env.txt",
+        environment_text(env_raw)?.as_bytes(),
+    )?;
+    Ok(dir.path().to_owned())
 }
 
 /// One window pass: continue the capture from the checkpoint in
@@ -782,23 +611,15 @@ fn run_pass(
     progress: ProgressFn,
 ) -> anyhow::Result<Pass> {
     let dir = CaptureDirectory::open(dir_path)?;
-    let mut m: Manifest = serde_json::from_slice(&std::fs::read(dir_path.join("manifest.json"))?)
-        .context("манифест захвата не читается")?;
-    ensure!(
-        m.schema == SCHEMA && m.profile == PROFILE,
-        "неподдерживаемая схема захвата"
-    );
+    let mut m = load_manifest(dir_path)?;
+    ensure!(m.schema == SCHEMA, "неподдерживаемая схема захвата");
     ensure!(
         m.status == Status::Running,
         "захват уже завершён, продолжать нечего"
     );
     match drive(session, &dir, &mut m, progress) {
         Ok(()) => {
-            m.status = if m.files.iter().any(|f| f.actual != f.expected) {
-                Status::Warnings
-            } else {
-                Status::Complete
-            };
+            m.status = Status::Complete;
             validate(dir.path(), &m)?;
             let sums = m
                 .files
@@ -808,11 +629,9 @@ fn run_pass(
             dir.write_file("SHA256SUMS.txt", sums.as_bytes())?;
             save_manifest(&dir, &m)?;
             // the unified v2 publication — the last step of a capture
-            publish_v2_after_verify(dir.path(), &m).context("публикация backup.json")?;
-            Ok(Pass::Done(BackupReport {
-                path: dir.path().into(),
-                status: m.status,
-            }))
+            let entry =
+                publish_v2_after_verify(dir.path(), &m).context("публикация backup.json")?;
+            Ok(Pass::Done(entry))
         }
         Err(DriveError::Window(reason)) => {
             save_manifest(&dir, &m)?;
@@ -1102,15 +921,17 @@ fn capture_item(
             &mut f,
             &|n| on_progress(n),
         );
-        // the received prefix is synced even on a USB error
-        let synced = f.sync_all();
-        match (got, synced) {
-            (Ok(_), Ok(())) => Ok(()),
-            (Ok(_), Err(e)) | (_, Err(e)) => Err(DriveError::Fatal(e.into())),
-            (Err(dev_err), Ok(())) => Err(DriveError::device(
-                dev_err.context(format!("{label}: чтение прервано")),
-            )),
+        // A transport failure may leave a resumable prefix. A successful
+        // transfer must account for the entire requested logical range.
+        f.sync_all().map_err(DriveError::fatal)?;
+        let n =
+            got.map_err(|e| DriveError::device(e.context(format!("{label}: чтение прервано"))))?;
+        if n != logical_len as usize || f.metadata().map_err(DriveError::fatal)?.len() != expected {
+            return Err(DriveError::fatal(anyhow::anyhow!(
+                "{label}: неполное чтение раздела, получено {n} из {logical_len} байт"
+            )));
         }
+        Ok(())
     })();
     match read {
         Ok(()) => {}
@@ -1121,18 +942,9 @@ fn capture_item(
         }
         Err(e) => return Err(e),
     }
-    // checkpoint based on what is on disk: after success and after a
-    // window death alike
-    let on_disk = partial_len(dir, &partial);
     record(dir, m, base, expected, physical).map_err(DriveError::Fatal)?;
-    if on_disk < expected {
-        Err(DriveError::Window(format!(
-            "{label}: снято {on_disk:#x} из {expected:#x} — сессия умерла"
-        )))
-    } else {
-        progress(Progress::TransferDone { name: label.into() });
-        Ok(())
-    }
+    progress(Progress::TransferDone { name: label.into() });
+    Ok(())
 }
 
 fn reserved_records() -> Vec<PartitionRecord> {
@@ -1225,7 +1037,7 @@ fn drive(
         let saved = std::fs::read(&bbt_path).map_err(DriveError::fatal)?;
         if saved != bbt_raw {
             return Err(DriveError::fatal(anyhow::anyhow!(
-                "BBT изменился между проходами захвата — сохраните каталог отдельно и снимите новый бэкап"
+                "BBT изменился между проходами захвата"
             )));
         }
         if find_record(m, "reserved-bbt.bin").is_none() {
@@ -1265,50 +1077,26 @@ fn drive(
     };
     let resolved = checked_layout(&blob, &bbt, |name, bound| dev.partition_size(name, bound))
         .map_err(DriveError::device)?;
-    let layout = Layout {
-        partitions: resolved
-            .iter()
-            .map(|p| (p.name.clone(), p.off, p.physical_size))
-            .collect(),
-        reserved: nand::RESERVED
-            .iter()
-            .map(|(n, o, s)| (n.to_string(), *o, *s))
-            .collect(),
-        nand_size: nand::NAND_SIZE,
-    };
-    let records = layout.to_records();
-    let reserved = reserved_records();
+    let records = partition_records(&resolved);
     if m.layout.is_empty() {
-        bytes(
-            dir,
-            m,
-            "partition_table.tsv",
-            layout_tsv(&layout).as_bytes(),
-        )
-        .map_err(DriveError::Fatal)?;
         m.layout = records;
-        m.nand_size = layout.nand_size;
-        m.reserved = reserved;
+        m.reserved = reserved_records();
         save_manifest(dir, m).map_err(DriveError::Fatal)?;
         progress(Progress::Step(format!(
             "таблица разделов: {} разделов (физические смещения по BBT)",
-            layout.partitions.len()
+            m.layout.len()
         )));
-    } else {
-        if m.nand_size != layout.nand_size || m.layout != records || m.reserved != reserved {
-            return Err(DriveError::fatal(anyhow::anyhow!(
-                "разметка/BBT изменились между проходами захвата — сохраните каталог отдельно и снимите новый бэкап"
-            )));
-        }
-        if find_record(m, "partition_table.tsv").is_none() {
-            bytes(
-                dir,
-                m,
-                "partition_table.tsv",
-                layout_tsv(&layout).as_bytes(),
-            )
-            .map_err(DriveError::Fatal)?;
-        }
+    } else if m.nand_size != nand::NAND_SIZE
+        || m.layout != records
+        || m.reserved != reserved_records()
+    {
+        return Err(DriveError::fatal(anyhow::anyhow!(
+            "разметка/BBT изменились между проходами захвата"
+        )));
+    }
+    if find_record(m, "partition_table.tsv").is_none() {
+        let tsv = layout_tsv(&m.layout);
+        bytes(dir, m, "partition_table.tsv", tsv.as_bytes()).map_err(DriveError::Fatal)?;
     }
 
     // 3. The complete map has passed store size checks.
@@ -1350,7 +1138,7 @@ fn drive(
 
     // 4. Device-unique reserved areas have fixed physical boundaries.
     //    Capture their good pages only. The BBT was already saved above.
-    for (name, off, size) in &layout.reserved {
+    for &(name, off, size) in nand::RESERVED {
         if name == "bbt" {
             continue;
         }
@@ -1364,11 +1152,11 @@ fn drive(
             Item {
                 base: &base,
                 label: &base,
-                expected: u64::from(bbt.good_bytes_in(*off, *size).map_err(DriveError::fatal)?),
-                off: *off,
+                expected: u64::from(bbt.good_bytes_in(off, size).map_err(DriveError::fatal)?),
+                off,
                 physical: None,
                 bbt: &bbt,
-                phys_len: *size,
+                phys_len: size,
             },
         )?;
     }
@@ -1384,18 +1172,40 @@ fn drive(
     Ok(())
 }
 
-fn load_verified_manifest(path: &Path) -> anyhow::Result<Manifest> {
+fn load_manifest(path: &Path) -> anyhow::Result<Manifest> {
     ensure!(
         std::fs::symlink_metadata(path)?.file_type().is_dir(),
         "захват — не каталог"
     );
     let mp = path.join("manifest.json");
-    let meta = std::fs::symlink_metadata(&mp)?;
+    let meta = std::fs::symlink_metadata(&mp).context("нет манифеста захвата manifest.json")?;
     ensure!(
         meta.file_type().is_file() && meta.len() <= 1024 * 1024,
         "некорректный файл манифеста"
     );
-    let m: Manifest = serde_json::from_slice(&std::fs::read(mp)?)?;
+    let m: Manifest =
+        serde_json::from_slice(&std::fs::read(mp)?).context("манифест захвата не читается")?;
+    ensure!(
+        matches!(m.schema, 2 | SCHEMA)
+            && m.profile == PROFILE
+            && m.nand_size > 0
+            && m.page_size == nand::PAGE_SIZE
+            && m.oob_size == nand::OOB_SIZE
+            && m.device_read_passes == 1,
+        "неподдерживаемая геометрия/схема захвата"
+    );
+    ensure!(
+        m.status == Status::Failed || m.error.is_none(),
+        "статус захвата не соответствует ошибке"
+    );
+    if m.status == Status::Complete {
+        ensure!(!m.layout.is_empty(), "в захвате нет разметки");
+    }
+    Ok(m)
+}
+
+fn load_verified_manifest(path: &Path) -> anyhow::Result<Manifest> {
+    let m = load_manifest(path)?;
     validate(path, &m)?;
     Ok(m)
 }
@@ -1403,32 +1213,32 @@ fn load_verified_manifest(path: &Path) -> anyhow::Result<Manifest> {
 /// Verify the recorded inventory, geometry, sizes and checksums on
 /// disk — without touching USB. The layout from the manifest is
 /// re-checked against the stored device.dtb.
-pub fn verify(path: &Path) -> anyhow::Result<BackupReport> {
-    let m = load_verified_manifest(path)?;
-    Ok(BackupReport {
-        path: path.into(),
-        status: m.status,
-    })
+pub fn verify(path: &Path) -> anyhow::Result<()> {
+    load_verified_manifest(path).map(drop)
 }
 
 /// A checksum over a subset of files does not establish a complete backup.
 /// Bind every catalog record to the inventory verified against DTB and BBT.
-fn check_catalog(m: &Manifest, entry: &jb_core::backup_catalog::BackupEntry) -> anyhow::Result<()> {
-    use jb_core::backup_catalog as catalog;
+fn check_catalog(m: &Manifest, entry: &BackupEntry) -> anyhow::Result<()> {
     let c = &entry.manifest;
+    c.ensure_complete()?;
     ensure!(
-        c.model == jb_core::model::Model::CapsulaMiniAmlogic
+        m.status == Status::Complete
+            && c.model == FORMAT.model
             && entry.dir.file_name().and_then(|n| n.to_str()) == Some(&c.serial)
-            && (c.status == catalog::Status::Complete) == (m.status == Status::Complete)
             && c.images.len() + c.extras.len() == m.files.len(),
         "backup.json не соответствует манифесту захвата"
     );
     for f in &m.files {
-        let matches = if let Some(name) = partition_of_image(f.name.trim_end_matches(".partial")) {
+        ensure!(
+            f.actual == f.expected && !f.name.ends_with(".partial"),
+            "незавершённый файл захвата {}",
+            f.name
+        );
+        let matches = if let Some(name) = partition_of_image(&f.name) {
             c.images.iter().any(|img| {
                 img.partition == name
                     && img.file == f.name
-                    && img.complete == (f.expected == f.actual)
                     && img.size == f.actual
                     && img.sha256 == f.sha256
             })
@@ -1451,259 +1261,119 @@ fn check_catalog(m: &Manifest, entry: &jb_core::backup_catalog::BackupEntry) -> 
 
 /// Run the same inventory, geometry and identity checks as a restore,
 /// without accessing a USB device.
-pub fn verify_catalog_entry(entry: &jb_core::backup_catalog::BackupEntry) -> anyhow::Result<()> {
-    verify_restore(entry, &entry.manifest.serial).map(|_| ())
-}
-
-pub(crate) fn verify_restore(
-    entry: &jb_core::backup_catalog::BackupEntry,
-    serial: &str,
-) -> anyhow::Result<BadBlockTable> {
+pub fn verify_catalog_entry(entry: &BackupEntry) -> anyhow::Result<()> {
     let path = &entry.dir;
     let m = load_verified_manifest(path)?;
     check_catalog(&m, entry)?;
     ensure!(
-        entry.manifest.serial == serial
-            && serial_number(&std::fs::read(path.join("env-export.bin"))?)? == serial,
+        serial_number(&std::fs::read(path.join("env-export.bin"))?)? == entry.manifest.serial,
         "захват принадлежит другой колонке"
     );
-    Ok(BadBlockTable::parse_rsv(&std::fs::read(
-        path.join("reserved-bbt.bin"),
-    )?)?)
+    Ok(())
+}
+
+/// Reopen only the map evidence against the confirmed inventory.
+pub(crate) fn saved_layout(
+    entry: &BackupEntry,
+) -> anyhow::Result<(BadBlockTable, Vec<bbt::ResolvedPartition>)> {
+    let m = load_manifest(&entry.dir)?;
+    check_catalog(&m, entry)?;
+    recorded_layout(&entry.dir, &m)
+}
+
+fn recorded_layout(
+    path: &Path,
+    m: &Manifest,
+) -> anyhow::Result<(BadBlockTable, Vec<bbt::ResolvedPartition>)> {
+    let read = |name: &str, limit: u64| {
+        let rec = m
+            .files
+            .iter()
+            .find(|r| r.name == name)
+            .with_context(|| format!("в бэкапе нет {name}"))?;
+        ensure!(
+            rec.actual == rec.expected && rec.actual <= limit,
+            "неожиданный размер {name}"
+        );
+        jb_core::backup_store::read_verified(&path.join(name), rec.actual, &rec.sha256)
+    };
+    let blob = read("device.dtb", 0x10000)?;
+    let raw = read("reserved-bbt.bin", u64::from(bbt::BBT_RSV_LEN))?;
+    let bbt = BadBlockTable::parse_rsv(&raw).context("reserved-bbt.bin захвата не разбирается")?;
+    ensure!(
+        m.nand_size == nand::NAND_SIZE,
+        "размер NAND не совпадает с A113X"
+    );
+    ensure!(
+        m.reserved == reserved_records(),
+        "reserved-области не совпали с картой платформы"
+    );
+    // Schema 2 stored nominal offsets, so only a clean NAND has a
+    // trustworthy physical map. Its logical lengths are checked as usual.
+    ensure!(
+        m.schema != 2 || !bbt.has_any_bad_blocks(),
+        "захват старой схемы 2 несовместим: смещения не учитывают бед-блоки. Переместите каталог и снимите новый бэкап"
+    );
+    let resolved = checked_layout(&blob, &bbt, |name, _| {
+        let rec = find_record(m, &image_file(name)).context("нет раздела в манифесте")?;
+        Ok(usize::try_from(rec.expected)?)
+    })?;
+    ensure!(
+        partition_records(&resolved) == m.layout,
+        "разметка манифеста отличается от физической разметки по device.dtb и BBT"
+    );
+    Ok((bbt, resolved))
 }
 
 fn validate(path: &Path, m: &Manifest) -> anyhow::Result<()> {
     ensure!(
-        matches!(m.schema, 2 | SCHEMA)
-            && m.profile == PROFILE
-            && m.nand_size > 0
-            && m.page_size == nand::PAGE_SIZE
-            && m.oob_size == nand::OOB_SIZE
-            && m.device_read_passes == 1,
-        "неподдерживаемая геометрия/схема захвата"
-    );
-    ensure!(
-        matches!(m.status, Status::Complete | Status::Warnings) && m.error.is_none(),
+        m.status == Status::Complete && m.error.is_none(),
         "захват не завершился"
     );
-    ensure!(!m.layout.is_empty(), "в захвате нет разметки");
-    let dtb_path = path.join("device.dtb");
-    ensure!(dtb_path.is_file(), "в захвате нет device.dtb");
-    let blob = std::fs::read(&dtb_path)?;
-    let bbt_path = path.join("reserved-bbt.bin");
+    let (bbt, resolved) = recorded_layout(path, m)?;
 
-    let (layout, logical_by_name): (Layout, Option<std::collections::BTreeMap<String, u64>>) =
-        match m.schema {
-            SCHEMA => {
-                ensure!(
-                    m.nand_size == nand::NAND_SIZE,
-                    "размер NAND в схеме 3 не совпадает с A113X ({:#x})",
-                    m.nand_size
-                );
-                let raw_bbt = std::fs::read(&bbt_path)
-                    .with_context(|| "в захвате схемы 3 нет reserved-bbt.bin".to_string())?;
-                let bbt = BadBlockTable::parse_rsv(&raw_bbt)
-                    .context("reserved-bbt.bin захвата не разбирается")?;
-                let resolved = checked_layout(&blob, &bbt, |name, _| {
-                    let rec =
-                        find_record(m, &image_file(name)).context("нет раздела в манифесте")?;
-                    Ok(usize::try_from(rec.expected)?)
-                })?;
-                let layout = Layout {
-                    partitions: resolved
-                        .iter()
-                        .map(|p| (p.name.clone(), p.off, p.physical_size))
-                        .collect(),
-                    reserved: nand::RESERVED
-                        .iter()
-                        .map(|(n, o, s)| (n.to_string(), *o, *s))
-                        .collect(),
-                    nand_size: nand::NAND_SIZE,
-                };
-                ensure!(
-                    layout.to_records() == m.layout,
-                    "разметка манифеста отличается от физической разметки по device.dtb и BBT"
-                );
-                ensure!(
-                    m.reserved == reserved_records(),
-                    "reserved-области манифеста отличаются от карты платформы"
-                );
-                let logical = resolved
-                    .into_iter()
-                    .map(|p| (p.name, p.logical_size as u64))
-                    .collect();
-                (layout, Some(logical))
-            }
-            2 => {
-                ensure!(
-                    m.layout.len() >= 2,
-                    "в legacy-захвате схемы 2 нет bootloader/tpl"
-                );
-                ensure!(
-                    m.reserved == reserved_records(),
-                    "reserved-области не совпали с картой платформы"
-                );
-                let tpl_start = m.layout[1].off;
-                let derived = layout_from_dtb(&blob, tpl_start, m.nand_size)?;
-                ensure_platform(&derived)?;
-                let records: Vec<PartitionRecord> = derived
-                    .iter()
-                    .map(|(name, off, size)| PartitionRecord {
-                        name: name.clone(),
-                        off: *off,
-                        physical_size: *size,
-                    })
-                    .collect();
-                ensure!(
-                    records == m.layout,
-                    "разметка манифеста отличается от разметки в device.dtb"
-                );
-                let raw_bbt = std::fs::read(&bbt_path).ok();
-                let clean_bbt = raw_bbt
-                    .as_deref()
-                    .and_then(|raw| BadBlockTable::parse_rsv(raw).ok())
-                    .filter(|bbt| !bbt.has_any_bad_blocks());
-                if clean_bbt.is_none() {
-                    bail!(
-                        "захват старой схемы 2 несовместим: в reserved-bbt.bin есть \
-                         бед-блоки или BBT не читается — смещения разделов в нём не \
-                         сдвинуты с учётом бед-блоков (разделы могут перекрываться). \
-                         Переместите каталог {} и снимите новый бэкап",
-                        path.display()
-                    );
-                }
-                let layout = Layout::from_records(&m.layout, &m.reserved, m.nand_size);
-                (layout, None)
-            }
-            _ => unreachable!("schema checked above"),
-        };
-
-    struct ExpectedFile {
-        limit: u64,
-        can_short: bool,
-        exact: Option<u64>,
-        physical: Option<u64>,
-        env_text: bool,
-        tsv: bool,
-    }
-    let plain = |limit: u64, exact: Option<u64>| ExpectedFile {
-        limit,
-        can_short: false,
-        exact,
-        physical: None,
-        env_text: false,
-        tsv: false,
-    };
-    let mut expected = std::collections::BTreeMap::new();
-    expected.insert(
-        "env-export.bin".into(),
-        plain(amlogic::ENV_SIZE as u64, Some(amlogic::ENV_SIZE as u64)),
-    );
-    // The text export and the tsv are produced locally and are
-    // bounded by the binary environment / the layout.
-    expected.insert(
-        "env.txt".into(),
-        ExpectedFile {
-            limit: amlogic::ENV_SIZE as u64,
-            can_short: false,
-            exact: None,
-            physical: None,
-            env_text: true,
-            tsv: false,
-        },
-    );
-    expected.insert(
-        "partition_table.tsv".into(),
-        ExpectedFile {
-            limit: 64 * 1024,
-            can_short: false,
-            exact: None,
-            physical: None,
-            env_text: false,
-            tsv: true,
-        },
-    );
-    expected.insert(
-        "device.dtb".into(),
-        plain(blob.len() as u64, Some(blob.len() as u64)),
-    );
-    for (name, _, size) in &layout.partitions {
-        let physical = *size as u64;
-        let (limit, exact) = if let Some(logical) = &logical_by_name {
-            let logical = *logical
-                .get(name)
-                .with_context(|| format!("в разметке нет раздела {name}"))?;
-            (logical, Some(logical))
-        } else {
-            // Legacy schema 2 has no bad blocks (checked above), so the
-            // logical capacity equals the nominal physical size; the
-            // recorded expected size must match it exactly.
-            (physical, Some(physical))
-        };
+    // Only the two generated text files have variable length. Images must
+    // cover the entire logical partition, even where bad PEBs reduce it.
+    let plain = |n: u64| (n..=n, None);
+    let mut expected = std::collections::BTreeMap::from([
+        ("env-export.bin".to_owned(), plain(amlogic::ENV_SIZE as u64)),
+        (
+            "env.txt".to_owned(),
+            (1..=amlogic::ENV_SIZE as u64 - 1, None),
+        ),
+        ("partition_table.tsv".to_owned(), (1..=64 * 1024 - 1, None)),
+        ("device.dtb".to_owned(), (1..=0x10000, None)),
+    ]);
+    for part in resolved {
+        let logical = u64::from(part.logical_size);
         expected.insert(
-            image_file(name),
-            ExpectedFile {
-                limit,
-                can_short: true,
-                exact,
-                physical: Some(physical),
-                env_text: false,
-                tsv: false,
-            },
+            image_file(&part.name),
+            (logical..=logical, Some(u64::from(part.physical_size))),
         );
     }
-    let table = BadBlockTable::parse_rsv(&std::fs::read(&bbt_path)?)?;
-    for (name, off, size) in &layout.reserved {
-        let bytes = u64::from(table.good_bytes_in(*off, *size)?);
+    for &(name, off, size) in nand::RESERVED {
+        let bytes = u64::from(bbt.good_bytes_in(off, size)?);
         ensure!(
-            bytes != 0 && (name != "bbt" || bytes == u64::from(*size)),
+            bytes != 0 && (name != "bbt" || bytes == u64::from(size)),
             "нечитаемая reserved-область {name}"
         );
-        expected.insert(format!("reserved-{name}.bin"), plain(bytes, Some(bytes)));
+        expected.insert(format!("reserved-{name}.bin"), plain(bytes));
     }
 
-    let mut short = false;
     for file in &m.files {
-        safe_capture_name(&file.name)?;
-        let name = file.name.strip_suffix(".partial").unwrap_or(&file.name);
-        let exp = expected
+        let name = &file.name;
+        safe_capture_name(name)?;
+        let (sizes, physical) = expected
             .remove(name)
             .context("неожиданный/дублирующийся файл захвата")?;
-        if exp.env_text {
-            ensure!(
-                file.expected < amlogic::ENV_SIZE as u64,
-                "переполнен текст окружения"
-            );
-        } else if exp.tsv {
-            ensure!(file.expected < 64 * 1024, "переполнена таблица разделов");
-        } else if let Some(exact) = exp.exact {
-            ensure!(file.expected == exact, "неожиданный размер {name}");
-        }
-        if let Some(physical) = exp.physical {
-            ensure!(
-                exp.can_short && file.physical_size == Some(physical),
-                "некорректный физический размер {name}"
-            );
-            ensure!(
-                file.expected > 0 && file.expected <= exp.limit,
-                "некорректный логический размер {name}"
-            );
-        } else {
-            ensure!(
-                file.physical_size.is_none(),
-                "физический размер у не-раздела {name}"
-            );
-        }
-        let partial = file.actual < file.expected;
         ensure!(
-            file.actual <= file.expected && (!partial || exp.can_short),
-            "некорректный размер захвата {name}"
+            file.actual == file.expected && sizes.contains(&file.actual),
+            "неожиданный размер {name}"
         );
         ensure!(
-            file.name.ends_with(".partial") == partial,
-            "некорректный статус частичного файла"
+            file.physical_size == physical,
+            "некорректный физический размер {name}"
         );
-        short |= partial;
         let p = path.join(&file.name);
         let meta = std::fs::symlink_metadata(&p)?;
         ensure!(
@@ -1720,7 +1390,7 @@ fn validate(path: &Path, m: &Manifest) -> anyhow::Result<()> {
     ensure!(expected.is_empty(), "в захвате нет части файлов инвентаря");
     if m.schema == SCHEMA {
         ensure!(
-            std::fs::read(path.join("partition_table.tsv"))? == layout_tsv(&layout).as_bytes(),
+            std::fs::read(path.join("partition_table.tsv"))? == layout_tsv(&m.layout).as_bytes(),
             "partition_table.tsv отличается от проверенной разметки"
         );
     }
@@ -1729,10 +1399,6 @@ fn validate(path: &Path, m: &Manifest) -> anyhow::Result<()> {
     ensure!(
         std::fs::read(path.join("env.txt"))? == text.as_bytes(),
         "текст окружения отличается от сырого экспорта"
-    );
-    ensure!(
-        (m.status == Status::Warnings) == short,
-        "несогласованный статус завершения"
     );
     Ok(())
 }
@@ -1769,6 +1435,7 @@ mod tests {
         /// Maximum bytes returned by one read call (simulates a window
         /// ending in the middle of a read).
         chunk: usize,
+        short: bool,
         size_override: Option<(String, usize)>,
     }
     impl Fake {
@@ -1779,6 +1446,7 @@ mod tests {
                 fail: false,
                 environment: None,
                 chunk: usize::MAX,
+                short: false,
                 size_override: None,
             }
         }
@@ -1824,37 +1492,36 @@ mod tests {
             let n = (logical_len as usize).min(self.chunk);
             use std::io::Read;
             std::io::copy(&mut std::io::repeat(0).take(n as u64), out)?;
+            if n < logical_len as usize && !self.short {
+                return Err(amlogic::Error::DeviceNotFound.into());
+            }
             Ok(n)
         }
     }
 
     fn start(parent: &Path) -> PathBuf {
-        let OpenedCapture::Run(dir) = open_or_start(parent, &test_env(SERIAL)).unwrap() else {
-            panic!("new capture expected");
-        };
-        dir
+        start_capture(parent, &test_env(SERIAL)).unwrap()
     }
 
     #[test]
-    fn incomplete_capture_resumes_or_preserves_failed_attempt_before_retry() {
+    fn only_windows_of_the_same_capture_share_progress() {
         let parent = tempdir().unwrap();
-        let env = test_env(SERIAL);
         let dir = start(parent.path());
         let mut dev = Fake::mini();
         dev.chunk = 4096;
-        assert!(matches!(
-            run_pass(&mut dev, &dir, &|_| {}).unwrap(),
-            Pass::Interrupted(_)
-        ));
-        assert!(matches!(
-            peek_backup_state(parent.path(), SERIAL),
-            BackupState::Incomplete { resumable: true }
-        ));
-        let partial = format!("{}.partial", image_file("bootloader"));
-        assert!(
-            matches!(open_or_start(parent.path(), &env).unwrap(), OpenedCapture::Run(p) if p == dir)
-        );
-        assert_eq!(std::fs::metadata(dir.join(&partial)).unwrap().len(), 4096);
+        let partial = dir.join(format!("{}.partial", image_file("bootloader")));
+        for len in [4096, 8192] {
+            assert!(matches!(
+                run_pass(&mut dev, &dir, &|_| {}).unwrap(),
+                Pass::Interrupted(_)
+            ));
+            assert!(matches!(
+                FORMAT.state(parent.path(), SERIAL),
+                BackupState::Incomplete
+            ));
+            assert!(start_capture(parent.path(), &test_env(SERIAL)).is_err());
+            assert_eq!(std::fs::metadata(&partial).unwrap().len(), len);
+        }
 
         dev.fail = true;
         let err = run_pass(&mut dev, &dir, &|_| {}).unwrap_err();
@@ -1863,32 +1530,51 @@ mod tests {
             "{err:#}"
         );
         assert!(matches!(
-            peek_backup_state(parent.path(), SERIAL),
-            BackupState::Incomplete { resumable: false }
+            FORMAT.state(parent.path(), SERIAL),
+            BackupState::Incomplete
         ));
-        assert!(!dir.join("backup.json").exists());
+        assert!(start_capture(parent.path(), &test_env(SERIAL)).is_err());
+        assert_eq!(load_manifest(&dir).unwrap().status, Status::Failed);
+        assert_eq!(std::fs::metadata(&partial).unwrap().len(), 8192);
+        assert!(!dir.join(catalog::MANIFEST).exists());
         assert!(verify(&dir).is_err());
-        let failed = std::fs::read(dir.join("manifest.json")).unwrap();
-        assert!(
-            matches!(open_or_start(parent.path(), &env).unwrap(), OpenedCapture::Run(p) if p == dir)
-        );
-        assert!(!dir.join(&partial).exists());
-        assert_eq!(
-            peek_status(parent.path(), SERIAL),
-            Some((dir.clone(), Status::Running))
-        );
-        let saved = std::fs::read_dir(parent.path())
-            .unwrap()
-            .map(|e| e.unwrap().path())
-            .find(|p| p != &dir)
-            .unwrap()
-            .join(SERIAL);
-        assert_eq!(std::fs::read(saved.join("manifest.json")).unwrap(), failed);
-        assert_eq!(std::fs::metadata(saved.join(partial)).unwrap().len(), 4096);
     }
 
     #[test]
-    fn incomplete_capture_never_moves_a_conflicting_published_backup() {
+    fn short_success_is_not_a_transport_checkpoint_or_a_backup() {
+        let parent = tempdir().unwrap();
+        let dir = start(parent.path());
+        let mut dev = Fake::mini();
+        dev.chunk = 4096;
+        dev.short = true;
+        let error = run_pass(&mut dev, &dir, &|_| {}).unwrap_err();
+        assert!(error.to_string().contains("неполное чтение"), "{error:#}");
+        assert_eq!(load_manifest(&dir).unwrap().status, Status::Failed);
+        assert!(publish_v2(&dir).is_err());
+        assert!(!dir.join(catalog::MANIFEST).exists());
+    }
+
+    #[test]
+    fn legacy_unpublished_warning_can_only_be_replaced_by_a_new_capture() {
+        let parent = tempdir().unwrap();
+        let dir = start(parent.path());
+        let mut old = serde_json::to_value(load_manifest(&dir).unwrap()).unwrap();
+        old["status"] = "warnings".into();
+        std::fs::write(dir.join("manifest.json"), serde_json::to_vec(&old).unwrap()).unwrap();
+        assert!(publish_v2(&dir).is_err());
+        assert!(matches!(
+            FORMAT.state(parent.path(), SERIAL),
+            BackupState::Incomplete
+        ));
+        let result = FORMAT.ensure(parent.path(), SERIAL, |fresh| {
+            assert!(!fresh.exists());
+            anyhow::bail!("new capture")
+        });
+        assert_eq!(result.unwrap_err().to_string(), "new capture");
+    }
+
+    #[test]
+    fn incomplete_capture_with_a_conflicting_publication_is_invalid() {
         let parent = tempdir().unwrap();
         let env = test_env(SERIAL);
         let dir = start(parent.path());
@@ -1896,12 +1582,29 @@ mod tests {
         dev.fail = true;
         run_pass(&mut dev, &dir, &|_| {}).unwrap_err();
         std::fs::write(dir.join("backup.json"), b"reserved").unwrap();
-        assert!(open_or_start(parent.path(), &env).is_err());
+        assert!(matches!(
+            FORMAT.state(parent.path(), SERIAL),
+            BackupState::Invalid { .. }
+        ));
+        assert!(start_capture(parent.path(), &env).is_err());
         assert_eq!(std::fs::read(dir.join("backup.json")).unwrap(), b"reserved");
-        assert_eq!(
-            peek_status(parent.path(), SERIAL),
-            Some((dir, Status::Failed))
-        );
+        assert_eq!(load_manifest(&dir).unwrap().status, Status::Failed);
+    }
+
+    #[test]
+    fn missing_identity_files_make_a_capture_invalid() {
+        for missing in ["env-export.bin", "env.txt", "manifest.json"] {
+            let parent = tempdir().unwrap();
+            let dir = start(parent.path());
+            let lost = dir.join(missing);
+            std::fs::remove_file(&lost).unwrap();
+            assert!(matches!(
+                FORMAT.state(parent.path(), SERIAL),
+                BackupState::Invalid { .. }
+            ));
+            assert!(start_capture(parent.path(), &test_env(SERIAL)).is_err());
+            assert!(!lost.exists() && !dir.join(catalog::MANIFEST).exists());
+        }
     }
 
     #[test]
@@ -1909,12 +1612,11 @@ mod tests {
         let parent = tempdir().unwrap();
         let dir = start(parent.path());
         let mut dev = Fake::mini();
-        let report = match run_pass(&mut dev, &dir, &|_| {}).unwrap() {
+        let published = match run_pass(&mut dev, &dir, &|_| {}).unwrap() {
             Pass::Done(r) => r,
             Pass::Interrupted(r) => panic!("захват прервался: {r}"),
         };
-        assert_eq!(report.status, Status::Complete);
-        let m = peek_manifest(&dir).unwrap();
+        let m = load_manifest(&dir).unwrap();
         assert_eq!(m.schema, 3);
         // The v3 manifest stores physical geometry separately from image bytes.
         let data = m.layout.iter().find(|r| r.name == "data").unwrap();
@@ -1935,12 +1637,15 @@ mod tests {
                 "no store size check for {name}: {calls:?}"
             );
         }
-        // verify re-derives the physical layout/BBT and checks all sums.
-        let verified = verify(&report.path).unwrap();
-        assert_eq!(verified.status, Status::Complete);
-        let mut entry = jb_core::backup_catalog::read(&dir).expect("capture must publish v2");
+        // Reopening verifies the physical layout/BBT and all checksums.
+        let reused = FORMAT
+            .ensure(parent.path(), SERIAL, |_| panic!("unexpected capture"))
+            .unwrap();
+        let mut entry = catalog::read(&dir).expect("capture must publish v2");
+        assert_eq!(published.manifest, entry.manifest);
+        assert_eq!(reused.manifest, entry.manifest);
         assert!(
-            matches!(peek_backup_state(parent.path(), SERIAL), BackupState::Complete { dir: p } if p == dir)
+            matches!(FORMAT.state(parent.path(), SERIAL), BackupState::Complete { dir: p } if p == dir)
         );
         check_catalog(&m, &entry).unwrap();
         let image = entry.manifest.images.pop().unwrap();
@@ -1951,6 +1656,42 @@ mod tests {
         entry.manifest.images[0].complete = true;
         entry.manifest.serial = "other".into();
         assert!(check_catalog(&m, &entry).is_err());
+
+        // The same full-size files with a legacy partial publication
+        // must never be reused, restored or silently overwritten.
+        let path = dir.join(catalog::MANIFEST);
+        let mut legacy = published.manifest.clone();
+        legacy.status = catalog::Status::LegacyPartial;
+        let old = serde_json::to_vec(&legacy).unwrap();
+        std::fs::write(&path, &old).unwrap();
+        assert!(matches!(
+            FORMAT.state(parent.path(), SERIAL),
+            BackupState::Invalid { .. }
+        ));
+        assert!(FORMAT.verified_existing(parent.path(), SERIAL).is_err());
+        assert!(
+            FORMAT
+                .ensure(parent.path(), SERIAL, |_| panic!("unexpected capture"))
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), old);
+        std::fs::write(&path, serde_json::to_vec(&published.manifest).unwrap()).unwrap();
+
+        // A cheap preview leaves the contents to the full verification.
+        let checksum_path = dir.join("partition_table.tsv");
+        let mut bytes = std::fs::read(&checksum_path).unwrap();
+        bytes[0] ^= 1;
+        std::fs::write(&checksum_path, &bytes).unwrap();
+        assert!(matches!(
+            FORMAT.state(parent.path(), SERIAL),
+            BackupState::Complete { .. }
+        ));
+        assert!(
+            FORMAT
+                .ensure(parent.path(), SERIAL, |_| panic!("unexpected capture"))
+                .is_err()
+        );
+        assert_eq!(std::fs::read(checksum_path).unwrap(), bytes);
     }
 
     #[test]
@@ -2078,7 +1819,7 @@ mod tests {
         let err = run_pass(&mut dev, &dir, &|_| {}).expect_err("mismatch must be fatal");
         assert!(err.to_string().contains("store size"), "{err}");
         assert!(err.to_string().contains("tpl"), "{err}");
-        let m = peek_manifest(&dir).unwrap();
+        let m = load_manifest(&dir).unwrap();
         assert_eq!(m.status, Status::Failed);
         let calls = &dev.calls;
         assert!(calls.iter().any(|c| c.starts_with("size:tpl:")));
@@ -2106,7 +1847,7 @@ mod tests {
         let err = run_pass(&mut dev, &dir, &|_| {}).expect_err("changed BBT must be fatal");
         assert!(err.to_string().contains("BBT изменился"), "{err}");
         assert_eq!(dev.calls, ["env", "bbt"]);
-        let m = peek_manifest(&dir).unwrap();
+        let m = load_manifest(&dir).unwrap();
         assert_eq!(m.status, Status::Failed);
     }
 
@@ -2125,7 +1866,7 @@ mod tests {
         let err = run_pass(&mut dev, &dir, &|_| {}).expect_err("another board must be fatal");
         assert!(err.to_string().contains("другая колонка"), "{err}");
         assert_eq!(dev.calls, ["env"]);
-        let m = peek_manifest(&dir).unwrap();
+        let m = load_manifest(&dir).unwrap();
         assert_eq!(m.status, Status::Failed);
     }
 
@@ -2212,7 +1953,7 @@ mod tests {
         entries: &[(u32, u8)],
         serial: &str,
         full_size: bool,
-    ) -> (PathBuf, Vec<u8>) {
+    ) -> PathBuf {
         let env_raw = test_env(serial);
         let dir = parent.join(serial);
         std::fs::create_dir_all(&dir).unwrap();
@@ -2285,13 +2026,13 @@ mod tests {
             serde_json::to_vec_pretty(&manifest).unwrap(),
         )
         .unwrap();
-        (dir, env_raw)
+        dir
     }
 
     #[test]
     fn legacy_schema2_with_bad_blocks_is_rejected_with_a_clear_message() {
         let parent = tempdir().unwrap();
-        let (dir, _) = legacy_capture(parent.path(), SIX_BAD, "AABBCCDDEEFF0011", false);
+        let dir = legacy_capture(parent.path(), SIX_BAD, "AABBCCDDEEFF0011", false);
         let err = verify(&dir).expect_err("legacy bad-block capture must not verify");
         let msg = err.to_string();
         assert!(msg.contains("схемы 2"), "{msg}");
@@ -2299,31 +2040,34 @@ mod tests {
         assert!(msg.contains("Переместите каталог"), "{msg}");
         // publish_v2 must verify manifest.json and never publish it.
         assert!(publish_v2(&dir).is_err());
+        assert!(!dir.join(catalog::MANIFEST).exists());
     }
 
     #[test]
     fn legacy_schema2_short_images_are_rejected() {
         let parent = tempdir().unwrap();
-        let (dir, _) = legacy_capture(parent.path(), &[], "AABBCCDDEEFF0011", false);
+        let dir = legacy_capture(parent.path(), &[], "AABBCCDDEEFF0011", false);
         let err = verify(&dir).expect_err("short schema-2 images must not verify");
-        assert!(err.to_string().contains("неожиданный размер"), "{err}");
+        assert!(err.to_string().contains("не совпал с ёмкостью"), "{err}");
     }
 
     #[test]
     fn legacy_schema2_without_bad_blocks_verifies_and_publishes_v2() {
         let parent = tempdir().unwrap();
         let serial = "AABBCCDDEEFF0011";
-        let (dir, env_raw) = legacy_capture(parent.path(), &[], serial, true);
+        let dir = legacy_capture(parent.path(), &[], serial, true);
         assert!(matches!(
-            peek_backup_state(parent.path(), serial),
-            BackupState::None
+            FORMAT.state(parent.path(), serial),
+            BackupState::Incomplete
         ));
-        let opened = open_or_start(parent.path(), &env_raw).unwrap();
-        let OpenedCapture::Done(report) = opened else {
-            panic!("legacy clean capture must be Done");
-        };
-        assert_eq!(report.status, Status::Complete);
-        assert!(dir.join(jb_core::backup_catalog::MANIFEST).is_file());
+        assert!(FORMAT.existing(parent.path(), serial).is_err());
+        assert!(!dir.join(catalog::MANIFEST).exists());
+        let entry = publish_v2(&dir).unwrap();
+        assert_eq!(entry.manifest.status, catalog::Status::Complete);
+        assert_eq!(
+            entry.manifest,
+            FORMAT.existing(parent.path(), serial).unwrap().manifest
+        );
         // publish_v2 verifies the manifest even when backup.json exists:
         // corrupting a recorded file must make it fail.
         std::fs::write(dir.join("env.txt"), b"corrupted").unwrap();
@@ -2331,13 +2075,13 @@ mod tests {
     }
 
     #[test]
-    fn open_or_start_done_rejects_a_renamed_foreign_capture() {
+    fn explicit_publication_rejects_a_renamed_foreign_capture() {
         let parent = tempdir().unwrap();
         let serial = "AABBCCDDEEFF0011";
-        let (dir, env_raw) = legacy_capture(parent.path(), &[], serial, false);
+        let dir = legacy_capture(parent.path(), &[], serial, false);
         // The saved environment belongs to a different serial number.
         std::fs::write(dir.join("env-export.bin"), test_env("FFFFFFFFFFFFFFFF")).unwrap();
-        let err = open_or_start(parent.path(), &env_raw).unwrap_err();
+        let err = publish_v2(&dir).unwrap_err();
         assert!(err.to_string().contains("принадлежит колонке"), "{err}");
     }
 
@@ -2403,19 +2147,16 @@ mod tests {
     }
 
     #[test]
-    fn open_or_start_refuses_foreign_running_and_failed_directories() {
+    fn foreign_attempts_must_not_be_archived() {
         let parent = tempdir().unwrap();
-        let env_raw = test_env(SERIAL);
         let dir = start(parent.path());
-        // a directory with someone else's environment is refused when
-        // resumed
         let other = test_env("FFFFFFFFFFFFFFFF");
         std::fs::write(dir.join("env-export.bin"), &other).unwrap();
-        let mut m = peek_manifest(&dir).unwrap();
+        let mut m = load_manifest(&dir).unwrap();
         for status in [Status::Running, Status::Failed] {
             m.status = status;
             std::fs::write(dir.join("manifest.json"), serde_json::to_vec(&m).unwrap()).unwrap();
-            let err = open_or_start(parent.path(), &env_raw).unwrap_err();
+            let err = check_incomplete(&dir, SERIAL).unwrap_err();
             assert!(err.to_string().contains("принадлежит колонке"), "{err}");
             assert_eq!(std::fs::read(dir.join("env-export.bin")).unwrap(), other);
         }

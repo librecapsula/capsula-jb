@@ -2,10 +2,8 @@
 //! (`backup/<model>/<serial>/backup.json`) shared by both platforms, its atomic
 //! publication, verification and lookup.
 //!
-//! Old (pre-v2) backup directories are NOT read and NOT migrated — a
-//! capture is simpler to re-take than to trust: the catalog ignores
-//! them, the platform re-dumps into the same directory and publishes
-//! v2 over it.
+//! An unfinished capture is platform-specific. A published catalog is
+//! never replaced just because it is unreadable or belongs to another device.
 
 use crate::backup_store::{
     StoreError, check_size, dir_name, file_sha256, read_verified, safe_capture_name,
@@ -20,15 +18,15 @@ pub const MANIFEST: &str = "backup.json";
 
 pub const FORMAT: u32 = 2;
 
-/// The overall capture state.
+/// On-disk v2 field. Old partial manifests are recognised only to explain
+/// why their directory cannot be used or replaced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Status {
     /// Everything captured intact.
     Complete,
-    /// Captured with caveats (the first-generation 0xCC mask, amlogic
-    /// bad blocks). Only intact images can be restored.
-    Partial,
+    #[serde(rename = "partial")]
+    LegacyPartial,
 }
 
 /// One partition image of the capture.
@@ -40,8 +38,7 @@ pub struct ImageEntry {
     pub file: String,
     pub sha256: String,
     pub size: u64,
-    /// The image content is fully intact (false = the platform knows
-    /// part of it is garbage/short: masked or shortened partitions).
+    /// Required by v2. A false value invalidates the entire backup.
     pub complete: bool,
 }
 
@@ -66,10 +63,31 @@ pub struct BackupManifest {
     pub created_utc: String,
     pub tool_version: String,
     pub status: Status,
-    /// Human caveats for partial captures (shown by UIs).
+    /// Retained for compatibility with the v2 format.
     pub notes: Vec<String>,
     pub images: Vec<ImageEntry>,
     pub extras: Vec<FileEntry>,
+}
+
+impl BackupManifest {
+    /// Platform inventory checks additionally enforce the expected partition set.
+    pub fn ensure_complete(&self) -> anyhow::Result<()> {
+        ensure!(self.format == FORMAT, "не тот формат: {}", self.format);
+        ensure!(
+            self.status == Status::Complete
+                && !self.images.is_empty()
+                && self.images.iter().all(|i| i.complete && i.size > 0),
+            "неполный бэкап не поддерживается"
+        );
+        Ok(())
+    }
+
+    fn validate(&self, dir: &Path) -> Result<(), StoreError> {
+        self.ensure_complete().map_err(|error| StoreError::Bad {
+            path: dir.to_owned(),
+            reason: error.to_string(),
+        })
+    }
 }
 
 /// A parsed backup directory.
@@ -93,10 +111,9 @@ impl BackupEntry {
         Ok(())
     }
 
-    /// Verify every file against the manifest (streamed SHA256). This
-    /// is the gate before a capture becomes the base of the only copy
-    /// or gets restored.
+    /// Verify every file against the manifest (streamed SHA256).
     pub fn verify(&self) -> Result<(), StoreError> {
+        self.manifest.validate(&self.dir)?;
         for img in &self.manifest.images {
             check(&self.dir, &img.file, &img.sha256, img.size)?;
         }
@@ -106,18 +123,13 @@ impl BackupEntry {
         Ok(())
     }
 
-    /// Select a patch base from a verified capture. A partial backup may
-    /// be restored selectively but cannot be the base for a new image.
-    pub fn patch_base(&self, partition: &str) -> anyhow::Result<PathBuf> {
-        ensure!(
-            self.manifest.status == Status::Complete,
-            "для прошивки нужен полный бэкап"
-        );
-        let img = self.intact_image(partition)?;
-        Ok(self.dir.join(&img.file))
+    /// Require rollback coverage without exposing an image as a patch source.
+    pub fn require_rollback_image(&self, partition: &str) -> anyhow::Result<()> {
+        self.intact_image(partition).map(drop)
     }
 
     fn intact_image(&self, partition: &str) -> anyhow::Result<&ImageEntry> {
+        self.manifest.ensure_complete()?;
         let mut images = self
             .manifest
             .images
@@ -126,10 +138,7 @@ impl BackupEntry {
         let img = images
             .next()
             .with_context(|| format!("нет раздела {partition}"))?;
-        ensure!(
-            img.complete && images.next().is_none(),
-            "неполный или повторный раздел {partition}"
-        );
+        ensure!(images.next().is_none(), "повторный раздел {partition}");
         Ok(img)
     }
 
@@ -170,11 +179,14 @@ impl BackupEntry {
     }
 }
 
-/// Re-open the confirmed directory before deletion. It may now contain a
-/// different device's backup or an unfinished capture.
-pub fn delete(dir: &Path, model: Model, serial: &str) -> anyhow::Result<()> {
-    read_for(dir, model, serial)?;
-    std::fs::remove_dir_all(dir)?;
+/// The same speaker's directory may contain a newer capture since the prompt.
+pub fn delete(confirmed: &BackupEntry, model: Model, serial: &str) -> anyhow::Result<()> {
+    let current = read_for(&confirmed.dir, model, serial)?;
+    ensure!(
+        current.manifest == confirmed.manifest,
+        "Бэкап изменился. Проверьте копию и подтвердите удаление заново."
+    );
+    std::fs::remove_dir_all(&confirmed.dir)?;
     Ok(())
 }
 
@@ -192,12 +204,7 @@ fn check(dir: &Path, file: &str, sha256: &str, size: u64) -> Result<(), StoreErr
 /// return the entry. This is the LAST step of a capture: until it
 /// succeeds, the directory is not a v2 backup.
 pub fn publish(dir: &Path, manifest: BackupManifest) -> Result<BackupEntry, StoreError> {
-    if manifest.format != FORMAT {
-        return Err(StoreError::Bad {
-            path: dir.to_path_buf(),
-            reason: format!("не тот формат: {}", manifest.format),
-        });
-    }
+    manifest.validate(dir)?;
     let json = serde_json::to_vec_pretty(&manifest).map_err(|e| StoreError::Bad {
         path: dir.to_path_buf(),
         reason: format!("сериализация: {e}"),
@@ -208,19 +215,44 @@ pub fn publish(dir: &Path, manifest: BackupManifest) -> Result<BackupEntry, Stor
     Ok(BackupEntry::from_manifest(dir.to_path_buf(), manifest))
 }
 
-/// Read a v2 backup directory. None = no (readable) `backup.json` —
-/// in particular, every pre-v2 layout counts as "no backup".
-pub fn read(dir: &Path) -> Option<BackupEntry> {
-    let raw = std::fs::read(dir.join(MANIFEST)).ok()?;
-    let manifest: BackupManifest = serde_json::from_slice(&raw).ok()?;
-    (manifest.format == FORMAT).then(|| BackupEntry::from_manifest(dir.to_path_buf(), manifest))
+/// A missing publication permits identifying an unfinished attempt. Damaged,
+/// foreign or inaccessible files must never be treated as an empty slot.
+pub fn published(dir: &Path, model: Model, serial: &str) -> anyhow::Result<Option<BackupEntry>> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) => ensure!(meta.is_dir(), "некорректный каталог бэкапа"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    }
+    let path = dir.join(MANIFEST);
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) => ensure!(
+            meta.is_file() && meta.len() <= 1024 * 1024,
+            "некорректный backup.json"
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    }
+    let entry = read_manifest(dir)?;
+    entry.ensure_identity(model, serial)?;
+    Ok(Some(entry))
 }
 
-/// Require the manifest to identify the requested speaker.
-pub(crate) fn read_for(dir: &Path, model: Model, serial: &str) -> anyhow::Result<BackupEntry> {
-    let entry = read(dir).context("не удалось открыть backup.json")?;
-    entry.ensure_identity(model, serial)?;
-    Ok(entry)
+/// Read a v2 manifest alone, e.g. for an offline diagnostic tool.
+pub fn read(dir: &Path) -> Option<BackupEntry> {
+    read_manifest(dir).ok()
+}
+
+fn read_manifest(dir: &Path) -> anyhow::Result<BackupEntry> {
+    let raw = std::fs::read(dir.join(MANIFEST)).context("не удалось прочитать backup.json")?;
+    let manifest: BackupManifest =
+        serde_json::from_slice(&raw).context("не удалось разобрать backup.json")?;
+    manifest.ensure_complete()?;
+    Ok(BackupEntry::from_manifest(dir.to_path_buf(), manifest))
+}
+
+/// Require the published backup of the requested speaker.
+pub fn read_for(dir: &Path, model: Model, serial: &str) -> anyhow::Result<BackupEntry> {
+    published(dir, model, serial)?.context("нет опубликованного бэкапа этой колонки")
 }
 
 /// The v2 entry of one column's backup directory, or None when the
@@ -246,7 +278,8 @@ pub fn scan(root: &Path) -> Vec<BackupEntry> {
         for e in rd.flatten() {
             let p = e.path();
             if p.is_dir()
-                && let Some(entry) = read(&p)
+                && let Some(serial) = p.file_name().and_then(|n| n.to_str())
+                && let Ok(entry) = read_for(&p, *model, serial)
             {
                 out.push(entry);
             }

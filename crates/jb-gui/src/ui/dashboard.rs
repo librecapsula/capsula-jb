@@ -1,5 +1,5 @@
 use super::{BLUE, BOLD, DANGER, INK, MUTED, SUCCESS, View, WARNING, action, option, panel};
-use crate::app::{App, Busy, Focus};
+use crate::app::{App, Busy, DataMode, Focus};
 use iced::widget::{column, container, row, space, text};
 use iced::{Center, Fill, Right};
 use jb_core::overlay::JailbreakStatus;
@@ -9,6 +9,7 @@ pub(super) fn view(app: &App) -> View<'_> {
     let identity = app.identity.as_ref().expect("connected speaker");
     let firmware = app.session.as_ref().and_then(|s| s.device_firmware());
     let status = match app.busy {
+        Busy::InspectDevice if identity.restricted_loader => "Проверяем колонку…",
         Busy::InspectDevice if firmware.is_some() => "Проверяем джейлбрейк…",
         Busy::InspectDevice => "Читаем версию прошивки…",
         Busy::InspectBackup => "Проверяем бэкап…",
@@ -16,7 +17,7 @@ pub(super) fn view(app: &App) -> View<'_> {
         Busy::Jailbreak => "Выполняем прошивку…",
         Busy::RestoreStock => "Восстанавливаем из OTA…",
         Busy::Restore => "Восстанавливаем…",
-        Busy::WaitingForAdb(_) => "Проверяем ADB и IP-адрес Wi-Fi…",
+        Busy::WaitingForAdb => "Проверяем ADB и IP-адрес Wi-Fi…",
         Busy::None if app.needs_reconnect => "Готово",
         Busy::None if app.session.is_none() => "Сессия завершена",
         Busy::None => "Подключено",
@@ -41,8 +42,12 @@ pub(super) fn view(app: &App) -> View<'_> {
                     .size(14)
                     .style(MUTED.text()),
             );
-    } else if app.busy != Busy::InspectDevice && !app.needs_reconnect {
+    } else if !identity.restricted_loader && app.busy != Busy::InspectDevice && !app.needs_reconnect
+    {
         details = details.push(detail("/")).push(detail("Версия неизвестна"));
+    }
+    if identity.firstgen {
+        details = details.push(detail("/")).push(detail("Первое поколение"));
     }
     let mut device = column![
         row![
@@ -65,7 +70,9 @@ pub(super) fn view(app: &App) -> View<'_> {
         .align_y(Center)
     ]
     .spacing(6);
-    if let Some(jailbreak) = app.session.as_ref().and_then(|s| s.device_jailbreak()) {
+    if let Some(jailbreak) = app.session.as_ref().and_then(|s| s.device_jailbreak())
+        && !(identity.restricted_loader && jailbreak == JailbreakStatus::Unknown)
+    {
         let color = match jailbreak {
             JailbreakStatus::Current => SUCCESS,
             JailbreakStatus::Different(_) | JailbreakStatus::Legacy => WARNING,
@@ -79,13 +86,6 @@ pub(super) fn view(app: &App) -> View<'_> {
                 .size(14)
                 .style(MUTED.text()),
         );
-    }
-    if identity.firstgen {
-        device =
-            device.push(text("Первое поколение. Полный бэкап невозможен.").style(WARNING.text()));
-    }
-    for caveat in &identity.caveats {
-        device = device.push(text(caveat).size(14).style(WARNING.text()));
     }
     if let Some(offer) = &app.recovery {
         device = device.push(text(offer.to_string()).style(WARNING.text()))
@@ -109,7 +109,10 @@ fn recovery(app: &App) -> View<'_> {
         (Some(BackupState::Complete { .. }), None) if app.busy == Busy::InspectBackup => {
             "Проверяем образы, разметку и контрольные суммы…".into()
         }
-        (Some(BackupState::Complete { .. }), None) => {
+        (_, None) if app.incompatible_layout => {
+            "Бэкап не подходит к штатной разметке этой Мини.".into()
+        }
+        (Some(BackupState::Complete { .. } | BackupState::Invalid { .. }), None) => {
             "Бэкап не прошёл проверку для восстановления обоих слотов.".into()
         }
         _ => "Полного бэкапа этой колонки нет.".into(),
@@ -137,9 +140,17 @@ fn recovery(app: &App) -> View<'_> {
 }
 
 fn backups(app: &App) -> View<'_> {
-    let mut info = column![text("Бэкап колонки").font(BOLD).size(18)].spacing(6);
+    let restricted = app.restricted_loader();
+    let mut info = column![text("Бэкап и восстановление").font(BOLD).size(18)].spacing(8);
+    if restricted {
+        info = info.push(
+            text("Ограниченный загрузчик не позволяет снять бэкап или восстановить колонку.")
+                .style(WARNING.text()),
+        );
+    }
     match &app.backup {
         None => info = info.push(text("Проверяем каталог…").style(MUTED.text())),
+        Some(BackupState::None) if restricted => {}
         Some(BackupState::None) => {
             info = info.push(text("Бэкап пока не создан.").style(MUTED.text()));
             if !app.settings.no_backup {
@@ -149,58 +160,80 @@ fn backups(app: &App) -> View<'_> {
                         .style(MUTED.text()),
                 );
             }
+            info = info.push(action(app, Focus::TakeBackup, "Снять бэкап", BLUE));
         }
-        Some(BackupState::Incomplete { resumable }) => {
-            let hint = if *resumable {
-                "При следующей попытке чтение продолжится с места остановки."
+        Some(BackupState::Incomplete) => {
+            info = info.push(text("Бэкап не завершён.").style(WARNING.text()));
+            if !restricted {
+                info = info
+                    .push(
+                        text("При следующей попытке создадим новый с нуля.")
+                            .size(14)
+                            .style(MUTED.text()),
+                    )
+                    .push(action(app, Focus::TakeBackup, "Снять бэкап заново", BLUE));
+            }
+        }
+        Some(BackupState::Invalid { dir, reason }) => {
+            info = info.push(text("Бэкап не прошёл проверку.").style(DANGER.text()));
+            if app.error.as_deref() != Some(reason.as_str()) {
+                info = info.push(text(reason).size(14));
+            }
+            info = info.push(text(dir.display().to_string()).size(14).style(MUTED.text()));
+            if !restricted {
+                info = info.push(
+                    text("Переместите папку в другое место, перезапустите программу и переподключите колонку.").size(14),
+                );
+            }
+        }
+        Some(BackupState::Complete { dir }) => {
+            if matches!(app.busy, Busy::InspectDevice | Busy::InspectBackup) {
+                info = info.push(text("Бэкап найден.").style(MUTED.text()));
+            } else if app.incompatible_layout {
+                info =
+                    info.push(text("Бэкап не подходит к разметке колонки.").style(WARNING.text()));
             } else {
-                "Снимите бэкап заново. Файлы неудачной попытки сохранятся отдельно."
-            };
-            info = info
-                .push(text("Бэкап не создан.").style(WARNING.text()))
-                .push(text(hint).size(14).style(MUTED.text()));
-        }
-        Some(BackupState::Complete { .. }) => {
-            let version = match app.session.as_ref().and_then(|s| s.backup_firmware()) {
-                Some(saved) => format!("Версия {} · слот {}", saved.fw_version, saved.active_slot),
-                None if matches!(app.busy, Busy::InspectDevice | Busy::InspectBackup) => {
-                    "Проверка…".into()
-                }
-                None => "Версия неизвестна".into(),
-            };
-            info = info.push(
-                row![
-                    text("Полный бэкап").style(SUCCESS.text()),
-                    space::horizontal(),
-                    text(version).size(14).style(MUTED.text())
-                ]
-                .align_y(Center),
-            )
-        }
-        Some(BackupState::Partial { why, .. }) => {
-            info = info.push(text("Бэкап с ограничениями").style(WARNING.text()));
-            for reason in why {
-                info = info.push(text(reason).size(14).style(WARNING.text()));
+                let version = match app.session.as_ref().and_then(|s| s.backup_firmware()) {
+                    Some(saved) => {
+                        format!("Версия {} · слот {}", saved.fw_version, saved.active_slot)
+                    }
+                    None => "Версия неизвестна".into(),
+                };
+                info = info.push(
+                    row![
+                        text("Полный бэкап").style(SUCCESS.text()),
+                        space::horizontal(),
+                        text(version).size(14).style(MUTED.text())
+                    ]
+                    .align_y(Center),
+                );
+            }
+            info = info.push(text(dir.display().to_string()).size(14).style(MUTED.text()));
+            if restricted {
+                info = info
+                    .push(
+                        text("Прошивка не изменит копию на компьютере.")
+                            .size(14)
+                            .style(MUTED.text()),
+                    )
+                    .push(action(
+                        app,
+                        Focus::DeleteBackup,
+                        "Удалить локальную копию",
+                        DANGER,
+                    ));
+            } else {
+                info = info.push(
+                    row![
+                        action(app, Focus::Restore, "Восстановить", BLUE),
+                        action(app, Focus::DeleteBackup, "Удалить", DANGER)
+                    ]
+                    .spacing(8),
+                );
             }
         }
     }
-    if let Some(dir) = app.backup_dir() {
-        info = info.push(text(dir.display().to_string()).size(14).style(MUTED.text()));
-    }
-    let actions = column![
-        action(app, Focus::TakeBackup, "Снять бэкап", BLUE),
-        row![
-            action(app, Focus::Restore, "Восстановить", BLUE),
-            action(app, Focus::DeleteBackup, "Удалить", DANGER),
-        ]
-        .spacing(8),
-    ]
-    .spacing(8);
-    container(column![info, actions].spacing(18))
-        .width(Fill)
-        .padding(20)
-        .style(panel)
-        .into()
+    container(info).width(Fill).padding(20).style(panel).into()
 }
 
 fn settings(app: &App) -> View<'_> {
@@ -220,13 +253,15 @@ fn settings(app: &App) -> View<'_> {
         ),
     ]
     .spacing(10);
-    if app.settings.format_userdata || app.settings.no_backup {
-        settings = settings.push(
-            text("Данные на колонке будут удалены.")
-                .style(DANGER.text())
-                .size(14),
-        );
-    }
+    let (effect, tone) = match app.data_mode() {
+        DataMode::Preserve => ("Текущие данные на колонке сохранятся.", MUTED),
+        DataMode::OptionsRequired => (
+            "Для прошивки отметьте оба пункта. Все данные на колонке будут удалены.",
+            WARNING,
+        ),
+        DataMode::Format => ("Данные на колонке будут удалены.", DANGER),
+    };
+    settings = settings.push(text(effect).style(tone.text()).size(14));
     settings = settings.push(
         column![
             action(app, Focus::Advanced, "Расширенные настройки", BLUE),

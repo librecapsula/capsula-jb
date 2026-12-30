@@ -5,16 +5,21 @@
 //! shared scenario skeleton over this hardware.
 //!
 //! Speakers that cannot launch our RAM loader use the stock loader
-//! after explicit consent. Their dump is partial (0xCC above the
-//! 32 MiB read mask) and userdata is always built from scratch.
+//! after explicit consent. Backup and restore require full read access.
+//! Restricted sessions can only format userdata explicitly without a backup.
 
 pub mod backup;
 pub mod firmware;
 pub mod firstgen;
 pub mod flash;
 pub mod gpt;
+mod inventory;
 pub mod loader;
 pub mod platform;
 mod rkfw;
 pub mod session;
 pub mod userdata;
+
+#[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod common;

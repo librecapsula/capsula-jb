@@ -3,7 +3,7 @@ use anyhow::bail;
 use jb_core::backup_catalog::{BackupEntry, ImageEntry, Status};
 use jb_core::model::Model;
 use jb_core::progress::{AdbStatus, Progress};
-use jb_core::scenario::{Params, RestoreSet, jailbreak, restore};
+use jb_core::scenario::{DataAction, Params, RestoreSet, jailbreak, restore};
 
 #[test]
 fn flash_plan_matches_the_image_and_reboot_policy() {
@@ -20,22 +20,29 @@ fn flash_plan_matches_the_image_and_reboot_policy() {
         adbd: false,
         ..Params::default()
     };
-    for (params, has_base, fresh) in [
-        (&patch, true, false),
-        (&patch, false, true),
-        (&format, true, true),
-        (&skip, true, true),
-        (&without_adb, true, false),
+    let format_without_backup = Params {
+        no_backup: true,
+        ..format.clone()
+    };
+    for (params, restricted_loader, fresh) in [
+        (&patch, false, false),
+        (&format, false, true),
+        (&format_without_backup, true, true),
+        (&format_without_backup, false, true),
+        (&skip, false, false),
+        (&without_adb, false, false),
     ] {
         let mut device = Device {
-            base: has_base.then(|| "original.img".into()),
+            restricted_loader,
+            live_byte: 42,
             ..Device::default()
         };
         let trace = device.trace.clone();
         jailbreak(
             &mut device,
             params,
-            &|_, _| {
+            &|_, backup| {
+                assert_eq!(backup.is_none(), params.no_backup);
                 trace.push(CheckFirmware);
                 Ok(None)
             },
@@ -43,13 +50,12 @@ fn flash_plan_matches_the_image_and_reboot_policy() {
                 trace.push(Confirm);
                 assert!(plan.update.is_none());
                 assert_eq!(
-                    (plan.size, plan.fresh, plan.no_backup),
+                    (plan.size, plan.data == DataAction::Format, plan.no_backup),
                     (4096, fresh, params.no_backup)
                 );
-                assert_eq!(
-                    plan.mode.lines().next(),
-                    Some(if fresh { "fresh" } else { "patch" })
-                );
+                assert_eq!(plan.mode.contains("будут удалены"), fresh);
+                assert_eq!(plan.mode.contains("текущим данным колонки"), !fresh);
+                assert_eq!(plan.mode.contains("Без проверки"), params.no_backup);
                 assert_eq!(plan.mode.contains("ADB по USB"), params.adbd);
                 Ok(())
             },
@@ -64,23 +70,159 @@ fn flash_plan_matches_the_image_and_reboot_policy() {
         )
         .unwrap();
 
-        let mut expected = vec![
-            if params.no_backup { SkipBackup } else { Backup },
-            CheckFirmware,
-            Measure,
-            Confirm,
+        let mut expected = vec![];
+        if !params.no_backup {
+            expected.push(Backup);
+        }
+        expected.extend([CheckFirmware, Measure, Confirm]);
+        if !fresh {
+            expected.push(ReadData);
+        }
+        expected.extend([
             Build {
-                base: (!fresh).then(|| "original.img".into()),
+                base: (!fresh).then_some(42),
                 adbd: params.adbd,
             },
             Write,
             Reboot,
-        ];
+        ]);
         if params.adbd {
             expected.push(CheckAdb);
         }
-        assert_eq!(trace.take(), expected, "{params:?}, base={has_base}");
+        assert_eq!(
+            trace.take(),
+            expected,
+            "{params:?}, restricted={restricted_loader}"
+        );
+        assert!(!device.work_dir.borrow().as_ref().unwrap().exists());
     }
+}
+
+#[test]
+fn repeat_flash_reads_the_latest_data_and_leaves_the_rollback_point_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let entry = catalog::publish_system(dir.path(), "44.90");
+    let mut device = Device {
+        capture: Some((dir.path().to_owned(), "44.90")),
+        ..Default::default()
+    };
+    for byte in [2, 3] {
+        device.live_byte = byte;
+        jailbreak(
+            &mut device,
+            &Params::default(),
+            &|_, backup| {
+                assert_eq!(backup.unwrap().manifest, entry.manifest);
+                Ok(None)
+            },
+            &|_| Ok(()),
+            &|_| {},
+        )
+        .unwrap();
+        assert!(device.trace.take().contains(&Build {
+            base: Some(byte),
+            adbd: true
+        }));
+        entry.verify().unwrap();
+        assert_eq!(
+            jb_core::backup_catalog::read(dir.path()).unwrap().manifest,
+            entry.manifest
+        );
+    }
+}
+
+#[test]
+fn restricted_loader_requires_both_explicit_choices_and_never_takes_or_restores_backups() {
+    let mut device = Device {
+        restricted_loader: true,
+        restore: Some(capture()),
+        ..Default::default()
+    };
+    jb_core::scenario::backup(&mut device, &|_| {}).unwrap_err();
+    restore(&mut device, &|_| panic!("no restore"), &|_| {}).unwrap_err();
+    for (no_backup, format_userdata) in [(false, false), (true, false), (false, true)] {
+        let err = jailbreak(
+            &mut device,
+            &Params {
+                no_backup,
+                format_userdata,
+                ..Default::default()
+            },
+            &|_, _| Ok(None),
+            &|_| Ok(()),
+            &|_| {},
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("--no-backup --format-userdata"));
+        assert!(device.trace.take().is_empty());
+    }
+}
+
+#[test]
+fn missing_or_incomplete_live_data_never_falls_back_to_a_backup_or_formatting() {
+    for no_backup in [false, true] {
+        for read_size in [None, Some(0), Some(4095), Some(4097)] {
+            let mut device = Device {
+                fail_read: read_size.is_none(),
+                read_size,
+                ..Default::default()
+            };
+            jailbreak(
+                &mut device,
+                &Params {
+                    no_backup,
+                    ..Default::default()
+                },
+                &|_, _| Ok(None),
+                &|_| Ok(()),
+                &|_| {},
+            )
+            .unwrap_err();
+            assert_eq!(
+                device.trace.take(),
+                if no_backup {
+                    vec![Measure, ReadData]
+                } else {
+                    vec![Backup, Measure, ReadData]
+                }
+            );
+        }
+    }
+}
+
+#[test]
+fn incomplete_image_stops_before_a_firmware_update_and_cleans_up_both_files() {
+    use jb_core::firmware::{BootSlot, FirmwareInfo};
+    let mut device = Device {
+        short_build: true,
+        ..Default::default()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let entry = catalog::publish_system(dir.path(), "32.7-prod");
+    let info = FirmwareInfo::from_backup(&entry, BootSlot::A, |data| Ok(data.to_vec())).unwrap();
+    let update = jb_core::ota::Update::new(Model::Capsula, info).unwrap();
+    let error = jailbreak(
+        &mut device,
+        &Params::default(),
+        &|_, _| Ok(Some(update.clone())),
+        &|_| Ok(()),
+        &|_| {},
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("размер собранного образа"));
+    assert!(!device.work_dir.borrow().as_ref().unwrap().exists());
+    assert_eq!(
+        device.trace.take(),
+        [
+            Backup,
+            Measure,
+            ReadData,
+            Build {
+                base: Some(0),
+                adbd: true
+            }
+        ]
+    );
 }
 
 #[test]
@@ -145,10 +287,9 @@ fn post_flash_diagnostics_are_optional_and_never_repeat_the_write() {
 
 fn capture() -> RestoreSet {
     let mut manifest = catalog::manifest(Model::Capsula);
-    manifest.status = Status::Partial;
     manifest.images = [
         ("uboot", 1024, true),
-        ("boot_b", 512, false),
+        ("boot_b", 512, true),
         ("data", 4096, true),
     ]
     .map(|(name, size, complete)| ImageEntry {
@@ -159,14 +300,18 @@ fn capture() -> RestoreSet {
         sha256: String::new(),
     })
     .into();
-    RestoreSet::from_verified(BackupEntry {
-        dir: "backup".into(),
-        manifest,
-    })
+    RestoreSet {
+        entry: BackupEntry {
+            dir: "backup".into(),
+            manifest,
+        },
+        note: "Включая разметку.",
+        extra_bytes: 512,
+    }
 }
 
 #[test]
-fn restore_confirms_only_intact_images_without_taking_a_new_backup() {
+fn restore_confirms_the_entire_backup_and_counts_metadata_without_a_new_capture() {
     let mut device = Device {
         restore: Some(capture()),
         ..Device::default()
@@ -178,9 +323,15 @@ fn restore_confirms_only_intact_images_without_taking_a_new_backup() {
             trace.push(Confirm);
             assert!(
                 plan.kind == jb_core::scenario::WriteKind::RestoreBackup
-                    && plan.mode.contains("boot_b")
+                    && plan.mode.contains("Включая разметку")
             );
-            assert_eq!(plan.size, 5120);
+            assert_eq!(plan.size, 6144);
+            assert_eq!(plan.data, DataAction::Restore);
+            assert!(
+                plan.mode
+                    .contains(&catalog::manifest(Model::Capsula).created_utc)
+            );
+            assert!(plan.mode.contains("будут заменены"));
             Ok(())
         },
         &|_| {},
@@ -191,20 +342,28 @@ fn restore_confirms_only_intact_images_without_taking_a_new_backup() {
         [
             SelectImages,
             Confirm,
-            Restore(vec!["uboot".into(), "data".into()]),
+            Restore(vec!["uboot".into(), "boot_b".into(), "data".into()]),
             Reboot
         ]
     );
 }
 
 #[test]
-fn restore_without_intact_images_stops_before_confirmation() {
+fn restore_rejects_an_incomplete_inventory_before_confirmation() {
+    let mut empty = capture();
+    empty.entry.manifest.images.clear();
+    let mut missing_data = capture();
+    missing_data.entry.manifest.images.pop();
+    let mut incomplete = capture();
+    incomplete.entry.manifest.images[0].complete = false;
+    let mut old = capture();
+    old.entry.manifest.status = Status::LegacyPartial;
     for restore_set in [
         None,
-        Some(RestoreSet {
-            items: vec![],
-            skipped: vec!["data".into()],
-        }),
+        Some(empty),
+        Some(missing_data),
+        Some(incomplete),
+        Some(old),
     ] {
         let mut device = Device {
             restore: restore_set,

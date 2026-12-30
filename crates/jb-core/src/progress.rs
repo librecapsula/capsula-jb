@@ -3,22 +3,36 @@
 //! and partitions/transfers as indicatif bars).
 
 use std::net::Ipv4Addr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 /// A declined prompt or cancelled wait. A timeout is a separate failure.
 #[derive(Debug, thiserror::Error)]
 #[error("прервано пользователем")]
 pub struct UserCancelled;
 
+#[derive(Debug, thiserror::Error)]
+#[error("истекло время ожидания колонки (--wait)")]
+pub struct WaitTimeout;
+
+#[derive(Debug)]
+struct WaitState {
+    active: AtomicBool,
+    deadline: OnceLock<Instant>,
+}
+
 /// A separate cancellation gate for each wait inside an operation.
 /// A late click cannot cancel a later wait or an already resumed transfer.
 #[derive(Debug, Clone)]
-pub struct DeviceWait(Arc<AtomicBool>);
+pub struct DeviceWait(Arc<WaitState>);
 
 impl DeviceWait {
     pub fn begin(hint: &str, progress: ProgressFn) -> Self {
-        let wait = Self(Arc::new(AtomicBool::new(true)));
+        let wait = Self(Arc::new(WaitState {
+            active: AtomicBool::new(true),
+            deadline: OnceLock::new(),
+        }));
         progress(Progress::WaitingForDevice {
             hint: hint.to_owned(),
             wait: wait.clone(),
@@ -27,16 +41,28 @@ impl DeviceWait {
     }
 
     pub fn cancel(&self) -> bool {
-        self.0.swap(false, Ordering::SeqCst)
+        self.0.active.swap(false, Ordering::SeqCst)
+    }
+
+    /// The worker sets a deadline only for waits before the first write.
+    pub(crate) fn limit(&self, timeout: Option<Duration>) {
+        if let Some(deadline) = timeout.and_then(|t| Instant::now().checked_add(t)) {
+            let _ = self.0.deadline.set(deadline);
+        }
     }
 
     pub fn check(&self) -> anyhow::Result<()> {
-        anyhow::ensure!(self.0.load(Ordering::SeqCst), UserCancelled);
+        anyhow::ensure!(self.0.active.load(Ordering::SeqCst), UserCancelled);
+        if self.0.deadline.get().is_some_and(|t| Instant::now() >= *t) {
+            anyhow::ensure!(self.cancel(), UserCancelled);
+            anyhow::bail!(WaitTimeout);
+        }
         Ok(())
     }
 
     pub fn finish(self, progress: ProgressFn) -> anyhow::Result<()> {
-        anyhow::ensure!(self.0.swap(false, Ordering::SeqCst), UserCancelled);
+        self.check()?;
+        anyhow::ensure!(self.cancel(), UserCancelled);
         progress(Progress::DeviceFound);
         Ok(())
     }
@@ -109,21 +135,21 @@ pub enum Progress {
     AdbChecked(AdbStatus),
     /// A human-readable progress line.
     Step(String),
-    PartitionStart {
-        name: String,
-        sectors: u64,
-    },
-    PartitionProgress {
-        name: String,
-        done: u64,
-        total: u64,
-    },
-    PartitionDone {
+    /// The first potentially destructive command for this partition is next.
+    WriteStarted {
         name: String,
     },
-    /// A byte-oriented transfer (amlogic streams: partition capture,
-    /// full NAND dump, partition write) — the same shape as the
-    /// Partition* events, in bytes instead of sectors.
+    VerifyStarted {
+        name: String,
+    },
+    Verified {
+        name: String,
+    },
+    /// Read-back is unsupported by this loader. A failed comparison is an error.
+    Unverified {
+        name: String,
+    },
+    /// Every transport reports bytes, including those addressed by sector.
     TransferStart {
         name: String,
         bytes: u64,
@@ -139,3 +165,16 @@ pub enum Progress {
 }
 
 pub type ProgressFn<'a> = &'a dyn Fn(Progress);
+
+#[test]
+fn an_expired_manual_wait_cannot_resume_or_be_cancelled_again() {
+    let gate = DeviceWait::begin("reconnect", &|_| {});
+    gate.limit(Some(Duration::ZERO));
+    assert!(
+        gate.clone()
+            .finish(&|_| panic!("resumed"))
+            .unwrap_err()
+            .is::<WaitTimeout>()
+    );
+    assert!(!gate.cancel());
+}

@@ -104,6 +104,19 @@ pub fn safe_capture_name(name: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Keep live data and network keys private to one operation.
+pub(crate) fn private_tempdir(parent: &Path, prefix: &str) -> std::io::Result<tempfile::TempDir> {
+    std::fs::create_dir_all(parent)?;
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(prefix);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    builder.tempdir_in(parent)
+}
+
 /// Exclusive creation and atomic publication of checkpoint files.
 pub struct CaptureDirectory {
     path: PathBuf,
@@ -174,6 +187,22 @@ impl CaptureDirectory {
         Ok(Self {
             path: path.to_path_buf(),
         })
+    }
+
+    /// Keep a failed, identified attempt intact before restarting capture.
+    /// The caller checks its checkpoint and speaker identity first.
+    pub fn archive_failed(&self) -> anyhow::Result<()> {
+        use anyhow::Context;
+        self.require_absent(crate::backup_catalog::MANIFEST)
+            .context("нельзя переместить опубликованный бэкап")?;
+        let parent = self.path.parent().context("нет каталога бэкапов")?;
+        let name = self.path.file_name().context("нет имени каталога")?;
+        let archive = Self::create(parent, "failed")?;
+        let saved = archive.path().join(name);
+        std::fs::rename(&self.path, &saved)
+            .context("не удалось сохранить файлы неудачной попытки")?;
+        log::info!("файлы неудачной попытки сохранены в {}", saved.display());
+        Ok(())
     }
 
     pub fn path(&self) -> &Path {

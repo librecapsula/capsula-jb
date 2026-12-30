@@ -80,7 +80,7 @@ mod tests {
             model,
             serial: serial.into(),
             firstgen: false,
-            caveats: vec![],
+            restricted_loader: false,
         }
     }
 

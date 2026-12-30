@@ -77,6 +77,7 @@ pub fn write_data_pass<T: Transport>(
     total: usize,
     st: &mut WriteState,
     bbt: &BadBlockTable,
+    before_erase: impl FnOnce(),
     progress: &dyn Fn(usize),
 ) -> anyhow::Result<bool> {
     let page = nand::PAGE_SIZE as usize;
@@ -119,6 +120,7 @@ pub fn write_data_pass<T: Transport>(
         // partition (see the module docs). Whatever has been written
         // before is erased along with it — the write restarts from
         // zero.
+        before_erase();
         if let Err(e) = s.nand_erase(off, erase_len) {
             if !e.is_transport_loss() {
                 return Err(e.into());
@@ -394,6 +396,7 @@ mod tests {
             TOTAL,
             &mut WriteState::fresh(),
             &BadBlockTable::empty(),
+            || {},
             &|_| {},
         )
         .unwrap_err();
@@ -429,6 +432,7 @@ mod tests {
             TOTAL,
             &mut st,
             &BadBlockTable::empty(),
+            || {},
             &|_| {},
         )
         .unwrap();
@@ -447,6 +451,7 @@ mod tests {
             TOTAL,
             &mut st,
             &BadBlockTable::empty(),
+            || {},
             &|_| {},
         )
         .unwrap();
@@ -470,6 +475,7 @@ mod tests {
             TOTAL,
             &mut st,
             &BadBlockTable::empty(),
+            || {},
             &|_| {},
         )
         .expect_err("short erase range must be rejected");
@@ -517,6 +523,7 @@ mod tests {
             TOTAL,
             &mut st,
             &bbt,
+            || {},
             &|n| progress.borrow_mut().push(n),
         )
         .unwrap();
@@ -555,6 +562,7 @@ mod tests {
             TOTAL,
             &mut st,
             &bbt,
+            || {},
             &|_| {},
         )
         .unwrap_err();
@@ -586,6 +594,7 @@ mod tests {
             3 * PEB as usize,
             &mut st,
             &bbt,
+            || panic!("invalid image must not announce an erase"),
             &|_| {},
         )
         .expect_err("image must not fit the good capacity");

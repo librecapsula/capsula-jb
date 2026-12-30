@@ -1,4 +1,4 @@
-//! Preserve the backup's wpa_supplicant settings when provisioning a network.
+//! Preserve the speaker's wpa_supplicant settings when provisioning a network.
 use super::OverlayFile;
 use ring::pbkdf2;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -10,9 +10,9 @@ const STOCK_CONFIG: &[u8] = b"ctrl_interface=/var/run/wpa_supplicant\nupdate_con
 
 #[derive(Debug, thiserror::Error)]
 pub enum WifiConfigError {
-    #[error("Не удалось прочитать настройки Wi-Fi из бэкапа.")]
+    #[error("Не удалось прочитать текущие настройки Wi-Fi.")]
     Invalid,
-    #[error("В бэкапе уже есть сеть с максимальным приоритетом Wi-Fi.")]
+    #[error("На колонке уже есть сеть с максимальным приоритетом Wi-Fi.")]
     PriorityLimit,
 }
 
@@ -257,7 +257,7 @@ mod tests {
     }
 
     #[test]
-    fn unusable_backup_config_never_falls_back_to_a_single_network() {
+    fn unusable_current_config_never_falls_back_to_a_single_network() {
         let network = WifiNetwork::new("new", "password").unwrap();
         for config in [
             "network={\nssid=\"unterminated\"\n",

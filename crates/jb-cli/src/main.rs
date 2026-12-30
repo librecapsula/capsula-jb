@@ -6,16 +6,18 @@ mod backend;
 mod logging;
 mod progress;
 
-use anyhow::bail;
+use anyhow::{Context, bail};
 use clap::builder::{PossibleValuesParser, TypedValueParser};
 use clap::{CommandFactory, Parser, Subcommand};
 
+use jb_core::backup_catalog::{self, BackupEntry};
 use jb_core::format::humansize;
 use jb_core::model::Model;
 use jb_core::overlay::WifiNetwork;
 use jb_core::progress::UserCancelled;
-use jb_core::scenario::{Params, WriteKind, WritePlan};
+use jb_core::scenario::{BackupState, Params, WriteKind, WritePlan};
 use jb_core::session::{Command as SessionCommand, Decision, Event, Session};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 use std::time::Duration;
 
@@ -30,50 +32,53 @@ fn model_parser() -> impl TypedValueParser<Value = Model> {
 #[command(
     name = "capsula-jb",
     version,
-    about = "Джейлбрейк VK Capsula: дамп → оверлей adbd в userdata → ADB"
+    about = "Джейлбрейк VK Capsula с сохранением текущих данных колонки",
+    after_help = "Обычная прошивка с бэкапом для отката\n  capsula-jb --cli --model capsula\n  capsula-jb --cli --model capsula-mini-amlogic\n\nОткат из бэкапа этой колонки\n  capsula-jb --cli --model capsula restore\n  capsula-jb --cli --model capsula-mini-amlogic restore\n\nЕсли снятие бэкапа прервалось, повторите команду. Новый бэкап будет снят с начала."
 )]
 struct Cli {
-    /// Run without a window or a pause on exit (for scripts and agents)
+    /// Запустить без окна и паузы при выходе
     #[arg(long, global = true)]
     cli: bool,
 
-    /// Open the desktop window (default with no arguments)
+    /// Открыть графический интерфейс (по умолчанию без аргументов)
     #[cfg(feature = "gui")]
     #[arg(long, exclusive = true)]
     gui: bool,
 
-    /// The speaker model this run targets; required by the device
-    /// commands (possible values come from the model registry)
+    /// Модель подключаемой колонки
     #[arg(long, value_name = "MODEL", global = true, value_parser = model_parser())]
     model: Option<Model>,
 
-    /// USB wait in seconds (0 = unlimited). Post-flash USB detection is capped at 60 s
+    /// Время ожидания подключения до начала записи, в секундах (0 — без ограничения)
     #[arg(long, value_name = "SEC", default_value = "0", global = true)]
     wait: u64,
 
-    /// Confirm writes, including a proposed stock firmware update (for scripts)
+    /// Подтвердить запись со всеми обновлениями или удаление выбранной копии
     #[arg(long, global = true)]
     yes: bool,
 
-    /// Build a clean image instead of patching the dump (contents are lost)
-    #[arg(long, global = true)]
+    /// Сохранить краткий отчёт для GitHub в новый файл после операции с колонкой
+    #[arg(long, value_name = "FILE", global = true)]
+    report: Option<PathBuf>,
+
+    /// Удалить текущие данные колонки и создать чистый раздел
+    #[arg(long, help_heading = "Только для прошивки")]
     format_userdata: bool,
 
-    /// Skip backup verification and capture: the image is built from
-    /// scratch (contents are lost; edge cases — e.g. a broken directory)
-    #[arg(long, global = true)]
+    /// Пропустить проверку и создание бэкапа. Сам флаг не удаляет данные
+    #[arg(long, help_heading = "Только для прошивки")]
     no_backup: bool,
 
-    /// Skip adbd installation and the post-flash ADB and Wi-Fi IP checks
-    #[arg(long, global = true)]
+    /// Пропустить установку ADB и проверку подключения после перезагрузки
+    #[arg(long, help_heading = "Только для прошивки")]
     no_adbd: bool,
 
-    /// Disable the stock voice-agent startup script
-    #[arg(long, global = true)]
+    /// Отключить автозапуск штатного голосового помощника
+    #[arg(long, help_heading = "Только для прошивки")]
     disable_voice_agent: bool,
 
-    /// Configure WPA/WPA2-Personal Wi-Fi using CAPSULA_WIFI_PASSWORD
-    #[arg(long, value_name = "SSID", global = true)]
+    /// Настроить Wi-Fi WPA/WPA2-Personal, пароль из CAPSULA_WIFI_PASSWORD
+    #[arg(long, value_name = "SSID", help_heading = "Только для прошивки")]
     wifi_ssid: Option<String>,
 
     #[command(subcommand)]
@@ -82,31 +87,28 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Only dump the partitions into backup/ (nothing is written to the speaker)
+    /// Создать полный бэкап или проверить готовый. Данные колонки не изменятся
     Backup,
-    /// Restore from this speaker's backup. On an unrecognised Mini,
-    /// recover the partition layout, both slots and data offline.
+    /// Восстановить из бэкапа этой колонки. При неизвестной системе Мини вернуть также разметку и оба слота
     Restore,
-    /// Recover an unrecognised Amlogic Mini from stock OTA (both slots, wipes data)
+    /// Вернуть штатную прошивку из OTA на Мини с неопознанной системой. Данные будут удалены
     RestoreStock,
-    /// List the backups under backup/ — offline, no device needed
-    /// (what the GUI shows in its backup pane)
+    /// Показать локальные бэкапы и незавершённые попытки без подключения колонки
     Backups {
-        /// Verify every listed backup (a full SHA256 pass over the files)
+        /// Проверить опубликованные бэкапы, включая SHA256 всех файлов
         #[arg(long)]
         verify: bool,
     },
-    /// Delete one backup directory — offline, no device needed
-    /// (the GUI's "delete backup" button)
+    /// Удалить указанную копию без подключения колонки
     #[command(name = "backup-delete")]
     BackupDelete {
-        /// The model the backup belongs to
-        #[arg(value_parser = model_parser())]
+        /// Модель колонки, с которой снят бэкап
+        #[arg(id = "backup_model", value_name = "MODEL", value_parser = model_parser())]
         model: Model,
-        /// The speaker serial number
+        /// Серийный номер колонки
         serial: String,
     },
-    /// Live log of USB events
+    /// Показать подключения и отключения USB
     Monitor,
 }
 
@@ -198,18 +200,47 @@ fn fix_finder_cwd() -> std::io::Result<()> {
     Ok(())
 }
 
+impl Cli {
+    fn validate(&self) -> anyhow::Result<()> {
+        if self.report.is_some()
+            && matches!(
+                self.command,
+                Some(Command::Monitor | Command::Backups { .. } | Command::BackupDelete { .. })
+            )
+        {
+            bail!("--report доступен при прошивке, снятии бэкапа и восстановлении");
+        }
+        if self.command.is_some() {
+            for (enabled, flag) in [
+                (self.format_userdata, "--format-userdata"),
+                (self.no_backup, "--no-backup"),
+                (self.no_adbd, "--no-adbd"),
+                (self.disable_voice_agent, "--disable-voice-agent"),
+                (self.wifi_ssid.is_some(), "--wifi-ssid"),
+            ] {
+                if enabled {
+                    bail!("{flag} доступен только при прошивке");
+                }
+            }
+        }
+        if let Some(Command::BackupDelete { model, .. }) = &self.command
+            && self.model.is_some_and(|selected| selected != *model)
+        {
+            bail!("модель в --model не совпадает с моделью удаляемого бэкапа");
+        }
+        Ok(())
+    }
+}
+
 /// Parse the subcommand and run the scenario; all errors go through
 /// the return value (intercepted in main and logged with a timestamp).
 /// The scenario runs on the session worker thread; this loop is the
 /// UI side: progress bars, confirmations, the final result.
 fn run(cli: Cli, wait: Option<Duration>) -> anyhow::Result<()> {
-    // Resolve the command and reject conflicting flags before starting USB discovery.
-    if cli.command.is_some() && (cli.disable_voice_agent || cli.wifi_ssid.is_some()) {
-        bail!("--disable-voice-agent и --wifi-ssid доступны только при прошивке");
-    }
+    cli.validate()?;
     let command = match cli.command {
         Some(Command::Monitor) => return monitor_bus(),
-        Some(Command::Backups { verify }) => return list_backups(verify),
+        Some(Command::Backups { verify }) => return list_backups(Path::new("backup"), verify),
         Some(Command::BackupDelete { model, serial }) => {
             return delete_backup(model, &serial, cli.yes);
         }
@@ -227,36 +258,75 @@ fn run(cli: Cli, wait: Option<Duration>) -> anyhow::Result<()> {
                 None => None,
             },
         }),
-        Some(Command::Backup) => {
-            if cli.no_backup {
-                bail!("--no-backup несовместим с подкомандой backup");
-            }
-            SessionCommand::Backup
-        }
+        Some(Command::Backup) => SessionCommand::Backup,
         Some(Command::RestoreStock) => {
             if cli.model != Some(Model::CapsulaMiniAmlogic) {
                 bail!("restore-stock требует --model capsula-mini-amlogic");
             }
-            if cli.no_backup || cli.format_userdata || cli.no_adbd {
-                bail!("restore-stock не принимает параметры джейлбрейка");
-            }
             SessionCommand::RestoreStock
         }
-        Some(Command::Restore) => {
-            if cli.no_backup {
-                bail!("--no-backup несовместим с подкомандой restore");
-            }
-            if cli.format_userdata {
-                bail!("--format-userdata несовместим с подкомандой restore");
-            }
-            SessionCommand::Restore
-        }
+        Some(Command::Restore) => SessionCommand::Restore,
     };
     let Some(model) = cli.model else {
         bail!("укажите модель: --model {}", Model::names());
     };
+    // Reserve a new file before USB work. An export error after a completed
+    // write must not suggest repeating the operation.
+    let mut export = cli
+        .report
+        .as_deref()
+        .map(|path| ReportFile::create(path, model, &command))
+        .transpose()?;
     let session = Session::spawn(backend::for_model(model), wait);
+    let restricted_error = restricted_loader_error(&command);
     session.command(command);
+    let result = handle_events(session.events(), cli.yes, restricted_error, export.as_mut());
+    if let Some(export) = export {
+        export.finish();
+    }
+    result
+}
+
+struct ReportFile<'a> {
+    path: &'a Path,
+    file: std::fs::File,
+    model: Model,
+    report: jb_core::report::Report,
+}
+
+impl<'a> ReportFile<'a> {
+    fn create(path: &'a Path, model: Model, command: &SessionCommand) -> anyhow::Result<Self> {
+        let file = std::fs::File::create_new(path)
+            .with_context(|| format!("не удалось создать новый файл отчёта {}", path.display()))?;
+        let mut report = jb_core::report::Report::default();
+        report.begin(command);
+        Ok(Self {
+            path,
+            file,
+            model,
+            report,
+        })
+    }
+
+    fn finish(mut self) {
+        use std::io::Write;
+        match writeln!(self.file, "{}", self.report.text(self.model, "CLI")) {
+            Ok(()) => {
+                log::info!(target: logging::PROMPT, "Отчёт для GitHub сохранён в {}", self.path.display())
+            }
+            Err(error) => {
+                log::error!(target: logging::PROMPT, "Не удалось сохранить отчёт. {error}")
+            }
+        }
+    }
+}
+
+fn handle_events(
+    events: impl IntoIterator<Item = Event>,
+    yes: bool,
+    restricted_error: Option<&str>,
+    mut export: Option<&mut ReportFile<'_>>,
+) -> anyhow::Result<()> {
     let p = progress::CliProgress::new();
     // Keep the actionable prompt error (e.g. non-interactive stdin) while
     // the worker finishes handling our refusal.
@@ -271,31 +341,50 @@ fn run(cli: Cli, wait: Option<Duration>) -> anyhow::Result<()> {
         };
         let _ = reply.send(decision);
     };
-    loop {
-        match session.events().recv() {
-            Ok(Event::WaitingForDevice { hints }) => {
+    for event in events {
+        if let Some(output) = &mut export {
+            output.report.record(&event);
+        }
+        match event {
+            Event::WaitingForDevice { hints } => {
                 for h in hints {
                     log::info!("{h}");
                 }
             }
-            Ok(Event::Connecting) => {
+            Event::Connecting => {
                 log::info!("устройство найдено — подготавливаю колонку…")
             }
             // The session logs the model and serial number for both UIs.
-            Ok(Event::DeviceConnected { .. }) => {}
+            Event::DeviceConnected { .. } => {}
             // The platform logs the backup details inside
             // ensure_backup; nothing to add here.
-            Ok(Event::BackupState(_) | Event::RecoveryBackupReady { .. }) => {}
-            Ok(Event::Progress(ev)) => p.handle(ev),
-            Ok(Event::ConfirmRequested { plan, reply }) => {
-                answer(reply, confirm_write(&plan, cli.yes))
+            Event::BackupState(_) | Event::RecoveryBackupReady { .. } => {}
+            Event::Progress(ev) => p.handle(ev),
+            Event::ConfirmRequested { plan, reply } => answer(reply, confirm_write(&plan, yes)),
+            Event::AttentionRequested { notice, reply } => {
+                if let Some(reason) = restricted_error {
+                    answer(reply, Err(anyhow::anyhow!("{reason}")));
+                } else {
+                    for line in notice {
+                        log::warn!(target: logging::PROMPT, "{line}");
+                    }
+                    answer(reply, Ok(()));
+                }
             }
-            Ok(Event::AttentionRequested { notice, reply }) => {
-                answer(reply, confirm_attention(&notice, cli.yes))
+            Event::ConnectFailed { why, reply } => {
+                let retry = if yes {
+                    Err(anyhow::anyhow!("Подключение не удалось. {why}"))
+                } else {
+                    ask_yes(
+                        &format!("{why}\nПереподключить колонку и продолжить?"),
+                        "Проверьте подключение и повторите команду.",
+                    )
+                };
+                answer(reply, retry)
             }
-            Ok(Event::ConnectFailed { reply, .. }) => answer(reply, confirm_reconnect(cli.yes)),
-            Ok(Event::Finished(result)) => {
+            Event::Finished(result) => {
                 if let Err(err) = &result
+                    && !err.is::<jb_core::session::WriteInterrupted>()
                     && err.is::<jb_core::firmware::RecoveryAvailable>()
                 {
                     log::warn!(
@@ -303,40 +392,25 @@ fn run(cli: Cli, wait: Option<Duration>) -> anyhow::Result<()> {
                          Для чистой системы из OTA с удалением данных запустите capsula-jb --cli --model capsula-mini-amlogic restore-stock"
                     );
                 }
-                return result.map_err(|err| abort_reason.unwrap_or(err));
+                return result
+                    .map(|_| ())
+                    .map_err(|err| abort_reason.unwrap_or(err));
             }
-            Err(_) => bail!("поток сессии завершился неожиданно"),
         }
     }
+    bail!("поток сессии завершился неожиданно")
 }
 
-/// Write confirmation (skipped with --yes). The scenario requests it
-/// after measuring the partition and BEFORE any writing action — a
-/// refusal is safe. One wording for all platforms: the partition name,
-/// size and mode description come from the platform's WritePlan.
+/// A question and the plan it covers must remain visible even with RUST_LOG=error.
 fn confirm_write(plan: &WritePlan, yes: bool) -> anyhow::Result<()> {
     if let Some(update) = &plan.update {
-        log::warn!(
-            "{} Затем без перезагрузки будет записан образ с оверлеем.",
+        log::warn!(target: logging::PROMPT,
+            "{} Затем без перезагрузки будет записан образ данных.",
             update.description()
         );
     }
-    let verb = if plan.kind != WriteKind::Jailbreak {
-        "восстановление"
-    } else {
-        "запись"
-    };
-    let level = if matches!(
-        plan.kind,
-        WriteKind::RestoreStock | WriteKind::RecoverBackup
-    ) {
-        log::Level::Warn
-    } else {
-        log::Level::Info
-    };
-    log::log!(
-        level,
-        "{verb} {} ({}): {}",
+    log::info!(target: logging::PROMPT,
+        "{} · {}\n{}",
         plan.partition,
         humansize(plan.size),
         plan.mode
@@ -344,72 +418,41 @@ fn confirm_write(plan: &WritePlan, yes: bool) -> anyhow::Result<()> {
     if yes {
         return Ok(());
     }
-    if plan.kind == WriteKind::RestoreStock {
-        log::warn!("Стереть данные без бэкапа и восстановить оба слота из OTA? [y/N]");
-    } else if plan.kind == WriteKind::RecoverBackup {
-        log::warn!("Заменить оба слота и данные содержимым бэкапа? [y/N]");
-    } else if plan.update.is_some() {
-        log::warn!("обновить прошивку и продолжить запись? [y/N]");
-    } else {
-        log::info!("продолжить? [y/N]");
-    }
-    ask_yes("записи", "ничего не записано")
-}
-
-/// The degraded-flow consent (rockchip: the connect could not run our
-/// loader — the first generation or an incompatible batch, the full
-/// backup is impossible). On "continue" the worker waits for the stock
-/// loader re-entry and connects again; a refusal ends the run with
-/// nothing touched.
-fn confirm_attention(notice: &[String], yes: bool) -> anyhow::Result<()> {
-    for line in notice {
-        log::info!("{line}");
-    }
-    if yes {
-        log::info!("--yes: продолжаю без полного бэкапа");
-        return Ok(());
-    }
-    log::info!("продолжить без полного бэкапа? [y/N]");
+    let question = match plan.kind {
+        WriteKind::RestoreStock => "Стереть данные без бэкапа и восстановить оба слота из OTA?",
+        WriteKind::RecoverBackup => "Заменить оба слота и данные содержимым бэкапа?",
+        WriteKind::RestoreBackup => "Восстановить из бэкапа?",
+        WriteKind::Jailbreak if plan.update.is_some() => "Обновить прошивку и продолжить запись?",
+        WriteKind::Jailbreak => "Записать образ на колонку?",
+    };
     ask_yes(
-        "продолжения без полного бэкапа",
-        "на колонку не писалось, бэкап не снимался",
+        question,
+        "Запись не началась. После согласования всего плана повторите с --yes.",
     )
 }
 
-/// The connect failed outright (a device-state problem: a wedged
-/// loader persona, a refused reset; the error itself is already logged
-/// by the worker). On "continue" the worker waits for the device to
-/// reappear and connects again; a refusal ends the run with nothing
-/// touched.
-fn confirm_reconnect(yes: bool) -> anyhow::Result<()> {
-    if yes {
-        log::info!("--yes: жду переподключения колонки");
-        return Ok(());
+/// Do not suggest erasing data to a user who only asked for a backup or restore.
+fn restricted_loader_error(command: &SessionCommand) -> Option<&'static str> {
+    match command {
+        SessionCommand::Jailbreak(params) if params.allows_restricted_flash() => None,
+        SessionCommand::Jailbreak(_) => Some(
+            "Ограниченный загрузчик Rockchip. Прошивка возможна только с \
+             --no-backup --format-userdata и удалит все данные.",
+        ),
+        _ => Some("Ограниченный загрузчик Rockchip. Бэкап и восстановление недоступны."),
     }
-    log::info!("переподключить колонку и продолжить? [y/N]");
-    ask_yes(
-        "переподключения",
-        "на колонку не писалось, бэкап не снимался",
-    )
 }
 
-/// The [y/N] prompt. Non-interactive stdin (CI, LLM agent shells,
-/// redirected input): never hang on a prompt nobody can answer — fail
-/// with an actionable message instead. Nothing has been done at this
-/// point, so an exit is safe.
-fn ask_yes(what: &str, not_done: &str) -> anyhow::Result<()> {
+fn ask_yes(question: &str, guidance: &str) -> anyhow::Result<()> {
     use std::io::{IsTerminal, Write};
-    std::io::stdout().flush().ok();
+    log::info!(target: logging::PROMPT, "{question} [y/N]");
+    std::io::stdout().flush()?;
     if !std::io::stdin().is_terminal() {
-        bail!(
-            "нужно подтверждение {what}, но stdin не интерактивен; {not_done}. \
-             Согласуйте с пользователем и перезапустите с --yes"
-        );
+        bail!("Нужно подтверждение. Ввод не интерактивен. {guidance}");
     }
     let mut ans = String::new();
     std::io::stdin().read_line(&mut ans)?;
-    let ans = ans.trim().to_lowercase();
-    if ans != "y" && ans != "yes" {
+    if !matches!(ans.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
         bail!(UserCancelled);
     }
     Ok(())
@@ -456,51 +499,116 @@ fn monitor_bus() -> anyhow::Result<()> {
     }
 }
 
-/// `capsula-jb backups` — the offline backup listing: everything the
-/// GUI's backup pane shows, for agents and scripts. `--verify` adds
-/// the full SHA256 pass over every listed directory.
-fn list_backups(verify: bool) -> anyhow::Result<()> {
-    let entries = jb_core::backup_catalog::scan(std::path::Path::new("backup"));
-    if entries.is_empty() {
-        log::info!("бэкапов нет (каталог backup/ пуст или отсутствует)");
+#[derive(Default)]
+struct BackupListing {
+    published: Vec<BackupEntry>,
+    incomplete: Vec<PathBuf>,
+    invalid: Vec<(PathBuf, String)>,
+}
+
+/// Pick the backend from the directory, never from an unchecked manifest.
+/// Only published backups have a capture date and can be verified.
+fn scan_backups(root: &Path) -> anyhow::Result<BackupListing> {
+    let mut listing = BackupListing::default();
+    for &model in Model::ALL {
+        let parent = root.join(model.name());
+        let dirs = match std::fs::read_dir(&parent) {
+            Ok(dirs) => dirs,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                listing.invalid.push((parent, error.to_string()));
+                continue;
+            }
+        };
+        let backend = backend::for_model(model);
+        for dir in dirs {
+            let dir = dir.with_context(|| format!("чтение каталога {}", parent.display()))?;
+            let kind = dir
+                .file_type()
+                .with_context(|| format!("чтение {}", dir.path().display()))?;
+            if kind.is_file() {
+                continue;
+            }
+            let name = dir.file_name();
+            let Some(serial) = name.to_str() else {
+                listing
+                    .invalid
+                    .push((dir.path(), "некорректное имя каталога".into()));
+                continue;
+            };
+            if serial.starts_with('.') || serial.starts_with("failed-") {
+                continue;
+            }
+            if !kind.is_dir() || jb_core::backup_store::dir_name(serial) != serial {
+                listing
+                    .invalid
+                    .push((dir.path(), "некорректный каталог бэкапа".into()));
+                continue;
+            }
+            match backend.backup_state_at(&parent, serial) {
+                BackupState::None => {}
+                BackupState::Incomplete => listing.incomplete.push(dir.path()),
+                BackupState::Invalid { dir, reason } => listing.invalid.push((dir, reason)),
+                BackupState::Complete { dir } => {
+                    match backup_catalog::read_for(&dir, model, serial) {
+                        Ok(entry) => listing.published.push(entry),
+                        Err(error) => listing.invalid.push((dir, format!("{error:#}"))),
+                    }
+                }
+            }
+        }
+    }
+    listing
+        .published
+        .sort_by(|a, b| a.manifest.created_utc.cmp(&b.manifest.created_utc));
+    listing.incomplete.sort();
+    listing.invalid.sort();
+    Ok(listing)
+}
+
+fn list_backups(root: &Path, verify: bool) -> anyhow::Result<()> {
+    let listing = scan_backups(root)?;
+    if listing.published.is_empty() && listing.incomplete.is_empty() && listing.invalid.is_empty() {
+        log::info!("бэкапов нет");
         return Ok(());
     }
-    let mut failures = 0;
-    for e in &entries {
-        let status = match e.manifest.status {
-            jb_core::backup_catalog::Status::Complete => "полный",
-            jb_core::backup_catalog::Status::Partial => "с оговорками",
-        };
+    let mut failures = listing.invalid.len();
+    for e in &listing.published {
         log::info!(
-            "{} · серийный номер {} · {} · {} · {}",
+            "{} · серийный номер {} · {} · {}",
             e.manifest.model.label(),
             e.manifest.serial,
             e.manifest.created_utc,
             humansize(e.total_bytes()),
-            status,
         );
         log::info!("  каталог: {}", e.dir.display());
-        for note in &e.manifest.notes {
-            log::info!("  заметка: {note}");
-        }
         if verify {
             let backend = backend::for_model(e.manifest.model);
             match backend.verify_backup(e) {
                 Ok(()) => {
-                    log::info!("  проверка: ок");
+                    log::info!("  файлы проверены");
                     if let Some(info) = jb_core::firmware::inspect(e, backend.firmware_reader()) {
                         log::info!("  {info}");
                     }
                 }
                 Err(err) => {
-                    log::error!("  проверка не пройдена: {err:#}");
+                    log::error!("{} · проверка не пройдена: {err:#}", e.dir.display());
                     failures += 1;
                 }
             }
         }
     }
-    if failures > 0 {
-        bail!("не прошли проверку бэкапы: {failures}");
+    for dir in listing.incomplete {
+        log::warn!(
+            "{} · бэкап не завершён, при повторе будет снят заново",
+            dir.display()
+        );
+    }
+    for (dir, reason) in listing.invalid {
+        log::warn!("{} · ошибка бэкапа: {reason}", dir.display());
+    }
+    if verify && failures > 0 {
+        bail!("ошибок при проверке бэкапов: {failures}");
     }
     Ok(())
 }
@@ -510,24 +618,160 @@ fn list_backups(verify: bool) -> anyhow::Result<()> {
 /// rules: interactive [y/N], non-interactive (agents) refuses and
 /// points at --yes.
 fn delete_backup(model: Model, serial: &str, yes: bool) -> anyhow::Result<()> {
-    let Some(entry) = jb_core::backup_catalog::open(std::path::Path::new("backup"), model, serial)
-    else {
-        bail!("бэкап не найден: backup/{}/{serial}", model.name());
-    };
-    log::info!(
-        "удалить бэкап {} · {} · {}?",
-        entry.dir.display(),
-        model.label(),
-        humansize(entry.total_bytes())
-    );
-    for note in &entry.manifest.notes {
-        log::info!("  заметка: {note}");
-    }
-    log::info!("продолжить? [y/N]");
+    let dir = Path::new("backup")
+        .join(model.name())
+        .join(jb_core::backup_store::dir_name(serial));
+    let entry = backup_catalog::read_for(&dir, model, serial)
+        .with_context(|| format!("удаление невозможно, проверьте {}", dir.display()))?;
     if !yes {
-        ask_yes("удаления", "бэкап не удалён")?;
+        ask_yes(
+            &format!(
+                "Удалить бэкап {} · {} · {} · {}?",
+                entry.dir.display(),
+                model.label(),
+                entry.manifest.created_utc,
+                humansize(entry.total_bytes())
+            ),
+            "Копия сохранена. После согласования удаления повторите с --yes.",
+        )?;
     }
-    jb_core::backup_catalog::delete(&entry.dir, model, serial)?;
+    jb_core::backup_catalog::delete(&entry, model, serial)?;
     log::info!("удалён: {}", entry.dir.display());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jb_core::backup_store::CaptureDirectory;
+    use std::fs;
+
+    #[test]
+    fn reject_flash_only_flags_and_contradictory_models_before_usb_or_deletion() {
+        for args in [
+            "backup --format-userdata",
+            "restore --no-adbd",
+            "restore-stock --no-backup",
+            "--no-adbd backup",
+            "--model capsula backup-delete capsula-mini-amlogic TEST --yes",
+            "backups --report issue.txt",
+        ] {
+            if let Ok(cli) =
+                Cli::try_parse_from(std::iter::once("capsula-jb").chain(args.split_whitespace()))
+            {
+                assert!(cli.validate().is_err(), "{args}");
+            }
+        }
+        let Err(help) = Cli::try_parse_from(["capsula-jb", "restore", "--help"]) else {
+            panic!("expected restore help");
+        };
+        assert!(help.to_string().contains("--model"));
+        assert!(!help.to_string().contains("--format-userdata"));
+        let cli =
+            Cli::try_parse_from(["capsula-jb", "--model", "capsula", "--yes", "restore"]).unwrap();
+        assert!(cli.validate().is_ok());
+        assert!(
+            Cli::try_parse_from(["capsula-jb", "--model", "capsula", "--allow-partial-backup"])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn yes_cannot_authorize_a_restricted_flash_or_a_partial_backup() {
+        let flash = |no_backup, format_userdata| {
+            SessionCommand::Jailbreak(Params {
+                no_backup,
+                format_userdata,
+                ..Params::default()
+            })
+        };
+        for (command, allowed) in [
+            (SessionCommand::Backup, false),
+            (SessionCommand::Restore, false),
+            (flash(false, false), false),
+            (flash(true, false), false),
+            (flash(false, true), false),
+            (flash(true, true), true),
+        ] {
+            let (reply, answer) = std::sync::mpsc::channel();
+            let events = [
+                Event::AttentionRequested {
+                    notice: vec![],
+                    reply,
+                },
+                Event::Finished(Err(UserCancelled.into())),
+            ];
+            let result =
+                handle_events(events, true, restricted_loader_error(&command), None).unwrap_err();
+            if allowed {
+                assert_eq!(answer.try_recv().unwrap(), Decision::Proceed);
+                assert!(result.is::<UserCancelled>());
+            } else {
+                assert_eq!(answer.try_recv().unwrap(), Decision::Abort);
+                assert_eq!(
+                    result.to_string().contains("--no-backup --format-userdata"),
+                    matches!(command, SessionCommand::Jailbreak(_))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn yes_does_not_retry_and_the_report_excludes_the_local_error() -> anyhow::Result<()> {
+        let tmp = CaptureDirectory::create(&std::env::temp_dir(), "capsula-report")?;
+        let path = tmp.path().join("issue.txt");
+        let create = || ReportFile::create(&path, Model::Capsula, &SessionCommand::Restore);
+        let mut export = create()?;
+        let (reply, answer) = std::sync::mpsc::channel();
+        let events = [
+            Event::Connecting,
+            Event::ConnectFailed {
+                why: "PRIVATE USB info".into(),
+                reply,
+            },
+            Event::Finished(Err(UserCancelled.into())),
+        ];
+        let error = handle_events(events, true, None, Some(&mut export)).unwrap_err();
+        assert_eq!(answer.try_recv()?, Decision::Abort);
+        assert!(error.to_string().contains("PRIVATE"));
+        export.finish();
+        assert!(create().is_err());
+        let report = fs::read_to_string(path)?;
+        assert!(report.contains("CLI") && report.contains("Ошибка подключения"));
+        assert!(!report.contains("PRIVATE"));
+        fs::remove_dir_all(tmp.path())?;
+        Ok(())
+    }
+
+    #[test]
+    fn listing_separates_unfinished_and_damaged_backups() -> anyhow::Result<()> {
+        let tmp = CaptureDirectory::create(&std::env::temp_dir(), "capsula-cli")?;
+        let root = tmp.path();
+        let mini = root.join(Model::CapsulaMiniAmlogic.name());
+        let mut env = b"deviceid=ABCD1234\n".to_vec();
+        env.resize(amlogic::ENV_SIZE, 0);
+        jb_amlogic::capture::start_capture(&mini, &env)?;
+        for name in ["failed-1", ".hidden"] {
+            let dir = mini.join(name);
+            fs::create_dir(&dir)?;
+            fs::write(dir.join(backup_catalog::MANIFEST), b"{")?;
+        }
+        let listing = scan_backups(root)?;
+        assert!(listing.published.is_empty() && listing.invalid.is_empty());
+        assert_eq!(listing.incomplete, [mini.join("ABCD1234")]);
+        list_backups(root, true)?;
+
+        for model in Model::ALL {
+            let dir = root.join(model.name()).join("DEADBEEF");
+            fs::create_dir_all(&dir)?;
+            fs::write(dir.join(backup_catalog::MANIFEST), b"{")?;
+        }
+        let listing = scan_backups(root)?;
+        assert_eq!(listing.invalid.len(), Model::ALL.len());
+        assert_eq!(listing.incomplete.len(), 1);
+        list_backups(root, false)?;
+        assert!(list_backups(root, true).is_err());
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
 }

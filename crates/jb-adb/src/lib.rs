@@ -40,14 +40,13 @@ pub fn check(
     usb_id: (u16, u16),
     target: Target<'_>,
     stable: Duration,
-    wait: Option<Duration>,
     marker: &str,
 ) -> Result<Option<Ipv4Addr>> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     let result = runtime.block_on(async {
-        let info = wait_stable(stable, wait, async || find(usb_id, &target).await).await?;
+        let info = wait_stable(stable, async || find(usb_id, &target).await).await?;
         timeout(Duration::from_secs(15), probe(info, marker))
             .await
             .context("Колонка не ответила вовремя.")?
@@ -80,11 +79,9 @@ async fn find(usb_id: (u16, u16), target: &Target<'_>) -> Option<(nusb::DeviceId
 // on a failed scan, disappearance, or replacement of the actual USB instance.
 async fn wait_stable<T: Eq, D>(
     stable: Duration,
-    wait: Option<Duration>,
     mut poll: impl AsyncFnMut() -> Option<(T, D)>,
 ) -> Result<D> {
-    let boot = wait.unwrap_or(BOOT_TIMEOUT).min(BOOT_TIMEOUT);
-    timeout(boot, async {
+    timeout(BOOT_TIMEOUT, async {
         let mut seen = None;
         loop {
             match (poll().await, &seen) {

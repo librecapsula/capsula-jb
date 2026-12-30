@@ -2,6 +2,7 @@
 
 use amlogic::{AmlogicSession, Transport};
 use anyhow::{Context, anyhow};
+use jb_core::progress::{Progress, ProgressFn};
 
 /// Capture the raw text export of the u-boot environment. bulkcmd
 /// replies go to the serial console, so the environment is exported
@@ -80,6 +81,7 @@ pub fn require_mini(raw: &[u8]) -> anyhow::Result<jb_core::firmware::BootSlot> {
 pub fn save_checked<T: Transport>(
     s: &mut AmlogicSession<T>,
     original: &[u8],
+    progress: ProgressFn,
     check: impl Fn(&str) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     let verify = |s: &mut AmlogicSession<T>| -> anyhow::Result<()> {
@@ -92,7 +94,17 @@ pub fn save_checked<T: Transport>(
         check(crate::capture::environment_text(&current)?)
     };
     verify(s)?;
+    progress(Progress::WriteStarted {
+        name: "U-Boot env".into(),
+    });
     s.bulk_cmd("echo; saveenv")
         .context("не удалось сохранить окружение U-Boot")?;
-    verify(s)
+    progress(Progress::VerifyStarted {
+        name: "U-Boot env".into(),
+    });
+    verify(s)?;
+    progress(Progress::Verified {
+        name: "U-Boot env".into(),
+    });
+    Ok(())
 }

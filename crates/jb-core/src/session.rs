@@ -10,16 +10,18 @@
 //! closes — that aborts).
 
 use crate::backend::{Backend, ConnectError};
+use crate::backup::InvalidBackup;
 use crate::backup_catalog::{self, BackupEntry};
 use crate::firmware::{self, FirmwareInfo, RecoveryAvailable};
 use crate::model::Model;
 use crate::ota::Update;
 use crate::overlay::JailbreakStatus;
-use crate::progress::{Progress, ProgressFn, UserCancelled};
+use crate::progress::{AdbStatus, Progress, ProgressFn, UserCancelled, WaitTimeout};
 use crate::scenario::{
-    self, BackupState, Params, Platform, Prepared, RecoverySource, WriteKind, WritePlan,
+    self, BackupState, Confirm, Params, Platform, RecoverySource, WriteOutcome, WritePlan,
 };
 use anyhow::{Context, Result, bail};
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -34,12 +36,10 @@ pub struct Identity {
     pub model: Model,
     /// Speaker serial number from the Rockchip loader or Amlogic U-Boot.
     pub serial: String,
-    /// First generation (rockchip only): the full backup is impossible
-    /// (0xCC above the 32 MiB read mask), userdata is always built
-    /// from scratch.
+    /// First generation by serial number (Rockchip only).
     pub firstgen: bool,
-    /// Platform caveats to show next to the identity.
-    pub caveats: Vec<String>,
+    /// The loader cannot read user data, including some later batches.
+    pub restricted_loader: bool,
 }
 
 /// What the UI asks the session to run. Served one at a time; the
@@ -80,8 +80,8 @@ pub enum Event {
     DeviceConnected {
         identity: Identity,
     },
-    /// The connected column's backup situation (also re-emitted after
-    /// every finished operation — a backup may have appeared).
+    /// The connected column's backup situation (also re-emitted before
+    /// each completion so the UI never enables actions on obsolete results).
     BackupState(BackupState),
     /// Only after validating a complete local capture against this recovery target.
     RecoveryBackupReady {
@@ -114,7 +114,7 @@ pub enum Event {
     },
     /// The operation ended (Ok = the scenario completed). The worker
     /// stays alive for the next command.
-    Finished(Result<()>),
+    Finished(Result<Option<WriteOutcome>>),
 }
 
 /// The UI-side handle: send commands, receive events. Dropping it ends
@@ -168,21 +168,22 @@ impl FirmwareCache {
         Ok(info)
     }
 
-    /// The GUI preloads both values. Mini preflight in the CLI may already
-    /// have read just the system. Restore never needs to inspect data.
-    fn inspect_device(
+    fn current(
         &self,
         platform: &mut dyn Platform,
         progress: ProgressFn,
     ) -> Result<Option<FirmwareInfo>> {
-        let cached = self.device.lock().unwrap().clone();
-        if cached.jailbreak.is_some() && cached.firmware.is_some() {
-            return Ok(cached.firmware);
+        let cached = self.device.lock().unwrap().firmware.clone();
+        match cached {
+            Some(info) => Ok(Some(info)),
+            None => self.read_device(platform, progress),
         }
-        let firmware = match cached.firmware {
-            Some(info) => Some(info),
-            None => self.read_device(platform, progress)?,
-        };
+    }
+
+    /// Reading the marker can mean transferring the whole data partition.
+    /// Only the initial dashboard needs this preview.
+    fn inspect_device(&self, platform: &mut dyn Platform, progress: ProgressFn) -> Result<()> {
+        let firmware = self.read_device(platform, progress)?;
         let status = if firmware.is_some() {
             platform.read_jailbreak(progress)?
         } else {
@@ -191,72 +192,60 @@ impl FirmwareCache {
         log::info!("{status}");
         // A verified reconnect during the transfer clears the old cache.
         *self.device.lock().unwrap() = DeviceInfo {
-            firmware: firmware.clone(),
+            firmware,
             jailbreak: Some(status),
         };
-        Ok(firmware)
-    }
-
-    fn planned_update(
-        &self,
-        prepared: &Prepared,
-        current: &FirmwareInfo,
-    ) -> Result<Option<Update>> {
-        let Err(mismatch) = current.check_version() else {
-            return Ok(None);
-        };
-        if prepared.dir.is_none() || !prepared.complete {
-            // A previous inspection never authorizes OTA with --no-backup.
-            return Err(mismatch.into());
-        }
-        let cached = self.backup.lock().unwrap();
-        let backup = cached
-            .as_ref()
-            .context("для обновления нужен проверенный бэкап")?;
-        let update = Update::new(backup.entry.manifest.model, current.clone())?;
-        // A manifest marked complete must actually contain rollback images
-        // for every firmware partition about to be overwritten.
-        for partition in update.partitions() {
-            backup
-                .entry
-                .patch_base(partition)
-                .context("проверка бэкапа перед обновлением")?;
-        }
-        Ok(Some(update))
+        Ok(())
     }
 
     fn clear_backup(&self) {
         *self.backup.lock().unwrap() = None;
     }
 
-    fn inspect_existing(&self, backend: &dyn Backend, identity: &Identity) -> Result<()> {
-        self.clear_backup();
-        if let BackupState::Complete { dir } = backend.backup_state() {
-            let entry = backup_catalog::read_for(&dir, identity.model, &identity.serial)?;
-            backend.verify_backup(&entry).context("проверка бэкапа")?;
-            self.inspect(entry, backend.firmware_reader());
+    /// A valid replacement in the same folder must not inherit the previous
+    /// version label. Never read a file while holding a lock used by the UI.
+    fn discard_stale_preview(&self, dir: &std::path::Path, identity: &Identity) {
+        if self.backup.lock().unwrap().is_none() {
+            return;
         }
-        Ok(())
+        let current = backup_catalog::read_for(dir, identity.model, &identity.serial).ok();
+        let mut cached = self.backup.lock().unwrap();
+        if cached
+            .as_ref()
+            .is_some_and(|old| current.is_none_or(|entry| entry.manifest != old.entry.manifest))
+        {
+            *cached = None;
+        }
     }
 
-    fn inspect_prepared(
+    fn inspect_existing(
         &self,
-        prepared: &Prepared,
+        backend: &dyn Backend,
+        identity: &Identity,
+    ) -> Result<Option<InspectedBackup>> {
+        let state = backend.backup_state();
+        if let BackupState::Invalid { reason, .. } = &state {
+            return Err(anyhow::anyhow!("{reason}").context(InvalidBackup));
+        }
+        let Some(dir) = state.dir() else {
+            self.clear_backup();
+            return Ok(None);
+        };
+        let entry = backup_catalog::read_for(dir, identity.model, &identity.serial)
+            .context(InvalidBackup)?;
+        backend.verify_backup(&entry).context(InvalidBackup)?;
+        let info = self.inspect_verified(&entry, identity, backend.firmware_reader())?;
+        Ok(Some(InspectedBackup { entry, info }))
+    }
+
+    fn inspect_verified(
+        &self,
+        entry: &BackupEntry,
         identity: &Identity,
         reader: firmware::Reader,
-    ) -> Result<()> {
-        let Some(dir) = prepared.dir.as_deref() else {
-            // --no-backup leaves the displayed rollback point alone.
-            return Ok(());
-        };
-        if !prepared.complete {
-            self.clear_backup();
-            return Ok(());
-        }
-        let entry = backup_catalog::read_for(dir, identity.model, &identity.serial)
-            .inspect_err(|_| self.clear_backup())?;
-        self.inspect(entry, reader);
-        Ok(())
+    ) -> Result<Option<FirmwareInfo>> {
+        entry.ensure_identity(identity.model, &identity.serial)?;
+        Ok(self.inspect(entry.clone(), reader))
     }
 
     /// Reuse only the saved active slot's version. The incoming manifest,
@@ -266,21 +255,14 @@ impl FirmwareCache {
         backend: &dyn Backend,
         identity: &Identity,
     ) -> Result<Option<(BackupEntry, FirmwareInfo)>> {
-        let BackupState::Complete { dir } = backend.backup_state() else {
+        let Some(InspectedBackup { entry, info }) = self.inspect_existing(backend, identity)?
+        else {
             return Ok(None);
         };
-        let entry = backup_catalog::read_for(&dir, identity.model, &identity.serial)?;
-        anyhow::ensure!(
-            entry.manifest.status == backup_catalog::Status::Complete,
-            "бэкап неполный"
-        );
-        let info = self
-            .inspect(entry.clone(), backend.firmware_reader())
-            .context("не удалось определить версию прошивки из бэкапа")?;
+        let info = info.context("не удалось определить версию прошивки из бэкапа")?;
         backend
             .verify_recovery_backup(&entry, &info)
-            .context("бэкап не подходит для восстановления разметки")
-            .inspect_err(|_| self.clear_backup())?;
+            .context("бэкап не подходит для восстановления разметки")?;
         Ok(Some((entry, info)))
     }
 
@@ -383,6 +365,180 @@ impl Drop for Session {
     }
 }
 
+/// OTA is authorized only by this operation's verified capture.
+fn planned_update(backup: Option<&BackupEntry>, current: FirmwareInfo) -> Result<Option<Update>> {
+    let Err(mismatch) = current.check_version() else {
+        return Ok(None);
+    };
+    let Some(backup) = backup else {
+        return Err(mismatch.into());
+    };
+    let update = Update::new(backup.manifest.model, current)?;
+    for partition in update.partitions() {
+        backup
+            .require_rollback_image(partition)
+            .context("проверка бэкапа перед обновлением")?;
+    }
+    Ok(Some(update))
+}
+
+/// Preserve the original cause, but never offer an automatic recovery action
+/// in response to an error after the first destructive command.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct WriteInterrupted(String);
+
+/// Track only actual device changes. Consent, transfer bars and USB discovery
+/// can all precede the first write. None of those imply a partial update.
+#[derive(Default)]
+struct WriteProgress {
+    current: Option<String>,
+    position: Option<(u64, u64)>,
+    last_verified: Option<String>,
+    unverified: Vec<String>,
+}
+
+impl WriteProgress {
+    fn observe(&mut self, event: &Progress) {
+        match event {
+            Progress::WriteStarted { name } => {
+                self.current = Some(format!("запись {name}"));
+                self.position = None;
+            }
+            Progress::VerifyStarted { name } => {
+                self.current = Some(format!("проверка {name}"));
+                self.position = None;
+            }
+            Progress::TransferProgress { done, total, .. } if self.current.is_some() => {
+                self.position = Some((*done, *total));
+            }
+            Progress::Verified { name } => {
+                self.current = Some(format!("после проверки {name}"));
+                self.last_verified = Some(name.clone());
+                self.position = None;
+            }
+            Progress::Unverified { name } => {
+                self.current = Some(format!("после записи {name}"));
+                self.unverified.push(name.clone());
+                self.position = None;
+            }
+            _ => {}
+        }
+    }
+
+    fn complete(&self, result: &mut WriteOutcome) {
+        if !self.unverified.is_empty() {
+            result.message.push_str(&format!(
+                " Проверка чтением недоступна для {}.",
+                self.unverified.join(", ")
+            ));
+            log::warn!("{}", result.message);
+        } else {
+            if self.last_verified.is_some() {
+                result.message.push_str(" Запись проверена чтением.");
+            }
+            log::info!("{}", result.message);
+        }
+    }
+
+    fn failure(&self, err: anyhow::Error) -> anyhow::Error {
+        let Some(stage) = &self.current else {
+            return if err.is::<UserCancelled>() || err.is::<RecoveryAvailable>() {
+                err
+            } else {
+                err.context("Запись не началась. Данные колонки не изменены")
+            };
+        };
+        let mut reason = format!("Возможна частичная запись. Этап — {stage}");
+        if let Some((done, total)) = self.position {
+            reason.push_str(&format!(" ({done} из {total} байт)"));
+        }
+        if let Some(last) = &self.last_verified {
+            reason.push_str(&format!(". Последний проверенный раздел — {last}"));
+        }
+        err.context(WriteInterrupted(reason))
+    }
+}
+
+fn run_flash(
+    backend: &mut dyn Backend,
+    identity: &Identity,
+    firmware: &FirmwareCache,
+    params: &Params,
+    confirm: Confirm,
+    progress: ProgressFn,
+) -> Result<WriteOutcome> {
+    let reader = backend.firmware_reader();
+    // A preview is optional. Verify the current system before taking
+    // a new automatic snapshot, then re-read it after a reconnect.
+    if !identity.restricted_loader {
+        firmware.current(backend, progress)?;
+    }
+    let check = |platform: &mut dyn Platform, backup: Option<&BackupEntry>| {
+        if let Some(entry) = backup {
+            firmware.inspect_verified(entry, identity, reader)?;
+        }
+        match firmware.current(platform, progress)? {
+            Some(info) => planned_update(backup, info),
+            None => Ok(None), // restricted stock loader
+        }
+    };
+    let (update, outcome) = scenario::jailbreak(backend, params, &check, confirm, progress)?;
+    let mut device = firmware.device.lock().unwrap();
+    if let Some(update) = update {
+        device.firmware = Some(update.installed());
+    }
+    device.jailbreak = match outcome.adb {
+        Some(AdbStatus::Connected(_) | AdbStatus::NoIp { .. }) => Some(JailbreakStatus::Current),
+        _ => None,
+    };
+    Ok(outcome)
+}
+
+fn run_restore(
+    backend: &mut dyn Backend,
+    identity: &Identity,
+    firmware: &FirmwareCache,
+    offer: Option<RecoveryAvailable>,
+    ota: bool,
+    confirm: Confirm,
+    progress: ProgressFn,
+) -> Result<WriteOutcome> {
+    // A damaged active system must not block an ordinary Rockchip restore.
+    let available = if backend.supports_layout_recovery() {
+        match offer {
+            Some(offer) => Some(offer),
+            None => match firmware.current(backend, progress) {
+                Err(err) => Some(err.downcast::<RecoveryAvailable>()?),
+                Ok(_) => None,
+            },
+        }
+    } else {
+        None
+    };
+    let Some(available) = available else {
+        anyhow::ensure!(
+            !ota,
+            "восстановление из OTA доступно только при неопознанной прошивке Мини"
+        );
+        return scenario::restore(backend, confirm, progress);
+    };
+    // Reopen the current manifest before confirmation. Never switch sources on a failure.
+    let (entry, info);
+    let source = if ota {
+        RecoverySource::Ota
+    } else {
+        (entry, info) = firmware
+            .recovery_entry(backend, identity)?
+            .context("для восстановления разметки нужен полный бэкап этой колонки")?;
+        RecoverySource::Backup {
+            entry: &entry,
+            version: &info.fw_version,
+        }
+    };
+    scenario::recover_layout(backend, &available, source, confirm, progress)
+}
+
 fn worker(
     mut backend: Box<dyn Backend>,
     wait: Option<Duration>,
@@ -391,6 +547,11 @@ fn worker(
     waiting: &AtomicBool,
     firmware: FirmwareCache,
 ) {
+    log::info!(
+        "Capsula JB {} · {}",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS
+    );
     let identity = match wait_for_backend(backend.as_mut(), wait, &events, waiting) {
         Ok(identity) => identity,
         Err(e) => {
@@ -398,136 +559,139 @@ fn worker(
             return;
         }
     };
-    let progress = |ev: Progress| {
-        if matches!(ev, Progress::WaitingForDevice { .. }) {
-            firmware.clear_device();
-        }
-        let _ = events.send(Event::Progress(ev));
-    };
     let confirm = |plan: &WritePlan| -> Result<()> {
         ask_user(&events, |reply| Event::ConfirmRequested {
             plan: plan.clone(),
             reply,
         })?;
-        // Even a failed write may have replaced data or the active system.
-        let mut device = firmware.device.lock().unwrap();
-        device.jailbreak = None;
-        if plan.kind != WriteKind::Jailbreak || plan.update.is_some() {
-            device.firmware = None;
-        }
+        log::info!("Подтверждено · {} · {}", plan.partition, plan.summary());
         Ok(())
     };
-
-    let reader = backend.firmware_reader();
-    let check_firmware =
-        |platform: &mut dyn Platform, prepared: &Prepared| -> Result<Option<Update>> {
-            firmware.inspect_prepared(prepared, &identity, reader)?;
-            match firmware.inspect_device(platform, &progress)? {
-                Some(info) => firmware.planned_update(prepared, &info),
-                None => Ok(None), // restricted stock loader
-            }
-        };
-    // Only the inspection of this connected speaker may supply the offer.
-    // Verifying an unrelated disk backup cannot invalidate or grant it.
+    let data_partition = backend.data_partition();
     let mut offer = None;
+    let mut invalid_backup = None;
     for cmd in commands {
+        let flash = matches!(cmd, Command::Jailbreak(_));
+        let writes_device = flash || matches!(cmd, Command::Restore | Command::RestoreStock);
+        let write = RefCell::new(WriteProgress::default());
+        let progress = |ev: Progress| {
+            let mut status = write.borrow_mut();
+            if let Progress::WaitingForDevice { wait: gate, .. } = &ev {
+                if status.current.is_none() {
+                    gate.limit(wait);
+                }
+                firmware.clear_device();
+            }
+            if let Progress::WriteStarted { name } = &ev
+                && status.current.is_none()
+            {
+                if flash && name == data_partition {
+                    firmware.device.lock().unwrap().jailbreak = None;
+                } else {
+                    firmware.clear_device();
+                }
+            }
+            status.observe(&ev);
+            let _ = events.send(Event::Progress(ev));
+        };
         if !matches!(
             cmd,
             Command::RestoreStock | Command::Restore | Command::InspectBackup
         ) {
             offer = None;
         }
-        let result = match cmd {
-            Command::Jailbreak(params) => (|| {
-                // In the CLI there is no initial InspectDevice. Avoid taking
-                // a rollback snapshot of an unknown Mini installation.
-                if identity.model == Model::CapsulaMiniAmlogic
-                    && firmware.device.lock().unwrap().firmware.is_none()
-                {
-                    firmware.read_device(backend.as_mut(), &progress)?;
+        let checks_backup = matches!(
+            cmd,
+            Command::InspectBackup
+                | Command::Backup
+                | Command::Restore
+                | Command::Jailbreak(Params {
+                    no_backup: false,
+                    ..
+                })
+        );
+        let result = (|| -> Result<Option<WriteOutcome>> {
+            match cmd {
+                Command::Jailbreak(params) => {
+                    return run_flash(
+                        backend.as_mut(),
+                        &identity,
+                        &firmware,
+                        &params,
+                        &confirm,
+                        &progress,
+                    )
+                    .map(Some);
                 }
-                let update = scenario::jailbreak(
-                    backend.as_mut(),
-                    &params,
-                    &check_firmware,
-                    &confirm,
-                    &progress,
-                )?;
-                let mut device = firmware.device.lock().unwrap();
-                if let Some(update) = update {
-                    device.firmware = Some(update.installed());
+                Command::InspectDevice => firmware.inspect_device(backend.as_mut(), &progress)?,
+                Command::Restore | Command::RestoreStock => {
+                    return run_restore(
+                        backend.as_mut(),
+                        &identity,
+                        &firmware,
+                        offer.take(),
+                        matches!(cmd, Command::RestoreStock),
+                        &confirm,
+                        &progress,
+                    )
+                    .map(Some);
                 }
-                device.jailbreak = Some(JailbreakStatus::Current);
-                Ok(())
-            })(),
-            Command::InspectDevice => {
-                firmware.clear_device();
-                firmware
-                    .inspect_device(backend.as_mut(), &progress)
-                    .map(|_| ())
-            }
-            Command::Restore | Command::RestoreStock => (|| {
-                let ota = matches!(cmd, Command::RestoreStock);
-                if identity.model != Model::CapsulaMiniAmlogic {
-                    anyhow::ensure!(!ota, "нужна Капсула Мини на Amlogic");
-                    return scenario::restore(backend.as_mut(), &confirm, &progress);
+                Command::Backup => {
+                    let entry = scenario::backup(backend.as_mut(), &progress)?;
+                    firmware.inspect_verified(&entry, &identity, backend.firmware_reader())?;
                 }
-                // CLI has no initial InspectDevice. Only a verified target
-                // permits layout recovery. Never convert an I/O error into one.
-                let available = match offer.take() {
-                    Some(offer) => Some(offer),
-                    None if firmware.device.lock().unwrap().firmware.is_some() => None,
-                    None => match firmware.read_device(backend.as_mut(), &progress) {
-                        Err(err) => Some(err.downcast::<RecoveryAvailable>()?),
-                        Ok(_) => None,
-                    },
-                };
-                let Some(available) = available else {
-                    anyhow::ensure!(
-                        !ota,
-                        "восстановление из OTA доступно только при неопознанной прошивке"
-                    );
-                    return scenario::restore(backend.as_mut(), &confirm, &progress);
-                };
-                // Reopen the current manifest before confirmation. A preview is
-                // never authority to write or to switch sources on a failure.
-                let (entry, info);
-                let source = if ota {
-                    RecoverySource::Ota
-                } else {
-                    (entry, info) = firmware
-                        .recovery_entry(backend.as_ref(), &identity)?
-                        .context("для восстановления разметки нужен полный бэкап этой колонки")?;
-                    RecoverySource::Backup {
-                        entry: &entry,
-                        version: &info.fw_version,
+                Command::InspectBackup if offer.is_some() => {
+                    if let Some((_, info)) = firmware.recovery_entry(backend.as_ref(), &identity)? {
+                        let _ = events.send(Event::RecoveryBackupReady {
+                            version: info.fw_version,
+                        });
                     }
-                };
-                scenario::recover_layout(backend.as_mut(), &available, source, &confirm, &progress)
-            })(),
-            Command::Backup => scenario::backup(backend.as_mut(), &progress).map(|prepared| {
-                if let Err(e) = firmware.inspect_prepared(&prepared, &identity, reader) {
-                    log::warn!("прошивка не определена: {e:#}");
                 }
-            }),
-            Command::InspectBackup if offer.is_some() => (|| {
-                firmware.clear_backup();
-                if let Some((_, info)) = firmware.recovery_entry(backend.as_ref(), &identity)? {
-                    let _ = events.send(Event::RecoveryBackupReady {
-                        version: info.fw_version,
-                    });
+                Command::InspectBackup => {
+                    firmware.inspect_existing(backend.as_ref(), &identity)?;
                 }
-                Ok(())
-            })(),
-            Command::InspectBackup => firmware.inspect_existing(backend.as_ref(), &identity),
+            }
+            Ok(None)
+        })();
+        let write = write.into_inner();
+        let mut result = if writes_device {
+            result.map_err(|err| write.failure(err))
+        } else {
+            result
         };
+        if let Ok(Some(outcome)) = &mut result {
+            write.complete(outcome);
+        }
         if let Err(e) = &result
+            && write.current.is_none()
             && let Some(available) = e.downcast_ref::<RecoveryAvailable>()
         {
             offer = Some(available.clone());
         }
+        // A metadata-only lookup must never undo a failed integrity check.
+        let mut state = backend.backup_state();
+        if state.dir().is_none() {
+            firmware.clear_backup();
+            invalid_backup = None;
+        } else if let Err(error) = &result
+            && error.is::<InvalidBackup>()
+        {
+            firmware.clear_backup();
+            invalid_backup = Some(format!("{error:#}"));
+        } else if let Some(dir) = state.dir() {
+            firmware.discard_stale_preview(dir, &identity);
+            if checks_backup && result.is_ok() {
+                invalid_backup = None;
+            }
+        }
+        if let (Some(reason), Some(dir)) = (&invalid_backup, state.dir()) {
+            state = BackupState::Invalid {
+                dir: dir.to_owned(),
+                reason: reason.clone(),
+            };
+        }
+        let _ = events.send(Event::BackupState(state));
         let _ = events.send(Event::Finished(result));
-        let _ = events.send(Event::BackupState(backend.backup_state()));
     }
 }
 
@@ -575,6 +739,9 @@ fn wait_for_backend(
             }
             log::info!("платформа: {}", backend.name());
             let progress = |ev: Progress| {
+                if let Progress::WaitingForDevice { wait: gate, .. } = &ev {
+                    gate.limit(wait);
+                }
                 let _ = events.send(Event::Progress(ev));
             };
             let _ = events.send(Event::Connecting);
@@ -616,7 +783,7 @@ fn wait_for_backend(
         if let Some(t) = wait
             && start.elapsed() >= t
         {
-            bail!("ни одна поддерживаемая платформа не появилась на шине (--wait)");
+            bail!(WaitTimeout);
         }
         std::thread::sleep(POLL_INTERVAL);
     }

@@ -14,6 +14,7 @@
 //! and image formats belong to the platform crates.
 
 pub mod backend;
+pub mod backup;
 pub mod backup_catalog;
 pub mod backup_store;
 pub mod config;
@@ -23,5 +24,6 @@ pub mod model;
 pub mod ota;
 pub mod overlay;
 pub mod progress;
+pub mod report;
 pub mod scenario;
 pub mod session;

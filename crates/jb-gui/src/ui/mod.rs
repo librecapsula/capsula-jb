@@ -4,13 +4,14 @@ mod dashboard;
 mod modal;
 mod speaker;
 
-use crate::app::{App, Busy, Focus, Message, Screen};
+use crate::app::{App, Busy, Focus, LogCopy, Message, Screen};
 use colors::*;
 use iced::widget::{
     button, checkbox, column, container, image, opaque, row, scrollable, space, stack, text,
     text_editor,
 };
 use iced::{Center, Element, Fill, Font, Theme, border, font, window};
+use jb_core::format::humansize;
 use jb_core::model::Model;
 use speaker::speaker;
 use std::sync::LazyLock;
@@ -170,7 +171,7 @@ fn picker(app: &App) -> View<'static> {
         text("Esc   Выйти"),
     ]
     .spacing(30);
-    let body = column![
+    let mut body = column![
         heading,
         cards,
         container(shortcuts).style(|theme| container::Style {
@@ -181,6 +182,9 @@ fn picker(app: &App) -> View<'static> {
     .align_x(Center)
     .spacing(30)
     .max_width(720);
+    if app.journal.has_report() {
+        body = body.push(copy_button(app, LogCopy::Report, "Отчёт для GitHub"));
+    }
     container(body).center(Fill).padding([16, 32]).into()
 }
 
@@ -219,7 +223,12 @@ fn session(app: &App, height: f32) -> View<'_> {
                 iced::widget::progress_bar(0.0..=100.0, percent)
                     .length(Fill)
                     .girth(8),
-                text(format!("{percent:.0}%")).size(14),
+                text(format!(
+                    "{} / {} · {percent:.0}%",
+                    humansize(p.done),
+                    humansize(p.total)
+                ))
+                .size(14),
             ]
             .align_y(Center)
             .spacing(12),
@@ -253,12 +262,19 @@ fn connection(app: &App) -> View<'_> {
         {
             instructions = instructions.push(text(line).size(15));
         }
-        if app.busy == Busy::Backup {
-            instructions = instructions.push(
-                text("После подключения той же колонки снятие бэкапа продолжится автоматически.")
-                    .size(15)
-                    .style(MUTED.text()),
-            );
+        if app.waiting_to_reconnect() && app.identity.is_some() {
+            let (hint, tone) = if app.writing() {
+                (
+                    "Запись уже началась. Не закрывайте программу. Подключите ту же колонку для продолжения.",
+                    WARNING,
+                )
+            } else {
+                (
+                    "После подключения той же колонки операция продолжится. Ожидание можно отменить.",
+                    MUTED,
+                )
+            };
+            instructions = instructions.push(text(hint).size(15).style(tone.text()));
         }
     } else {
         instructions = instructions.push(
@@ -274,7 +290,7 @@ fn connection(app: &App) -> View<'_> {
     .width(200)
     .align_x(Center);
     if waiting && app.enabled(Focus::BackToModels) {
-        let label = if app.waiting_for_identity() {
+        let label = if app.waiting_to_reconnect() {
             "Отмена"
         } else {
             "← К выбору модели"
@@ -323,13 +339,13 @@ fn journal_binding(key: text_editor::KeyPress) -> Option<text_editor::Binding<Me
     }
 }
 
-fn log_pane(app: &App) -> View<'_> {
-    let copied = app.journal.recently_copied();
-    let copy = button(
+fn copy_button(app: &App, kind: LogCopy, label: &'static str) -> View<'static> {
+    let copied = app.journal.recently_copied() == Some(kind);
+    button(
         text(if copied {
             "Скопировано"
         } else {
-            "Копировать всё"
+            label
         })
         .size(13)
         .font(BOLD),
@@ -349,7 +365,11 @@ fn log_pane(app: &App) -> View<'_> {
             ..Default::default()
         }
     })
-    .on_press_maybe(app.can_copy_log().then_some(Message::CopyLog));
+    .on_press_maybe(app.can_copy(kind).then_some(Message::CopyLog(kind)))
+    .into()
+}
+
+fn log_pane(app: &App) -> View<'_> {
     let lines: View<'_> = if app.journal.content().is_empty() {
         text("Здесь появятся сообщения о подключении и ходе операции.")
             .font(Font::MONOSPACE)
@@ -370,7 +390,7 @@ fn log_pane(app: &App) -> View<'_> {
                 value: LOG_TEXT.get(theme),
                 selection: BLUE.get(theme).scale_alpha(0.3),
             });
-        if app.can_copy_log() {
+        if app.can_copy(LogCopy::Full) {
             editor = editor.on_action(Message::Journal);
         }
         scrollable(editor)
@@ -385,7 +405,8 @@ fn log_pane(app: &App) -> View<'_> {
                 text("Журнал").font(BOLD).size(15),
                 text("UTC").size(12).style(MUTED.text()),
                 space::horizontal(),
-                copy,
+                copy_button(app, LogCopy::Full, "Копировать всё"),
+                copy_button(app, LogCopy::Report, "Отчёт для GitHub"),
             ]
             .spacing(10)
             .align_y(Center),

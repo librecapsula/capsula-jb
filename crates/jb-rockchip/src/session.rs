@@ -18,7 +18,7 @@
 use crate::firstgen::is_first_generation;
 use jb_core::config::Config;
 use jb_core::model::Model;
-use jb_core::progress::{DeviceWait, Progress, ProgressFn};
+use jb_core::progress::{DeviceWait, Progress, ProgressFn, WaitTimeout};
 use rockusb::loader::{LoaderSession, RESET_SUBCODE_MASKROM};
 use rockusb::monitor::{POLL_INTERVAL, wait_download_mode};
 use rockusb::{Error as UsbError, LoaderContainer, MaskRomSession, NusbTransport, Transport};
@@ -44,6 +44,26 @@ pub enum BringUpError {
     FirstGeneration { serial: String },
     #[error("время ожидания истекло — не удалось прочитать серийный номер в режиме загрузчика")]
     UnknownIdentity,
+}
+
+fn wait_error(error: anyhow::Error) -> BringUpError {
+    if error.is::<WaitTimeout>() {
+        BringUpError::UnknownIdentity
+    } else {
+        BringUpError::Cancelled
+    }
+}
+
+#[test]
+fn session_wait_deadline_is_not_a_user_cancellation() {
+    assert!(matches!(
+        wait_error(WaitTimeout.into()),
+        BringUpError::UnknownIdentity
+    ));
+    assert!(matches!(
+        wait_error(jb_core::progress::UserCancelled.into()),
+        BringUpError::Cancelled
+    ));
 }
 
 /// The live device session after bring-up. `firstgen` can only be
@@ -148,13 +168,17 @@ fn wait_for_download(
     let wait = DeviceWait::begin(hint, progress);
     let start = Instant::now();
     loop {
-        wait.check().map_err(|_| BringUpError::Cancelled)?;
+        wait.check().map_err(wait_error)?;
         let slice = Duration::from_millis(250);
         let remaining = timeout.map(|limit| limit.saturating_sub(start.elapsed()));
         let interval = remaining.unwrap_or(slice).min(slice);
         match bus.wait_download_mode(Some(interval), "") {
-            Ok(_) => return wait.finish(progress).map_err(|_| BringUpError::Cancelled),
-            Err(UsbError::DeviceNotFound) if timeout.is_none_or(|t| start.elapsed() < t) => {}
+            Ok(_) => return wait.finish(progress).map_err(wait_error),
+            Err(UsbError::DeviceNotFound) => {
+                if timeout.is_some_and(|t| start.elapsed() >= t) {
+                    return Err(BringUpError::UnknownIdentity);
+                }
+            }
             Err(e) => return Err(e.into()),
         }
     }
@@ -202,7 +226,7 @@ fn identify_loader(
     let mut reentry: Option<DeviceWait> = None;
     loop {
         if let Some(wait) = &reentry {
-            wait.check().map_err(|_| BringUpError::Cancelled)?;
+            wait.check().map_err(wait_error)?;
             if timeout.is_some_and(|limit| start.elapsed() >= limit) {
                 return Err(BringUpError::UnknownIdentity);
             }
@@ -212,7 +236,7 @@ fn identify_loader(
                 let serial = normalize_serial(bus.loader_serial());
                 if is_identifying(&serial) {
                     if let Some(wait) = reentry {
-                        wait.finish(progress).map_err(|_| BringUpError::Cancelled)?;
+                        wait.finish(progress).map_err(wait_error)?;
                     }
                     return Ok(serial);
                 }

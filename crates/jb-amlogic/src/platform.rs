@@ -17,26 +17,24 @@
 
 mod recovery;
 
-use crate::capture::{self, BackupReport, OpenedCapture, Pass, Status};
+use crate::capture::{self, Pass};
 use crate::env;
 use crate::write::{WriteState, verify_pass, write_data_pass};
 use amlogic::bbt::{BadBlockTable, ResolvedPartition};
 use amlogic::{AmlogicSession, NusbTransport, Transport};
 use anyhow::{Context, Result, anyhow, bail};
 use jb_core::backend::{Backend, ConnectError, DeviceDisconnected};
+use jb_core::backup::{Format, InvalidBackup};
 use jb_core::backup_catalog::BackupEntry;
-use jb_core::backup_store::read_verified;
 use jb_core::config::Config;
 use jb_core::firmware::{BootSlot, FirmwareInfo, MAX_SYSTEM_SIZE};
 use jb_core::format::humansize;
 use jb_core::model::Model;
 use jb_core::overlay::{JailbreakStatus, Overlay};
-use jb_core::progress::{DeviceWait, Progress, ProgressFn};
-use jb_core::scenario::{BackupState, Platform, Prepared, RecoverySource, RestoreItem, RestoreSet};
+use jb_core::progress::{DeviceWait, Progress, ProgressFn, UserCancelled, WaitTimeout};
+use jb_core::scenario::{Platform, RecoverySource, RestoreSet};
 use jb_core::session::Identity;
-use std::cell::Cell;
-use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 /// The window-catch poll cadence: the u-boot window is ~450 ms, the bus
@@ -104,6 +102,18 @@ fn classify_anyhow_error(err: anyhow::Error, what: &str) -> PreflightError {
     }
 }
 
+fn saved_image(entry: &BackupEntry, part: &ResolvedPartition) -> Result<Vec<u8>> {
+    let image = entry
+        .read_image(&part.name, u64::from(part.logical_size))
+        .context(InvalidBackup)?;
+    anyhow::ensure!(
+        image.len() == part.logical_size as usize,
+        "размер {} отличается от ёмкости раздела",
+        part.name
+    );
+    Ok(image)
+}
+
 impl LiveLayout {
     fn partition(&self, name: &str) -> Option<&ResolvedPartition> {
         self.partitions.iter().find(|p| p.name == name)
@@ -115,70 +125,47 @@ impl LiveLayout {
             LayoutSource::Recovery => Err(self.offer().into()),
         }
     }
-}
 
-fn is_allowed_partition(name: &str) -> bool {
-    amlogic::PARTITIONS.iter().any(|(n, _, _)| *n == name)
-        && !amlogic::nand::RESERVED.iter().any(|(n, _, _)| *n == name)
-}
+    /// Compare the entire resolved map. The same BBT can yield different
+    /// offsets and capacities depending on the loader's bad-block policy.
+    /// For recovery this is the stock target, never the foreign system.
+    fn check_backup_layout(&self, entry: &BackupEntry) -> Result<()> {
+        let (bbt, partitions) = capture::saved_layout(entry).context(InvalidBackup)?;
+        anyhow::ensure!(
+            bbt == self.bbt,
+            jb_core::backup::IncompatibleLayout("таблица плохих блоков отличается от бэкапа")
+        );
+        anyhow::ensure!(
+            partitions == self.partitions,
+            jb_core::backup::IncompatibleLayout("разметка бэкапа отличается от целевой")
+        );
+        Ok(())
+    }
 
-/// Keep a snapshot of the verified inputs across the confirmation dialog.
-struct RestorePlan {
-    bbt: BadBlockTable,
-    images: Vec<RestoreItem>,
-}
+    fn restore_set(&self, entry: BackupEntry) -> Result<RestoreSet> {
+        self.check_backup_layout(&entry)?;
+        Ok(RestoreSet {
+            entry,
+            note: "Служебные области AML и окружение U-Boot сохранятся.",
+            extra_bytes: 0,
+        })
+    }
 
-impl RestorePlan {
-    fn prepare(
-        entry: jb_core::backup_catalog::BackupEntry,
-        serial: &str,
-    ) -> Result<(Self, RestoreSet)> {
-        let bbt = capture::verify_restore(&entry, serial)
-            .context("проверка колонки, разметки, состава и SHA256 захвата")?;
-        let mut set = RestoreSet::from_verified(entry);
-        // Keep the boot stages intact until all other partitions passed read-back.
-        set.items.sort_by_key(|i| match i.partition.as_str() {
+    /// Pin every image before the first erase. The verified live map names
+    /// exactly the writable partitions. Reserved areas are never targets.
+    fn load_restore(&self, set: &RestoreSet) -> Result<Vec<(&ResolvedPartition, Vec<u8>)>> {
+        let entry = &set.entry;
+        self.check_backup_layout(entry)?;
+        let mut result = Vec::with_capacity(self.partitions.len());
+        for part in &self.partitions {
+            result.push((part, saved_image(entry, part)?));
+        }
+        // Keep boot stages intact until all other partitions passed read-back.
+        result.sort_by_key(|(part, _)| match part.name.as_str() {
             "bootloader" => 2,
             "tpl" => 1,
             _ => 0,
         });
-        let plan = Self {
-            bbt,
-            images: set.items.clone(),
-        };
-        Ok((plan, set))
-    }
-
-    /// Pin all sources before the first erase. The total is bounded by the
-    /// NAND (256 MiB). Retries and verification use these same bytes.
-    fn load<'a>(
-        &self,
-        live: &'a LiveLayout,
-        items: &[RestoreItem],
-    ) -> Result<Vec<(&'a ResolvedPartition, Vec<u8>)>> {
-        anyhow::ensure!(
-            live.bbt == self.bbt,
-            "BBT колонки отличается от захвата, восстановление остановлено"
-        );
-        anyhow::ensure!(
-            !items.is_empty() && items == self.images,
-            "изменился состав восстановления"
-        );
-        let mut seen = HashSet::new();
-        let mut result = Vec::new();
-        for item in items {
-            let name = &item.partition;
-            anyhow::ensure!(
-                is_allowed_partition(name) && seen.insert(name),
-                "запрещённый или повторный раздел {name}"
-            );
-            let rp = live.partition(name).context("нет раздела на устройстве")?;
-            anyhow::ensure!(
-                item.size == u64::from(rp.logical_size),
-                "размер образа {name} не совпал с ёмкостью раздела"
-            );
-            result.push((rp, read_verified(&item.image, item.size, &item.sha256)?));
-        }
         Ok(result)
     }
 }
@@ -212,7 +199,7 @@ fn run_capture_loop<S, P, R>(
     dir: &Path,
     mut pass: P,
     mut reconnect: R,
-) -> Result<BackupReport>
+) -> Result<BackupEntry>
 where
     P: FnMut(&mut S, &Path) -> Result<Pass>,
     R: FnMut(S) -> Result<S>,
@@ -222,9 +209,9 @@ where
     let mut stalls = 0u32;
     loop {
         match pass(&mut s, dir)? {
-            Pass::Done(report) => {
+            Pass::Done(entry) => {
                 *session = Some(s);
-                return Ok(report);
+                return Ok(entry);
             }
             Pass::Interrupted(reason) => {
                 let now = captured_bytes(dir);
@@ -253,7 +240,7 @@ where
 /// the raw environment bytes.
 fn capture_env(
     mut s: AmlogicSession<NusbTransport>,
-    progress: &dyn Fn(jb_core::progress::Progress),
+    progress: ProgressFn,
 ) -> Result<(AmlogicSession<NusbTransport>, Vec<u8>)> {
     let mut attempts = 0;
     loop {
@@ -277,7 +264,7 @@ fn capture_env(
 /// the bus (flasher.sh `poll_for_device`).
 fn reconnect_window(
     old: AmlogicSession<NusbTransport>,
-    progress: &dyn Fn(jb_core::progress::Progress),
+    progress: ProgressFn,
 ) -> Result<AmlogicSession<NusbTransport>> {
     drop(old);
     manual_reconnect(progress)
@@ -290,9 +277,7 @@ const POWER_CYCLE: &str = "Убедитесь, что колонка подкл�
 /// The manual re-entry: ask for a power cycle, wait for the board to
 /// leave the bus (a dying gadget still hangs around and breaks the
 /// bring-up open budget), then catch a fresh window.
-fn manual_reconnect(
-    progress: &dyn Fn(jb_core::progress::Progress),
-) -> Result<AmlogicSession<NusbTransport>> {
+fn manual_reconnect(progress: ProgressFn) -> Result<AmlogicSession<NusbTransport>> {
     let wait = DeviceWait::begin(POWER_CYCLE, progress);
     let mut reminder = Instant::now();
     loop {
@@ -312,26 +297,19 @@ fn manual_reconnect(
 /// The identity read from the u-boot environment keys the capture
 /// directory; the environment is read from the device exactly once per
 /// run (at connect, before the directory opens) and is recorded into
-/// the capture, so a resume after a tool restart keeps the same
-/// directory. A directory holding someone else's environment is
-/// rejected (`capture::open_or_start`).
+/// each fresh capture. Reconnects within the active operation
+/// must match the initial environment.
 pub struct Amlogic {
     config: &'static Config,
     session: Option<AmlogicSession<NusbTransport>>,
     /// The environment bytes read at connect — the identity source and
-    /// the input of `capture::open_or_start`.
+    /// the input of `capture::start_capture`.
     env_raw: Option<Vec<u8>>,
-    /// The capture directory and its status after ensure_backup (the
-    /// data-size gate and the backup-only report read it).
-    capture: Option<(PathBuf, Status)>,
     /// Last live layout validated for this connected board; used to
     /// re-check the BBT after a preflight reconnect.
     last_live: Option<LiveLayout>,
     /// UBI parameters from the same active system as the live devinfo.
     rootfs: Option<crate::swupdate::Rootfs>,
-    restore: Option<RestorePlan>,
-    built_digest: Cell<Option<[u8; 32]>>,
-    wait: Option<Duration>,
 }
 
 impl Amlogic {
@@ -340,12 +318,8 @@ impl Amlogic {
             config: Config::embedded(),
             session: None,
             env_raw: None,
-            capture: None,
             last_live: None,
             rootfs: None,
-            restore: None,
-            built_digest: Cell::new(None),
-            wait: None,
         }
     }
 }
@@ -356,13 +330,17 @@ impl Default for Amlogic {
     }
 }
 
+fn connect_error(error: anyhow::Error) -> ConnectError {
+    if error.is::<UserCancelled>() || error.is::<WaitTimeout>() {
+        ConnectError::WaitEnded(error)
+    } else {
+        ConnectError::Fatal(error)
+    }
+}
+
 impl Backend for Amlogic {
     fn firmware_reader(&self) -> jb_core::firmware::Reader {
         crate::firmware::read
-    }
-
-    fn verify_backup(&self, entry: &jb_core::backup_catalog::BackupEntry) -> Result<()> {
-        capture::verify_catalog_entry(entry)
     }
 
     fn name(&self) -> &'static str {
@@ -390,18 +368,15 @@ impl Backend for Amlogic {
         wait: Option<Duration>,
         progress: ProgressFn,
     ) -> Result<Identity, ConnectError> {
-        self.wait = wait;
-        self.capture = None;
+        self.session = None;
         self.env_raw = None;
         self.last_live = None;
         self.rootfs = None;
-        self.restore = None;
-        self.built_digest.set(None);
-        let s = bring_up(wait, progress)?;
+        let s = bring_up(wait, progress).map_err(connect_error)?;
         // identity: the environment before anything else; a session
         // death at this step is a normal re-entry, this is still only
         // the first window
-        let (s, env_raw) = capture_env(s, progress)?;
+        let (s, env_raw) = capture_env(s, progress).map_err(connect_error)?;
         let serial = capture::serial_number(&env_raw).context("чтение окружения U-Boot")?;
         self.session = Some(s);
         self.env_raw = Some(env_raw);
@@ -409,7 +384,7 @@ impl Backend for Amlogic {
             model: Model::CapsulaMiniAmlogic,
             serial,
             firstgen: false,
-            caveats: vec![],
+            restricted_loader: false,
         })
     }
 }
@@ -452,94 +427,45 @@ impl Platform for Amlogic {
     }
 
     fn read_jailbreak(&mut self, progress: ProgressFn) -> Result<JailbreakStatus> {
-        let live = self.last_live.as_ref().context("разметка не проверена")?;
-        anyhow::ensure!(live.source == LayoutSource::Device, "нет штатной разметки");
-        let env = self.env_raw.as_deref().context(DeviceDisconnected)?;
-        let image = read_live_partition(&mut self.session, live, "data", progress, |old| {
-            Self::reconnect_verified(old, env, live, progress)
-        })?;
+        let image = self.read_data(progress)?;
         Ok(JailbreakStatus::inspect(|| {
             crate::data_image::read_marker(&image)
         }))
     }
 
-    fn ensure_backup(&mut self, no_backup: bool, progress: ProgressFn) -> Result<Prepared> {
-        let env_raw = self.env_raw.clone().context(DeviceDisconnected)?;
-        self.capture = None;
-        self.restore = None;
-        self.built_digest.set(None);
-        // The live validated layout/BBT is required on every flow,
-        // including --no-backup and an already-finished backup: never
-        // fall back to the hardcoded nominal map. Preflight retries
-        // after a reconnect if the USB window expired while idle.
-        let live = self.preflight_live_layout(progress)?;
-        if no_backup {
-            log::info!(
-                "--no-backup: бэкап не снимаю — data будет собран с нуля, \
-                 текущее содержимое теряется"
-            );
-            return Ok(Prepared {
-                base: None,
-                dumped: false,
-                dir: None,
-                complete: false,
-            });
-        }
-
-        let opened =
-            capture::open_or_start(&backup_root(), &env_raw).context("каталог захвата Amlogic")?;
-        let (report, dumped) = match opened {
-            OpenedCapture::Done(report) => {
-                log::info!(
-                    "бэкап уже есть в {} — дамп пропускаю (переместите каталог, \
-                     чтобы снять заново)",
-                    report.path.display()
-                );
-                (report, false)
-            }
-            OpenedCapture::Run(dir) => {
-                let report = run_capture_loop(
-                    &mut self.session,
-                    &dir,
-                    |s, dir| {
-                        capture::capture_pass(s, dir, progress).context("проход захвата Amlogic")
-                    },
-                    |s| Self::reconnect_verified(s, &env_raw, &live, progress),
-                )?;
-                (report, true)
-            }
-        };
-        self.capture = Some((report.path.clone(), report.status));
-        Ok(Prepared {
-            base: capture_base(&report),
-            dumped,
-            dir: Some(report.path),
-            complete: report.status == Status::Complete,
+    fn read_data(&mut self, progress: ProgressFn) -> Result<Vec<u8>> {
+        let live = self.last_live.as_ref().context("разметка не проверена")?;
+        anyhow::ensure!(live.source == LayoutSource::Device, "нет штатной разметки");
+        let env = self.env_raw.as_deref().context(DeviceDisconnected)?;
+        read_live_partition(&mut self.session, live, "data", progress, |old| {
+            Self::reconnect_verified(old, env, live, progress)
         })
     }
 
-    fn backup_state(&self) -> BackupState {
-        let Some(env_raw) = &self.env_raw else {
-            return BackupState::None;
-        };
-        let Ok(serial) = capture::serial_number(env_raw) else {
-            return BackupState::None;
-        };
-        capture::peek_backup_state(&backup_root(), &serial)
+    fn backup_format(&self) -> &'static Format {
+        &capture::FORMAT
     }
 
-    fn data_size(&mut self, progress: ProgressFn) -> Result<u64> {
+    fn backup_serial(&self) -> Result<String> {
+        capture::serial_number(self.env_raw.as_deref().context(DeviceDisconnected)?)
+    }
+
+    fn capture_backup(&mut self, dir: &Path, progress: ProgressFn) -> Result<BackupEntry> {
+        let env_raw = self.env_raw.clone().context(DeviceDisconnected)?;
         let live = self.preflight_live_layout(progress)?;
-        if let Some((path, status)) = &self.capture {
-            anyhow::ensure!(
-                *status == Status::Complete,
-                "неполный захват нельзя использовать для записи, сохраните его отдельно и снимите новый бэкап"
-            );
-            let saved = BadBlockTable::parse_rsv(&std::fs::read(path.join("reserved-bbt.bin"))?)?;
-            anyhow::ensure!(
-                saved == live.bbt,
-                "BBT изменилась с момента захвата, сохраните прежний бэкап отдельно и снимите новый"
-            );
+        let dir = capture::start_capture(dir.parent().context("нет каталога бэкапов")?, &env_raw)?;
+        run_capture_loop(
+            &mut self.session,
+            &dir,
+            |s, dir| capture::capture_pass(s, dir, progress).context("проход захвата Amlogic"),
+            |s| Self::reconnect_verified(s, &env_raw, &live, progress),
+        )
+    }
+
+    fn data_size(&mut self, backup: Option<&BackupEntry>, progress: ProgressFn) -> Result<u64> {
+        let live = self.preflight_live_layout(progress)?;
+        if let Some(entry) = backup {
+            live.check_backup_layout(entry)?;
         }
         let data = live
             .partition("data")
@@ -551,24 +477,6 @@ impl Platform for Amlogic {
         "data"
     }
 
-    fn describe_write(&self, fresh: bool, no_backup: bool) -> String {
-        if no_backup {
-            "оверлей на чистый ubifs (--no-backup: бэкап не снимался, \
-             текущее содержимое теряется)"
-                .into()
-        } else if fresh {
-            "оверлей на чистый ubifs (--format-userdata, содержимое теряется)".into()
-        } else {
-            "оверлей поверх данных из бэкапа".into()
-        }
-    }
-
-    fn describe_restore(&self) -> String {
-        "Программа восстановит все целые разделы из бэкапа. Служебные области AML и окружение U-Boot сохранятся. \
-         Изменения после создания бэкапа будут потеряны."
-            .into()
-    }
-
     fn build_data_image(
         &self,
         base: Option<&Path>,
@@ -576,17 +484,15 @@ impl Platform for Amlogic {
         size: u64,
         overlay: &Overlay,
         progress: ProgressFn,
-    ) -> Result<()> {
-        self.built_digest.set(None);
-        let digest = crate::data_image::build_verified(base, out, size, overlay, progress)
-            .context("не удалось собрать образ раздела data с оверлеем")?;
-        self.built_digest.set(Some(digest));
-        Ok(())
+    ) -> Result<Vec<u8>> {
+        crate::data_image::build_verified(base, out, size, overlay, progress)
+            .context("не удалось собрать образ раздела data с оверлеем")
     }
 
     fn update_firmware(
         &mut self,
         update: &jb_core::ota::Update,
+        entry: &BackupEntry,
         progress: ProgressFn,
     ) -> Result<()> {
         let env = self.env_raw.as_deref().context(DeviceDisconnected)?;
@@ -595,11 +501,6 @@ impl Platform for Amlogic {
             crate::firmware::active_slot(capture::environment_text(env)?)? == slot,
             "активный слот изменился после проверки прошивки, обновление остановлено"
         );
-        let (dir, Status::Complete) = self.capture.as_ref().context("нет захвата")?
-        else {
-            bail!("для обновления нужен полный бэкап");
-        };
-        let entry = jb_core::backup_catalog::read(dir).context("не удалось открыть бэкап")?;
         entry.ensure_identity(Model::CapsulaMiniAmlogic, &capture::serial_number(env)?)?;
         let layout = self
             .last_live
@@ -615,13 +516,10 @@ impl Platform for Amlogic {
             .rootfs
             .as_ref()
             .context("нет параметров активного rootfs")?;
-        // The backup must still cover this slot, but its UBI parameters
-        // can predate an update or a slot change.
-        let saved_size = entry
-            .read_image(&system.name, system.logical_size.into())?
-            .len();
+        // data_size already matched the full rollback map. UBI parameters
+        // come from the active system, even if the backup predates an OTA.
         anyhow::ensure!(
-            previous.size == system.logical_size as usize && saved_size == previous.size,
+            previous.size == system.logical_size as usize,
             "изменился размер system"
         );
         let data = update.download(progress)?;
@@ -642,41 +540,35 @@ impl Platform for Amlogic {
         Ok(())
     }
 
-    fn write_data_image(&mut self, image: &Path, progress: ProgressFn) -> Result<()> {
-        self.write_partition_windowed("data", image, progress)
-    }
-
-    fn restore_set(&mut self) -> Result<RestoreSet> {
-        self.restore = None;
-        let env_raw = self.env_raw.clone().context(DeviceDisconnected)?;
-        let serial = capture::serial_number(&env_raw)?;
-        let entry =
-            jb_core::backup_catalog::open(Path::new("backup"), Model::CapsulaMiniAmlogic, &serial)
-                .ok_or_else(|| {
-                    anyhow!(
-                        "восстановление невозможно: нет верифицированного захвата {} \
-                     для этой колонки; сначала снимите его — capsula-jb backup",
-                        serial
-                    )
-                })?;
-        let (plan, set) = RestorePlan::prepare(entry, &serial)?;
-        self.restore = Some(plan);
-        Ok(set)
-    }
-
-    fn write_restore(&mut self, items: &[RestoreItem], progress: ProgressFn) -> Result<()> {
-        let plan = self
-            .restore
-            .take()
-            .context("нет проверенного плана восстановления")?;
+    fn write_data_image(&mut self, image: &[u8], progress: ProgressFn) -> Result<()> {
         let live = self.preflight_live_layout(progress)?;
-        let images = plan.load(&live, items)?;
+        let rp = live.partition("data").context("нет раздела data")?;
+        let s = self.session.take().context(DeviceDisconnected)?;
+        self.session = Some(self.write_partition_one(s, &live, rp, image, progress)?);
+        Ok(())
+    }
+
+    fn restore_set(&mut self, progress: ProgressFn) -> Result<RestoreSet> {
+        let serial = self.backup_serial()?;
+        let entry = capture::FORMAT.verified_existing(&capture::FORMAT.parent(), &serial)?;
+        self.preflight_live_layout(progress)?.restore_set(entry)
+    }
+
+    fn write_restore(&mut self, set: &RestoreSet, progress: ProgressFn) -> Result<()> {
+        set.entry
+            .ensure_identity(Model::CapsulaMiniAmlogic, &self.backup_serial()?)?;
+        let live = self.preflight_live_layout(progress)?;
+        let images = live.load_restore(set)?;
         let mut s = self.session.take().context(DeviceDisconnected)?;
         for (rp, image) in images {
             s = self.write_partition_one(s, &live, rp, &image, progress)?;
         }
         self.session = Some(s);
         Ok(())
+    }
+
+    fn supports_layout_recovery(&self) -> bool {
+        true
     }
 
     fn verify_recovery_backup(&self, entry: &BackupEntry, info: &FirmwareInfo) -> Result<()> {
@@ -723,31 +615,8 @@ impl Platform for Amlogic {
             amlogic::monitor::ADB_USB_ID,
             jb_adb::Target::Serial(&serial),
             stable,
-            self.wait,
             marker,
         )
-    }
-
-    fn report_backup(&self, prepared: &Prepared) {
-        if !prepared.dumped {
-            log::info!("nothing to do");
-            return;
-        }
-        let Some((path, status)) = &self.capture else {
-            return;
-        };
-        match status {
-            Status::Complete => log::info!(
-                "готово: полный захват {} (на колонку не писалось)",
-                path.display()
-            ),
-            Status::Warnings => log::info!(
-                "готово: захват {} — с укороченными разделами (бед-блоки; \
-                 см. manifest.json и файлы .partial; на колонку не писалось)",
-                path.display()
-            ),
-            other => log::warn!("неожиданный статус захвата: {other:?}"),
-        }
     }
 }
 
@@ -1176,11 +1045,12 @@ impl Amlogic {
             rp.off,
             rp.physical_size
         );
-        progress(jb_core::progress::Progress::TransferStart {
-            name: partition.into(),
-            bytes: image_len as u64,
-        });
         let mut st = WriteState::fresh();
+        // A retry can erase the same partition again. Its write phase
+        // starts only once and only after passing the local size checks.
+        let mut start = Some(Progress::WriteStarted {
+            name: partition.into(),
+        });
         let mut last = 0usize;
         let mut stalls = 0u32;
         loop {
@@ -1192,8 +1062,17 @@ impl Amlogic {
                 image_len,
                 &mut st,
                 &live.bbt,
+                || {
+                    if let Some(event) = start.take() {
+                        progress(event);
+                    }
+                    progress(Progress::TransferStart {
+                        name: partition.into(),
+                        bytes: image_len as u64,
+                    });
+                },
                 &|done| {
-                    progress(jb_core::progress::Progress::TransferProgress {
+                    progress(Progress::TransferProgress {
                         name: partition.into(),
                         done: done as u64,
                         total: image_len as u64,
@@ -1221,11 +1100,14 @@ impl Amlogic {
             );
             s = reconnect(s).context("перезаход в окно записи")?;
         }
-        progress(jb_core::progress::Progress::TransferDone {
+        progress(Progress::TransferDone {
             name: partition.into(),
         });
         let name = format!("проверка {partition}");
-        progress(jb_core::progress::Progress::TransferStart {
+        progress(Progress::VerifyStarted {
+            name: partition.into(),
+        });
+        progress(Progress::TransferStart {
             name: name.clone(),
             bytes: image_len as u64,
         });
@@ -1234,7 +1116,7 @@ impl Amlogic {
         loop {
             let before = verified;
             if verify_pass(&mut s, rp, &live.bbt, image, &mut verified, &|done| {
-                progress(jb_core::progress::Progress::TransferProgress {
+                progress(Progress::TransferProgress {
                     name: name.clone(),
                     done: done as u64,
                     total: image_len as u64,
@@ -1251,54 +1133,12 @@ impl Amlogic {
             );
             s = reconnect(s).context("переподключение при контрольном чтении")?;
         }
-        progress(jb_core::progress::Progress::TransferDone { name });
+        progress(Progress::TransferDone { name });
+        progress(Progress::Verified {
+            name: partition.into(),
+        });
         Ok(s)
     }
-
-    /// The chunked partition write between power-cycle windows (the
-    /// jailbreak's data write): validate the live layout, resolve the
-    /// partition physically and write through its BBT good runs.
-    fn write_partition_windowed(
-        &mut self,
-        partition: &str,
-        image: &Path,
-        progress: ProgressFn,
-    ) -> Result<()> {
-        if !is_allowed_partition(partition) {
-            bail!("раздел {partition:?} нельзя прошивать (reserved или неизвестный)");
-        }
-        let live = self.preflight_live_layout(progress)?;
-        let rp = live
-            .partition(partition)
-            .ok_or_else(|| anyhow!("в живой разметке нет раздела {partition}"))?
-            .clone();
-        let digest = self
-            .built_digest
-            .take()
-            .context("нет проверенного образа data")?;
-        let image = read_verified(image, rp.logical_size.into(), &hex::encode(digest))?;
-        let s = self.session.take().context(DeviceDisconnected)?;
-        let s = self.write_partition_one(s, &live, &rp, &image, progress)?;
-        self.session = Some(s);
-        Ok(())
-    }
-}
-
-/// The capture's data partition as the patch base: published as the
-/// numbered image (08_data.img). Only complete backups pass data_size.
-fn capture_base(report: &BackupReport) -> Option<PathBuf> {
-    let data = report.path.join(capture::image_file("data"));
-    match report.status {
-        Status::Complete => Some(data),
-        Status::Warnings if data.is_file() => Some(data),
-        _ => None,
-    }
-}
-
-/// The amlogic backup root: backup/capsula-mini-amlogic/ (per-model layout —
-/// serial numbers from different platforms may collide).
-fn backup_root() -> PathBuf {
-    Path::new("backup").join(Model::CapsulaMiniAmlogic.name())
 }
 
 /// Raise a session: catch the 1b8e:c003 window (open the device
@@ -1311,7 +1151,7 @@ fn backup_root() -> PathBuf {
 /// surfaces instead of an endless loop.
 pub fn bring_up(
     deadline: Option<Duration>,
-    progress: &dyn Fn(jb_core::progress::Progress),
+    progress: ProgressFn,
 ) -> Result<AmlogicSession<NusbTransport>> {
     bring_up_inner(deadline, progress, None)
 }
@@ -1373,7 +1213,7 @@ fn bring_up_inner(
         if let Some(d) = deadline
             && start.elapsed() >= d
         {
-            bail!("колонка Amlogic не появилась на шине (--wait)");
+            return Err(WaitTimeout.into());
         }
         std::thread::sleep(POLL_INTERVAL);
     }
@@ -1386,16 +1226,14 @@ fn bring_up_inner(
 /// command wastes them; its failure = a dead pipe, continuing is
 /// pointless (the session would die on the first status anyway).
 pub fn open_and_identify(
-    progress: &dyn Fn(jb_core::progress::Progress),
+    progress: ProgressFn,
 ) -> amlogic::Result<(AmlogicSession<NusbTransport>, amlogic::SocId)> {
     let t = Instant::now();
     let mut s = AmlogicSession::open()?;
     let opened = t.elapsed();
     let soc = s.identify_and_prime()?;
     log::info!("amlogic: open +{opened:?}, identify +{:?}", t.elapsed());
-    progress(jb_core::progress::Progress::Step(format!(
-        "amlogic download device: {soc}"
-    )));
+    progress(Progress::Step(format!("amlogic download device: {soc}")));
     Ok((s, soc))
 }
 
@@ -1418,8 +1256,7 @@ mod tests {
     use super::*;
     use crate::test_support::{PARTITIONS, bbt_raw_with, mini_dtb, mini_env, store_size, test_env};
     use amlogic::bbt::BLOCK_FACTORY_BAD;
-    use sha2::{Digest, Sha256};
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::collections::VecDeque;
     use std::rc::Rc;
 
@@ -1437,45 +1274,17 @@ mod tests {
     }
 
     #[test]
-    fn restore_items_must_match_exact_checked_manifest_size() {
-        let dir = tempfile::tempdir().unwrap();
-        let image = dir.path().join("08_data.img");
-        let mut live = test_live();
-        let bytes = vec![0; live.partitions[0].logical_size as usize];
-        std::fs::write(&image, &bytes).unwrap();
-        let size = bytes.len() as u64;
-        let mut item = RestoreItem {
-            partition: "data".into(),
-            image: image.clone(),
-            size,
-            sha256: hex::encode(Sha256::digest(&bytes)),
-        };
-        let plan = RestorePlan {
-            bbt: live.bbt.clone(),
-            images: vec![item.clone()],
-        };
-        let load = |live: &LiveLayout, item: &RestoreItem| {
-            plan.load(live, std::slice::from_ref(item)).map(|_| ())
-        };
-        load(&live, &item).unwrap();
-        item.size -= 2048;
-        assert!(load(&live, &item).is_err());
-        item.size = size;
-        item.image = dir.path().join("other.img");
-        assert!(load(&live, &item).is_err());
-        item.image = image.clone();
-        live.bbt = BadBlockTable::parse_rsv(&bbt_raw_with(&[(200, BLOCK_FACTORY_BAD)])).unwrap();
-        assert!(load(&live, &item).is_err());
-        live.bbt = plan.bbt.clone();
-        std::fs::write(&image, vec![42; size as usize]).unwrap();
-        assert!(
-            load(&live, &item)
-                .unwrap_err()
-                .to_string()
-                .contains("SHA256")
-        );
-        std::fs::write(&image, [0; 2048]).unwrap();
-        assert!(load(&live, &item).is_err());
+    fn cancelled_and_expired_waits_do_not_start_a_connection_retry() {
+        for error in [anyhow!(UserCancelled), anyhow!(WaitTimeout)] {
+            assert!(matches!(
+                connect_error(error.context("повторное подключение")),
+                ConnectError::WaitEnded(_)
+            ));
+        }
+        assert!(matches!(
+            connect_error(anyhow!("USB")),
+            ConnectError::Fatal(_)
+        ));
     }
 
     #[test]
@@ -1685,8 +1494,8 @@ mod tests {
         for previous in [None, Some(test_live())] {
             platform.last_live = previous;
             let asked = Cell::new(false);
-            let result = platform.ensure_backup(false, &|event| {
-                let jb_core::progress::Progress::WaitingForDevice { hint, wait } = event else {
+            let result = platform.capture_backup(Path::new("unused"), &|event| {
+                let Progress::WaitingForDevice { hint, wait } = event else {
                     panic!("expected a reconnect prompt");
                 };
                 assert!(hint.contains("питание колонки"));
@@ -1866,39 +1675,10 @@ mod tests {
     }
 
     #[test]
-    fn capture_progress_resets_stalls_and_returns_the_last_session() {
-        let tmp = tempfile::tempdir().unwrap();
-        let mut slot = Some(1);
-        let report = run_capture_loop(
-            &mut slot,
-            tmp.path(),
-            |window, dir| {
-                match *window {
-                    3 => std::fs::write(dir.join("data.img.partial"), [1])?,
-                    6 => {
-                        return Ok(Pass::Done(BackupReport {
-                            path: dir.to_owned(),
-                            status: Status::Complete,
-                        }));
-                    }
-                    _ => {}
-                }
-                Ok(Pass::Interrupted("window expired".into()))
-            },
-            |previous| Ok(previous + 1),
-        )
-        .unwrap();
-        assert_eq!(report.path, tmp.path());
-        assert_eq!(slot, Some(6));
-    }
-
-    #[test]
     fn stalled_capture_drops_the_unverified_session_before_the_next_command() {
         let tmp = tempfile::tempdir().unwrap();
         let env = test_env("0306629AC6F0EF55");
-        let OpenedCapture::Run(dir) = capture::open_or_start(tmp.path(), &env).unwrap() else {
-            panic!("new capture expected");
-        };
+        let dir = capture::start_capture(tmp.path(), &env).unwrap();
         // A dead transport cannot read the environment to confirm serial.
         let expired = || AmlogicSession::new(amlogic::MockTransport::default(), 0x81, 2);
         let mut slot = Some(expired());

@@ -1,78 +1,22 @@
 //! Rockchip backup and flash operations on a scripted USB loader.
 
 mod common;
+#[path = "common/script.rs"]
+mod script;
 
 use common::synth_gpt;
 use jb_core::backup_store::file_sha256;
 use jb_core::config::Config;
 use jb_core::progress::Progress;
-use jb_core::scenario::RestoreItem;
 use jb_rockchip::backup::{CHUNK_SECTORS, GUARD_LBA, backup};
-use jb_rockchip::flash::{
-    write_lba_image, write_partition_padded, write_restore_item, write_verified,
-};
+use jb_rockchip::flash::{write_partition, write_verified};
 use jb_rockchip::gpt::Gpt;
-use rockusb::loader::{LoaderSession, opcode};
-use rockusb::mock::{MockTransport, Step, cbw, csw};
+use rockusb::loader::opcode;
+use script::{LIMIT_ADDR, READ_LIMIT, Script};
 use std::cell::RefCell;
 use std::fs;
 
-const LIMIT_ADDR: u32 = 0x0334_3EC4;
-const READ_LIMIT: u32 = 0x11000;
 const CHUNK_BYTES: usize = CHUNK_SECTORS as usize * 512;
-
-#[derive(Default)]
-struct Script {
-    steps: Vec<Step>,
-    tag: u32,
-}
-
-impl Script {
-    /// An exchange includes the command, data and matching status.
-    /// SDRAM sizes are in bytes, LBA sizes in sectors.
-    fn transfer(&mut self, op: u8, address: u32, data: Vec<u8>) {
-        use opcode::*;
-        let bytes = data.len() as u32;
-        let (cmdlen, length, size) = match op {
-            READ_FLASH_INFO | READ_FLASH_ID => (6, bytes, 0),
-            READ_SDRAM | WRITE_SDRAM => (10, 0, bytes),
-            READ_LBA | WRITE_LBA => (10, bytes, bytes / 512),
-            _ => panic!("unexpected loader command {op:#x}"),
-        };
-        let read = !matches!(op, WRITE_SDRAM | WRITE_LBA);
-        self.tag += 1;
-        let tag = 0x5a5a0000 + self.tag;
-        let cmd = cbw(tag, length, read, cmdlen, op, 0, address, size as u16);
-        self.steps.extend([
-            Step::BulkOut(cmd),
-            if read {
-                Step::BulkIn(data)
-            } else {
-                Step::BulkOut(data)
-            },
-            Step::BulkIn(csw(tag)),
-        ]);
-    }
-
-    fn flash_info(&mut self) {
-        let mut info = READ_LIMIT.to_le_bytes().to_vec();
-        info.extend_from_slice(&[0x00, 0x01, 4, 40, 25, 0x98, 0]);
-        self.transfer(opcode::READ_FLASH_INFO, 0, info);
-        self.transfer(opcode::READ_FLASH_ID, 0, vec![0x2c, 0x64, 0x90, 0xa5, 0x76]);
-    }
-
-    fn limit(&mut self, value: u32) {
-        self.transfer(opcode::READ_SDRAM, LIMIT_ADDR, value.to_le_bytes().to_vec());
-    }
-
-    fn read_lba(&mut self, sector: u32, data: Vec<u8>) {
-        self.transfer(opcode::READ_LBA, sector, data);
-    }
-
-    fn session(self) -> LoaderSession<MockTransport> {
-        LoaderSession::new(MockTransport::new(self.steps), 0x81, 0x02)
-    }
-}
 
 #[test]
 fn full_backup_patches_and_verifies_the_limit_and_hashes_whole_partitions() {
@@ -99,10 +43,24 @@ fn full_backup_patches_and_verifies_the_limit_and_hashes_whole_partitions() {
 
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path();
-    let report = backup(&mut usb.session(), Config::embedded(), out, &|_| {}, false).unwrap();
-    assert_eq!(report.read_limit_old, Some(0x10000));
-    assert_eq!(report.sectors_total, READ_LIMIT as u64);
-    assert!(report.skipped.is_empty());
+    let bytes = RefCell::new(Vec::new());
+    let images = backup(
+        &mut usb.session(),
+        Config::embedded(),
+        out,
+        &|ev| {
+            if let Progress::TransferProgress { done, total, .. } = ev {
+                bytes.borrow_mut().push((done, total));
+            }
+        },
+        false,
+    )
+    .unwrap();
+    let total = CHUNK_BYTES as u64 + 3 * 512;
+    assert_eq!(
+        bytes.into_inner(),
+        [(512, 512), (CHUNK_BYTES as u64, total), (total, total)]
+    );
     assert_eq!(fs::read(out.join(".gpt.bin")).unwrap(), gpt);
     assert_eq!(fs::read(out.join("idblock.bin")).unwrap(), idblock);
     assert_eq!(
@@ -113,8 +71,8 @@ fn full_backup_patches_and_verifies_the_limit_and_hashes_whole_partitions() {
     assert!(data[..CHUNK_BYTES].iter().all(|&b| b == 0x22));
     assert_eq!(&data[CHUNK_BYTES..], &[0x33; 3 * 512]);
     assert_eq!(fs::read(out.join("01_misc.img")).unwrap(), [0x11; 512]);
-    assert_eq!(report.images.len(), 2);
-    for image in &report.images {
+    assert_eq!(images.len(), 2);
+    for image in &images {
         let path = out.join(&image.file);
         assert!(image.complete);
         assert_eq!(image.sha256, file_sha256(&path).unwrap());
@@ -137,77 +95,94 @@ fn active_mask_stops_backup_before_creating_any_files() {
 }
 
 #[test]
-fn stock_loader_stops_at_boot_a_or_the_read_mask_whichever_comes_first() {
-    let guard = GUARD_LBA as u64;
-    for with_boot_a in [true, false] {
-        let mut entries = vec![("low", 512, 3)];
-        if with_boot_a {
-            entries.extend([("boot_a", 1024, 1024), ("later", 2048, 1024)]);
-        }
-        entries.extend([("straddle", guard - 2, 4), ("high", guard + 16, 2)]);
-
-        let mut usb = Script::default();
-        usb.read_lba(1, synth_gpt(&entries));
-        usb.read_lba(0x40, vec![0x42; 4 * 512]);
-        usb.flash_info();
-        usb.read_lba(512, vec![0x11; 3 * 512]);
-
-        let dir = tempfile::tempdir().unwrap();
-        let out = dir.path();
-        let report = backup(&mut usb.session(), Config::embedded(), out, &|_| {}, true).unwrap();
-        assert_eq!(report.partitions, entries.len());
-        assert_eq!(report.read_limit_old, None);
-        let skipped: Vec<_> = entries[1..].iter().map(|e| e.0).collect();
-        assert_eq!(report.skipped, skipped);
-        assert_eq!(report.images.len(), 1);
-        assert_eq!(report.images[0].partition, "low");
-        assert!(report.images[0].complete);
-        assert_eq!(fs::read(out.join("01_low.img")).unwrap(), [0x11; 3 * 512]);
-        assert_eq!(fs::read(out.join("idblock.bin")).unwrap(), [0x42; 4 * 512]);
-        for (i, name) in skipped.iter().enumerate() {
-            assert!(!out.join(format!("{:02}_{name}.img", i + 2)).exists());
-        }
-    }
+fn restricted_loader_cannot_begin_a_capture() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("capture");
+    // No USB commands are scripted, even a single probe would fail.
+    let error = backup(
+        &mut Script::default().session(),
+        Config::embedded(),
+        &out,
+        &|ev| panic!("unexpected {ev:?}"),
+        true,
+    )
+    .unwrap_err();
+    assert!(matches!(error, rockusb::Error::WrongMode(_)), "{error}");
+    assert!(!out.exists());
 }
 
 #[test]
-fn write_partition_pads_the_tail_and_reports_each_chunk() {
-    let total = CHUNK_SECTORS as u64 + 3;
-    let gpt = Gpt::parse(&synth_gpt(&[("user", 512, total)])).unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let img = dir.path().join("user.img");
-    fs::write(&img, b"payload!!").unwrap();
-
-    let mut first = vec![0; CHUNK_BYTES];
-    first[..9].copy_from_slice(b"payload!!");
+fn failure_on_the_last_partition_never_returns_a_subset() {
     let mut usb = Script::default();
-    usb.transfer(opcode::WRITE_LBA, 512, first);
-    usb.transfer(opcode::WRITE_LBA, 512 + CHUNK_SECTORS, vec![0; 3 * 512]);
+    usb.flash_info();
+    usb.limit(READ_LIMIT);
+    usb.read_lba(GUARD_LBA, vec![0x11; 512]);
+    usb.read_lba(1, synth_gpt(&[("uboot", 512, 1), ("userdata", 65537, 1)]));
+    usb.read_lba(0x40, vec![7; 2048]);
+    usb.read_lba(512, vec![1; 512]);
+    usb.read_lba(65537, vec![0xcc; 512]);
 
+    let dir = tempfile::tempdir().unwrap();
+    let error = backup(
+        &mut usb.session(),
+        Config::embedded(),
+        dir.path(),
+        &|_| {},
+        false,
+    )
+    .unwrap_err();
+    assert!(matches!(error, rockusb::Error::WrongMode(_)), "{error}");
+    assert!(dir.path().join("01_uboot.img").is_file());
+    assert!(!dir.path().join("backup.json").exists());
+}
+
+#[test]
+fn userdata_writes_exact_bytes_then_verifies_each_chunk() {
+    let len = CHUNK_BYTES + 3 * 512;
+    let gpt = Gpt::parse(&synth_gpt(&[("userdata", 512, (len / 512) as u64)])).unwrap();
+    let image = vec![0x71; len];
+    let mut usb = Script::default();
+    for op in [opcode::WRITE_LBA, opcode::READ_LBA] {
+        usb.transfer(op, 512, vec![0x71; CHUNK_BYTES]);
+        usb.transfer(op, 512 + CHUNK_SECTORS, vec![0x71; 3 * 512]);
+    }
     let events = RefCell::new(Vec::new());
-    write_partition_padded(&mut usb.session(), &gpt, "user", &img, &|ev| {
-        events.borrow_mut().push(ev)
-    })
+    write_partition(
+        &mut usb.session(),
+        &gpt.entries[0],
+        &image,
+        false,
+        &|event| events.borrow_mut().push(event),
+    )
     .unwrap();
     assert!(matches!(events.into_inner().as_slice(), [
-        Progress::PartitionStart { sectors, .. },
-        Progress::PartitionProgress { done: first, .. },
-        Progress::PartitionProgress { done, .. },
-        Progress::PartitionDone { .. },
-    ] if *sectors == total && *first == CHUNK_SECTORS as u64 && *done == total));
+        Progress::WriteStarted { .. },
+        Progress::TransferStart { bytes, .. },
+        Progress::TransferProgress { done: first, .. },
+        Progress::TransferProgress { done, .. },
+        Progress::TransferDone { .. },
+        Progress::VerifyStarted { .. },
+        Progress::TransferStart { bytes: verify, .. },
+        Progress::TransferProgress { done: checked, .. },
+        Progress::TransferProgress { done: last, .. },
+        Progress::TransferDone { .. },
+        Progress::Verified { name },
+    ] if name == "userdata" && *bytes == len as u64 && *first == CHUNK_BYTES as u64 && *done == *bytes
+        && verify == bytes && checked == first && last == done));
 }
 
 #[test]
 fn invalid_images_are_rejected_before_usb_writes() {
-    let mut usb = Script::default().session(); // a transfer would fail with a USB error
-    let dir = tempfile::tempdir().unwrap();
-    let image = dir.path().join("large.img");
-    fs::write(&image, [0; 513]).unwrap();
-    let gpt = Gpt::parse(&synth_gpt(&[("user", 512, 1)])).unwrap();
+    let mut usb = Script::default().session();
+    let gpt = Gpt::parse(&synth_gpt(&[("userdata", 512, 2)])).unwrap();
+    let part = &gpt.entries[0];
+    let reject = |event| panic!("invalid image reached {event:?}");
     for result in [
-        write_partition_padded(&mut usb, &gpt, "user", &image, &|_| {}),
-        write_lba_image(&mut usb, 1, "gpt", &[0; 513], &|_| {}),
-        write_lba_image(&mut usb, u32::MAX, "idblock", &[0; 1024], &|_| {}),
+        write_partition(&mut usb, part, &[0; 512], false, &reject),
+        write_partition(&mut usb, part, &[0; 1536], true, &reject),
+        write_verified(&mut usb, 1, "gpt", &[], false, &reject),
+        write_verified(&mut usb, 1, "gpt", &[0; 513], false, &reject),
+        write_verified(&mut usb, u32::MAX, "idblock", &[0; 1024], false, &reject),
     ] {
         assert!(
             matches!(result, Err(rockusb::Error::Loader(_))),
@@ -217,43 +192,66 @@ fn invalid_images_are_rejected_before_usb_writes() {
 }
 
 #[test]
-fn restore_only_writes_the_verified_image() {
-    let dir = tempfile::tempdir().unwrap();
-    let image = dir.path().join("user.img");
-    fs::write(&image, [0x11; 512]).unwrap();
-    let item = RestoreItem {
-        partition: "user".into(),
-        sha256: file_sha256(&image).unwrap(),
-        image,
-        size: 512,
-    };
-    let gpt = Gpt::parse(&synth_gpt(&[("user", 512, 1)])).unwrap();
-    let mut script = Script::default();
-    script.transfer(opcode::WRITE_LBA, 512, vec![0x11; 512]);
-    let mut usb = script.session();
-    for size in [512, 256] {
-        fs::write(&item.image, vec![0x22; size]).unwrap();
-        let err = write_restore_item(&mut usb, &gpt, &item, &|_| {}).unwrap_err();
-        assert!(matches!(err, rockusb::Error::Loader(_)), "{err}");
+fn restricted_loader_checks_the_readable_prefix_and_reports_the_remainder() {
+    for (lba, read, complete) in [
+        (GUARD_LBA - 2, 1024, true),
+        (GUARD_LBA - 1, 512, false),
+        (GUARD_LBA, 0, false),
+    ] {
+        let mut usb = Script::default();
+        usb.transfer(opcode::WRITE_LBA, lba, vec![0x81; 1024]);
+        if read > 0 {
+            usb.read_lba(lba, vec![0x81; read]);
+        }
+        let events = RefCell::new(Vec::new());
+        write_verified(
+            &mut usb.session(),
+            lba,
+            "data",
+            &[0x81; 1024],
+            true,
+            &|ev| events.borrow_mut().push(ev),
+        )
+        .unwrap();
+        let events = events.into_inner();
+        assert_eq!(
+            events
+                .iter()
+                .any(|e| matches!(e, Progress::VerifyStarted { .. })),
+            read > 0
+        );
+        assert_eq!(
+            matches!(events.last(), Some(Progress::Verified { .. })),
+            complete
+        );
+        assert_eq!(
+            matches!(events.last(), Some(Progress::Unverified { .. })),
+            !complete
+        );
     }
-
-    // Neither failed attempt should have consumed the first USB command.
-    fs::write(&item.image, [0x11; 512]).unwrap();
-    write_restore_item(&mut usb, &gpt, &item, &|_| {}).unwrap();
 }
 
 #[test]
-fn firmware_readback_detects_corruption_after_a_successful_write() {
-    for corrupt in [false, true] {
-        let data = vec![0x71; 1024];
+fn a_failed_readback_is_never_an_unverified_success() {
+    for returned in [Some(vec![0x12; 512]), None] {
         let mut usb = Script::default();
-        usb.transfer(opcode::WRITE_LBA, 59599, data.clone());
-        let mut returned = data.clone();
-        if corrupt {
-            returned[1023] ^= 1;
+        usb.transfer(opcode::WRITE_LBA, 512, vec![0x71; 512]);
+        if let Some(bytes) = returned {
+            usb.read_lba(512, bytes);
         }
-        usb.read_lba(59599, returned);
-        let result = write_verified(&mut usb.session(), 59599, "boot_b", &data, &|_| {});
-        assert_eq!(result.is_err(), corrupt);
+        let result = write_verified(
+            &mut usb.session(),
+            512,
+            "boot_b",
+            &[0x71; 512],
+            false,
+            &|ev| {
+                assert!(!matches!(
+                    ev,
+                    Progress::Unverified { .. } | Progress::Verified { .. }
+                ));
+            },
+        );
+        assert!(result.is_err());
     }
 }

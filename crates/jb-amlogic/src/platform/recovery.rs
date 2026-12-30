@@ -15,16 +15,6 @@ pub(super) enum Inputs<'a> {
     Backup(&'a BackupEntry),
 }
 
-fn saved_image(entry: &BackupEntry, part: &ResolvedPartition) -> Result<Vec<u8>> {
-    let image = entry.read_image(&part.name, u64::from(part.logical_size))?;
-    ensure!(
-        image.len() == part.logical_size as usize,
-        "размер {} отличается от ёмкости раздела",
-        part.name
-    );
-    Ok(image)
-}
-
 impl LiveLayout {
     pub(super) fn offer(&self) -> RecoveryAvailable {
         let size = self
@@ -50,33 +40,14 @@ impl LiveLayout {
     pub(super) fn verify_backup(&self, entry: &BackupEntry, raw: &[u8]) -> Result<()> {
         env::require_mini(raw)?;
         let serial = capture::serial_number(raw)?;
-        ensure!(
-            entry.manifest.status == jb_core::backup_catalog::Status::Complete,
-            "нужен полный бэкап этой колонки"
-        );
-        let bbt = capture::verify_restore(entry, &serial)?;
-        ensure!(
-            bbt == self.bbt,
-            "таблица плохих блоков отличается от бэкапа"
-        );
-        let saved_env = entry.read_extra("env", amlogic::ENV_SIZE as u64)?;
+        entry.ensure_identity(Model::CapsulaMiniAmlogic, &serial)?;
+        self.check_backup_layout(entry)?;
+        let saved_env = entry
+            .read_extra("env", amlogic::ENV_SIZE as u64)
+            .context(InvalidBackup)?;
         ensure!(
             env::value(capture::environment_text(&saved_env)?, "bootcmd") == Some(env::STOCK_BOOT),
             "в бэкапе нет штатной команды загрузки"
-        );
-        let dtb = entry.read_extra("dtb", 0x10000)?;
-        let map = capture::checked_layout(&dtb, &bbt, |name, _| {
-            let item = entry
-                .manifest
-                .images
-                .iter()
-                .find(|i| i.partition == name)
-                .context("в бэкапе нет обязательного раздела")?;
-            Ok(usize::try_from(item.size)?)
-        })?;
-        ensure!(
-            map == self.partitions,
-            "разметка бэкапа отличается от целевой"
         );
         // A full-size capture can contain an empty boot slot. Check only
         // the headers here. The data partition is an opaque restore image.
@@ -112,14 +83,13 @@ impl LiveLayout {
                         let temp = tempfile::tempdir()?;
                         let path = temp.path().join("data.img");
                         let size = u64::from(part.logical_size);
-                        let hash = crate::data_image::build_verified(
+                        crate::data_image::build_verified(
                             None,
                             &path,
                             size,
                             &Default::default(),
                             progress,
-                        )?;
-                        read_verified(&path, size, &hex::encode(hash))?
+                        )?
                     }
                 };
                 images.push((part, data));
@@ -221,18 +191,22 @@ pub(super) fn install<T: Transport>(
             "разметка {slot} не совпала с ожидаемой"
         );
     }
-    restore_boot(&mut s, env_raw)?;
+    restore_boot(&mut s, env_raw, progress)?;
     Ok(s)
 }
 
-fn restore_boot<T: Transport>(s: &mut AmlogicSession<T>, original: &[u8]) -> Result<()> {
+fn restore_boot<T: Transport>(
+    s: &mut AmlogicSession<T>,
+    original: &[u8],
+    progress: ProgressFn,
+) -> Result<()> {
     if env::value(capture::environment_text(original)?, "bootcmd") == Some(env::STOCK_BOOT) {
         return Ok(());
     }
 
     // Only switch the entry point. Other variables belong to this board.
     s.bulk_cmd(&format!("echo; setenv bootcmd '{}'", env::STOCK_BOOT))?;
-    env::save_checked(s, original, |now| {
+    env::save_checked(s, original, progress, |now| {
         ensure!(
             env::value(now, "bootcmd") == Some(env::STOCK_BOOT),
             "не удалось вернуть штатную загрузку U-Boot"

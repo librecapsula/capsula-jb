@@ -43,16 +43,17 @@ async fn missing_or_replaced_usb_instance_restarts_the_window_and_timeout_is_fin
         let (index, id) = ids.next().unwrap();
         Some((id?, index))
     };
-    assert_eq!(wait_stable(POLL * 2, None, poll).await.unwrap(), 6);
-    let absent = wait_stable(POLL, None, async || None::<(u8, ())>);
+    assert_eq!(wait_stable(POLL * 2, poll).await.unwrap(), 6);
+    let absent = wait_stable(POLL, async || None::<(u8, ())>);
     assert!(
         timeout(Duration::from_secs(61), absent)
             .await
             .unwrap()
             .is_err()
     );
-    let short = wait_stable(POLL * 2, Some(POLL), async || Some((1, ())));
-    assert!(short.await.is_err());
+    wait_stable(Duration::from_secs(10), async || Some((1, ())))
+        .await
+        .unwrap();
 }
 
 const MARKER: &str = "capsula-jb userspace 2026-01-03T00:00:00Z\n";
