@@ -61,9 +61,9 @@ pub(super) fn plan<T: Transport>(
     target(session, restricted, &entry, progress)?;
     let extra_bytes = raw_areas(&entry).map(|(area, _)| area.size).sum();
     let note = if raw_areas(&entry).any(|(area, _)| area.role == "idblock") {
-        "Также восстановим GPT и idblock."
+        "Также восстановлю GPT и idblock."
     } else {
-        "Также восстановим GPT."
+        "Также восстановлю GPT."
     };
     Ok(RestoreSet {
         entry,

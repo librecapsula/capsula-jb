@@ -5,7 +5,7 @@ mod app;
 mod logger;
 mod ui;
 
-use app::{App, Focus, LogCopy, Message, Screen};
+use app::{App, Focus, Message, Screen};
 use iced::advanced::widget;
 use iced::widget::{operation, text_editor};
 use iced::{Size, Subscription, Task, keyboard, time, window};
@@ -39,17 +39,12 @@ pub fn run(for_model: fn(Model) -> Box<dyn Backend>) -> anyhow::Result<()> {
                     app.journal.extend(rx.try_iter());
                 }
                 Message::Journal(action) => {
-                    if app.can_copy(LogCopy::Full) {
+                    if app.can_read_journal() {
                         let select_all = action == text_editor::Action::SelectAll;
                         app.journal.interact(action);
                         if select_all {
                             return operation::focus(ui::JOURNAL_ID);
                         }
-                    }
-                }
-                Message::CopyLog(kind) => {
-                    if app.can_copy(kind) {
-                        return app.journal.copy(kind, app.selected_model);
                     }
                 }
                 Message::Activate(focus) => app.activate(focus),
@@ -63,8 +58,8 @@ pub fn run(for_model: fn(Model) -> Box<dyn Backend>) -> anyhow::Result<()> {
             if app.quit {
                 return iced::exit();
             }
-            if let Some(ip) = app.copy_ip.take() {
-                return iced::clipboard::write(ip.to_string());
+            if let Some(content) = app.clipboard.take() {
+                return iced::clipboard::write(content);
             }
             if app.advanced.is_some() && (previous != app.focus || saving) {
                 // Synchronize the dashboard's Tab order with native text editing.

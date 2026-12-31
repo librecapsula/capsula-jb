@@ -7,6 +7,8 @@ use jb_core::session::Identity;
 
 /// Keep edits local until the whole dialog can be applied.
 pub struct AdvancedSettings {
+    pub format_userdata: bool,
+    pub no_backup: bool,
     pub adbd: bool,
     pub disable_voice_agent: bool,
     pub wifi: bool,
@@ -18,6 +20,8 @@ pub struct AdvancedSettings {
 impl AdvancedSettings {
     pub fn from_settings(settings: &Params) -> Self {
         Self {
+            format_userdata: settings.format_userdata,
+            no_backup: settings.no_backup,
             adbd: settings.adbd,
             disable_voice_agent: settings.disable_voice_agent,
             wifi: settings.wifi.is_some(),
@@ -40,6 +44,8 @@ impl AdvancedSettings {
         } else if !self.password.is_empty() || !self.has_saved_key(settings) {
             settings.wifi = Some(WifiNetwork::new(&self.ssid, &self.password)?);
         }
+        settings.format_userdata = self.format_userdata;
+        settings.no_backup = self.no_backup;
         settings.adbd = self.adbd;
         settings.disable_voice_agent = self.disable_voice_agent;
         Ok(())
@@ -49,17 +55,19 @@ impl AdvancedSettings {
 impl App {
     pub(super) fn load_settings(&mut self, identity: &Identity) {
         self.settings = Params::default();
+        self.profile_warning = false;
         let Some(dir) = &self.settings_dir else {
             return;
         };
         match profiles::load(dir, identity) {
             Ok(Some(settings)) => {
                 self.settings = settings;
-                log::info!(target: SESSION, "Загружены расширенные настройки этой колонки.");
+                log::info!(target: SESSION, "Загружены настройки этой колонки.");
             }
             Ok(None) => {}
             Err(error) => {
-                log::warn!(target: SESSION, "Не удалось загрузить расширенные настройки. Используются значения по умолчанию. {error}");
+                self.profile_warning = true;
+                log::warn!(target: SESSION, "Не удалось загрузить настройки. Используются значения по умолчанию. {error}");
             }
         }
     }
@@ -75,8 +83,10 @@ impl App {
             .and_then(|dir| profiles::save(dir, identity, &self.settings));
         if let Err(error) = result {
             self.report_error(format!(
-                "Не удалось сохранить настройки на диске. Изменения действуют только в этом сеансе. {error}"
+                "Настройки не сохранились. Они действуют только в этом сеансе. {error}"
             ));
+        } else {
+            self.profile_warning = false;
         }
     }
 
@@ -98,6 +108,8 @@ impl App {
             return;
         };
         match focus {
+            Focus::SetFormat => draft.format_userdata = !draft.format_userdata,
+            Focus::SetNoBackup => draft.no_backup = !draft.no_backup,
             Focus::SetAdbd => draft.adbd = !draft.adbd,
             Focus::SetVoiceAgent => draft.disable_voice_agent = !draft.disable_voice_agent,
             Focus::SetWifi => {
@@ -109,6 +121,12 @@ impl App {
             }
             Focus::SaveSettings | Focus::CancelSettings => {
                 if focus == Focus::SaveSettings {
+                    let profile_changed = draft.adbd != self.settings.adbd
+                        || draft.disable_voice_agent != self.settings.disable_voice_agent
+                        || draft.wifi != self.settings.wifi.is_some()
+                        || (draft.wifi
+                            && (!draft.password.is_empty()
+                                || !draft.has_saved_key(&self.settings)));
                     if let Err(error) = draft.apply(&mut self.settings) {
                         self.focus = match error {
                             WifiError::Ssid => Focus::WifiSsid,
@@ -117,7 +135,9 @@ impl App {
                         draft.error = Some(error);
                         return;
                     }
-                    self.save_settings();
+                    if profile_changed {
+                        self.save_settings();
+                    }
                 }
                 self.advanced = None;
                 self.focus = Focus::Advanced;

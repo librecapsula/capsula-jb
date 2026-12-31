@@ -47,6 +47,8 @@ pub struct Identity {
 #[derive(Debug, Clone)]
 pub enum Command {
     Jailbreak(Params),
+    /// Repeat only the post-reboot check of this session's last installation.
+    CheckAdb,
     Backup,
     /// Read the active firmware and jailbreak before showing the flash plan, even when
     /// the speaker does not have a local backup yet.
@@ -80,8 +82,8 @@ pub enum Event {
     DeviceConnected {
         identity: Identity,
     },
-    /// The connected column's backup situation (also re-emitted before
-    /// each completion so the UI never enables actions on obsolete results).
+    /// The connected column's backup situation. A standalone ADB check
+    /// never reads the catalog and emits no backup state.
     BackupState(BackupState),
     /// Only after validating a complete local capture against this recovery target.
     RecoveryBackupReady {
@@ -328,6 +330,14 @@ impl Session {
         self.firmware.device.lock().unwrap().jailbreak.clone()
     }
 
+    /// Only the inventory verified by the worker can supply the rollback date.
+    /// A valid backup need not contain a recognisable firmware version.
+    pub fn verified_backup(&self) -> Option<(String, u64)> {
+        let cached = self.firmware.backup.lock().unwrap();
+        let entry = &cached.as_ref()?.entry;
+        Some((entry.manifest.created_utc.clone(), entry.total_bytes()))
+    }
+
     pub fn backup_firmware(&self) -> Option<FirmwareInfo> {
         self.firmware
             .backup
@@ -432,12 +442,16 @@ impl WriteProgress {
                 " Проверка чтением недоступна для {}.",
                 self.unverified.join(", ")
             ));
-            log::warn!("{}", result.message);
+            log::warn!("{}", result.summary());
         } else {
             if self.last_verified.is_some() {
-                result.message.push_str(" Запись проверена чтением.");
+                if result.kind == scenario::WriteKind::Jailbreak {
+                    result.message = "Прошивка записана и проверена.".into();
+                } else {
+                    result.message.push_str(" Данные проверены чтением.");
+                }
             }
-            log::info!("{}", result.message);
+            log::info!("{}", result.summary());
         }
     }
 
@@ -467,7 +481,7 @@ fn run_flash(
     params: &Params,
     confirm: Confirm,
     progress: ProgressFn,
-) -> Result<WriteOutcome> {
+) -> Result<(WriteOutcome, Option<scenario::AdbCheck>)> {
     let reader = backend.firmware_reader();
     // A preview is optional. Verify the current system before taking
     // a new automatic snapshot, then re-read it after a reconnect.
@@ -483,32 +497,36 @@ fn run_flash(
             None => Ok(None), // restricted stock loader
         }
     };
-    let (update, outcome) = scenario::jailbreak(backend, params, &check, confirm, progress)?;
-    let mut device = firmware.device.lock().unwrap();
+    let (update, outcome, adb) = scenario::flash(backend, params, &check, confirm, progress)?;
     if let Some(update) = update {
-        device.firmware = Some(update.installed());
+        firmware.device.lock().unwrap().firmware = Some(update.installed());
     }
-    device.jailbreak = match outcome.adb {
-        Some(AdbStatus::Connected(_) | AdbStatus::NoIp { .. }) => Some(JailbreakStatus::Current),
-        _ => None,
-    };
-    Ok(outcome)
+    Ok((outcome, adb))
+}
+
+/// A pre-write failure or cancellation keeps the backup preview available,
+/// but the next restore must identify the live target again.
+enum Recovery {
+    Inactive,
+    Offered(RecoveryAvailable),
+    PreviewOnly,
 }
 
 fn run_restore(
     backend: &mut dyn Backend,
     identity: &Identity,
     firmware: &FirmwareCache,
-    offer: Option<RecoveryAvailable>,
+    recovery: &mut Recovery,
     ota: bool,
     confirm: Confirm,
     progress: ProgressFn,
 ) -> Result<WriteOutcome> {
     // A damaged active system must not block an ordinary Rockchip restore.
     let available = if backend.supports_layout_recovery() {
-        match offer {
-            Some(offer) => Some(offer),
-            None => match firmware.current(backend, progress) {
+        match recovery {
+            Recovery::Offered(offer) => Some(offer.clone()),
+            Recovery::Inactive | Recovery::PreviewOnly => match firmware.current(backend, progress)
+            {
                 Err(err) => Some(err.downcast::<RecoveryAvailable>()?),
                 Ok(_) => None,
             },
@@ -517,12 +535,14 @@ fn run_restore(
         None
     };
     let Some(available) = available else {
+        *recovery = Recovery::Inactive;
         anyhow::ensure!(
             !ota,
             "восстановление из OTA доступно только при неопознанной прошивке Мини"
         );
         return scenario::restore(backend, confirm, progress);
     };
+    *recovery = Recovery::PreviewOnly;
     // Reopen the current manifest before confirmation. Never switch sources on a failure.
     let (entry, info);
     let source = if ota {
@@ -568,11 +588,16 @@ fn worker(
         Ok(())
     };
     let data_partition = backend.data_partition();
-    let mut offer = None;
+    let mut recovery = Recovery::Inactive;
     let mut invalid_backup = None;
+    let mut adb_check = None;
     for cmd in commands {
         let flash = matches!(cmd, Command::Jailbreak(_));
+        let diagnostics_only = matches!(cmd, Command::CheckAdb);
         let writes_device = flash || matches!(cmd, Command::Restore | Command::RestoreStock);
+        if writes_device {
+            adb_check = None;
+        }
         let write = RefCell::new(WriteProgress::default());
         let progress = |ev: Progress| {
             let mut status = write.borrow_mut();
@@ -591,14 +616,20 @@ fn worker(
                     firmware.clear_device();
                 }
             }
+            if matches!(
+                ev,
+                Progress::AdbChecked(AdbStatus::Connected(_) | AdbStatus::NoIp { .. })
+            ) {
+                firmware.device.lock().unwrap().jailbreak = Some(JailbreakStatus::Current);
+            }
             status.observe(&ev);
             let _ = events.send(Event::Progress(ev));
         };
         if !matches!(
             cmd,
-            Command::RestoreStock | Command::Restore | Command::InspectBackup
+            Command::RestoreStock | Command::Restore | Command::InspectBackup | Command::CheckAdb
         ) {
-            offer = None;
+            recovery = Recovery::Inactive;
         }
         let checks_backup = matches!(
             cmd,
@@ -613,15 +644,22 @@ fn worker(
         let result = (|| -> Result<Option<WriteOutcome>> {
             match cmd {
                 Command::Jailbreak(params) => {
-                    return run_flash(
+                    let (outcome, check) = run_flash(
                         backend.as_mut(),
                         &identity,
                         &firmware,
                         &params,
                         &confirm,
                         &progress,
-                    )
-                    .map(Some);
+                    )?;
+                    adb_check = check;
+                    return Ok(Some(outcome));
+                }
+                Command::CheckAdb => {
+                    let check = adb_check
+                        .as_ref()
+                        .context("В этом сеансе нет завершённой прошивки с ADB.")?;
+                    check.run(backend.as_ref(), &progress);
                 }
                 Command::InspectDevice => firmware.inspect_device(backend.as_mut(), &progress)?,
                 Command::Restore | Command::RestoreStock => {
@@ -629,7 +667,7 @@ fn worker(
                         backend.as_mut(),
                         &identity,
                         &firmware,
-                        offer.take(),
+                        &mut recovery,
                         matches!(cmd, Command::RestoreStock),
                         &confirm,
                         &progress,
@@ -640,7 +678,7 @@ fn worker(
                     let entry = scenario::backup(backend.as_mut(), &progress)?;
                     firmware.inspect_verified(&entry, &identity, backend.firmware_reader())?;
                 }
-                Command::InspectBackup if offer.is_some() => {
+                Command::InspectBackup if !matches!(recovery, Recovery::Inactive) => {
                     if let Some((_, info)) = firmware.recovery_entry(backend.as_ref(), &identity)? {
                         let _ = events.send(Event::RecoveryBackupReady {
                             version: info.fw_version,
@@ -653,6 +691,10 @@ fn worker(
             }
             Ok(None)
         })();
+        if diagnostics_only {
+            let _ = events.send(Event::Finished(result));
+            continue;
+        }
         let write = write.into_inner();
         let mut result = if writes_device {
             result.map_err(|err| write.failure(err))
@@ -662,11 +704,12 @@ fn worker(
         if let Ok(Some(outcome)) = &mut result {
             write.complete(outcome);
         }
-        if let Err(e) = &result
-            && write.current.is_none()
+        if write.current.is_some() || matches!(result, Ok(Some(_))) {
+            recovery = Recovery::Inactive;
+        } else if let Err(e) = &result
             && let Some(available) = e.downcast_ref::<RecoveryAvailable>()
         {
-            offer = Some(available.clone());
+            recovery = Recovery::Offered(available.clone());
         }
         // A metadata-only lookup must never undo a failed integrity check.
         let mut state = backend.backup_state();

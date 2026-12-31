@@ -1,53 +1,171 @@
 use super::{
-    BACKGROUND, BLUE, BOLD, DANGER, INK, LINE, MUTED, SUCCESS, TINT, View, WARNING, action, option,
-    panel,
+    BACKGROUND, BLUE, BOLD, DANGER, INK, LINE, MUTED, SUCCESS, TINT, View, WARNING, action,
+    divider, firmware_update, link, option, panel, settings_summary,
 };
-use crate::app::{AdvancedSettings, App, Confirm, DataMode, Focus, Message};
-use iced::widget::{column, container, row, scrollable, text, text_input};
+use crate::app::{AdvancedSettings, App, Confirm, Focus, Message, backup_date};
+use iced::widget::{Column, column, container, row, scrollable, text, text_input};
 use iced::{Center, Fill, Font, Theme, border};
+use jb_core::firmware::REQUIRED_VERSION;
 use jb_core::format::humansize;
+use jb_core::model::Model;
 use jb_core::progress::AdbStatus;
-use jb_core::scenario::{DataAction, WriteKind};
+use jb_core::scenario::{DataAction, WriteKind, WritePlan};
 use std::net::Ipv4Addr;
 
-fn wifi_access(app: &App, ip: Ipv4Addr, copied: bool) -> View<'static> {
-    let (label, tone) = if copied {
-        ("Скопировано", SUCCESS)
-    } else {
-        ("Копировать IP", BLUE)
+fn wifi_access(app: &App, ip: Ipv4Addr, copied: Option<Focus>) -> View<'static> {
+    let copy = |focus, label: &'static str| {
+        if copied == Some(focus) {
+            link(app, focus, "Скопировано", SUCCESS)
+        } else {
+            link(app, focus, label, BLUE)
+        }
     };
     let address = row![
-        text(format!("IP-адрес Wi-Fi: {ip}")).width(Fill),
-        container(action(app, Focus::CopyIp, label, tone)).width(152),
+        text(format!("Wi-Fi · {ip}")).font(BOLD).width(Fill),
+        copy(Focus::CopyIp, "Копировать IP"),
     ]
-    .align_y(Center)
-    .spacing(10);
-    let commands = AdbStatus::wifi_commands(ip).join("\n");
-    let example = container(text(commands).font(Font::MONOSPACE).size(14))
-        .padding([10, 12])
-        .width(Fill)
-        .style(|theme| container::Style {
-            background: Some(TINT.get(theme).into()),
-            border: border::rounded(8),
-            ..Default::default()
-        });
-    column![address, text(AdbStatus::WIFI_HINT).size(15), example]
-        .spacing(10)
-        .into()
+    .align_y(Center);
+    let more = if app.more {
+        "Скрыть команды"
+    } else {
+        "Как подключиться по Wi-Fi?"
+    };
+    let mut body = column![address, link(app, Focus::More, more, BLUE)].spacing(8);
+    if app.more {
+        let commands = AdbStatus::wifi_commands(ip).join("\n");
+        let example = container(text(commands).font(Font::MONOSPACE).size(14))
+            .padding([10, 12])
+            .width(Fill)
+            .style(|theme| container::Style {
+                background: Some(TINT.get(theme).into()),
+                border: border::rounded(8),
+                ..Default::default()
+            });
+        body = body
+            .push(text("Подключите компьютер к той же сети Wi-Fi. Выполните в терминале обе команды ADB.").size(14).style(MUTED.text()))
+            .push(example)
+            .push(copy(Focus::CopyCommands, "Копировать команды"));
+    }
+    body.into()
+}
+
+fn write_body<'a>(app: &App, plan: &'a WritePlan) -> Column<'a, Message> {
+    let mut caption = app.selected_model.label().to_owned();
+    if plan.kind == WriteKind::Jailbreak
+        && plan.update.is_none()
+        && let Some(info) = app.session.as_ref().and_then(|s| s.device_firmware())
+    {
+        caption.push_str(&format!("  ·  Прошивка {}", info.fw_version));
+    }
+    if let Some(identity) = &app.identity {
+        caption.push_str(&format!("\nS/N {}", identity.serial));
+    }
+    let mut body = column![text(caption).size(15).style(MUTED.text()), divider()].spacing(12);
+    if plan.kind == WriteKind::Jailbreak {
+        if let Some(update) = &plan.update {
+            body = body.push(firmware_update(update.source_version()));
+        }
+        let (effect, tone) = match (plan.data, app.settings.wifi.is_some()) {
+            (DataAction::Format, _) => ("Все данные и сети Wi-Fi будут удалены", DANGER),
+            (_, true) => ("Текущие данные сохранятся", INK),
+            (_, false) => ("Текущие данные и сети Wi-Fi сохранятся", INK),
+        };
+        let mut data = column![text(effect).font(BOLD).style(tone.text())].spacing(4);
+        if app.settings.wifi.is_some() {
+            data = data.push(
+                text(if plan.data == DataAction::Format {
+                    "Останется только выбранная сеть Wi-Fi."
+                } else {
+                    "Обновлю выбранную сеть Wi-Fi. Остальные сети сохранятся."
+                })
+                .size(14)
+                .style(MUTED.text()),
+            );
+        }
+        if plan.backup.is_none() {
+            data = data.push(
+                text("Копию не создам и не проверю.")
+                    .size(14)
+                    .style(WARNING.text()),
+            );
+        }
+        if app.restricted_loader() {
+            data = data.push(
+                text("Загрузчик не позволяет проверить запись чтением.")
+                    .size(14)
+                    .style(WARNING.text()),
+            );
+        }
+        body = body.push(data).push(divider()).push(
+            column![
+                text("Настройки прошивки").font(BOLD),
+                text(settings_summary(&app.settings))
+                    .size(14)
+                    .style(MUTED.text()),
+            ]
+            .spacing(4),
+        );
+    } else {
+        if let Some(backup) = &plan.backup {
+            body = body
+                .push(text(format!("Копия от {}", backup_date(&backup.created_utc))).font(BOLD));
+            if let Some(version) = &backup.recovery_version {
+                body = body.push(text(format!(
+                    "Верну штатную разметку и прошивку {version} из копии."
+                )));
+            }
+            body = body.push(text("Копия заменит систему, данные и сети Wi-Fi. Все изменения после этой даты будут потеряны.").style(DANGER.text()));
+        } else {
+            body = body
+                .push(
+                    text(format!(
+                        "Скачаю и установлю штатную прошивку {REQUIRED_VERSION}."
+                    ))
+                    .font(BOLD),
+                )
+                .push(
+                    text("Все данные и сети Wi-Fi будут удалены. Новую копию не создам.")
+                        .style(DANGER.text()),
+                )
+                .push(
+                    text("Копии на компьютере сохранятся.")
+                        .size(14)
+                        .style(MUTED.text()),
+                );
+        }
+    }
+    let label = if app.more {
+        "Скрыть подробности"
+    } else {
+        "Технические подробности"
+    };
+    body = body.push(link(app, Focus::More, label, BLUE));
+    if app.more {
+        if plan.kind != WriteKind::Jailbreak {
+            body = body.push(text(&plan.mode).size(14).style(MUTED.text()));
+        }
+        if let Some(update) = &plan.update {
+            body = body.push(text(update.description()).size(14).style(MUTED.text()));
+        }
+        body = body.push(
+            text(format!("{} · {}", plan.partition, humansize(plan.size)))
+                .size(14)
+                .style(MUTED.text()),
+        );
+    }
+    body
 }
 
 pub(super) fn view<'a>(app: &App, prompt: &'a Confirm) -> View<'a> {
     let (title, body, accept, accent) = match prompt {
         Confirm::Firmware(reason) => (
             match reason {
-                jb_core::firmware::FirmwareError::Incompatible(_) => {
-                    "Для обновления включите бэкап"
-                }
+                jb_core::firmware::FirmwareError::Incompatible(_) => "Для смены версии нужна копия",
                 jb_core::firmware::FirmwareError::Unknown => "Версия прошивки неизвестна",
             },
             column![
                 text(reason.to_string()),
-                text("Запись на колонку не началась.").style(MUTED.text()),
+                text("Запись не началась.").style(MUTED.text()),
             ]
             .spacing(12),
             "Понятно",
@@ -60,108 +178,112 @@ pub(super) fn view<'a>(app: &App, prompt: &'a Confirm) -> View<'a> {
                     .font(Font::MONOSPACE)
                     .size(20)
                     .style(BLUE.text()),
-                text("Проверка может занять чуть больше минуты.")
+                text("Это может занять больше минуты.")
                     .size(15)
                     .style(MUTED.text()),
             ]
             .align_y(Center)
             .spacing(12);
             let body = column![
-                text("Прошивка завершена. Пока колонка перезагружается, оставьте питание и USB-кабель подключёнными."),
+                text(if app.needs_reconnect {
+                    "Повторная проверка без записи. Не отключайте USB-кабель."
+                } else if app.selected_model == Model::CapsulaMiniAmlogic {
+                    "Мини перезагружается. Не отключайте USB-кабель."
+                } else {
+                    "Колонка перезагружается. Не отключайте питание и USB-кабель."
+                }),
                 timer,
             ]
             .spacing(16);
             return dialog(
-                "Ждём появления колонки по ADB",
+                "Проверяю запуск по ADB",
                 body.into(),
                 action(app, Focus::ModalCancel, "К журналу", BLUE),
             );
         }
-        Confirm::FlashSuccess {
-            message,
-            adb,
-            copied_at,
-        } => {
-            let mut body = column![text(message)].spacing(10);
+        Confirm::FlashSuccess { outcome, copied_at } => {
+            let adb = &outcome.adb;
+            let mut body = column![text(outcome.summary())].spacing(10);
             match adb {
-                None | Some(AdbStatus::Unavailable(_)) => {}
-                Some(status) => {
+                Some(AdbStatus::Connected(ip)) => {
+                    let copied = copied_at
+                        .filter(|(_, at)| at.elapsed().as_secs() < 2)
+                        .map(|(focus, _)| focus);
+                    body = body
+                        .push(text("ADB по USB работает."))
+                        .push(wifi_access(app, *ip, copied));
+                }
+                Some(AdbStatus::NoIp { wifi_requested }) => {
                     body = body.push(text("ADB по USB работает."));
-                    if let AdbStatus::Connected(ip) = status {
-                        let copied = copied_at.is_some_and(|at| at.elapsed().as_secs() < 2);
-                        body = body.push(wifi_access(app, *ip, copied));
-                    } else if status.warning().is_none() {
+                    if !wifi_requested {
                         body =
                             body.push(text("IP-адрес Wi-Fi пока неизвестен.").style(MUTED.text()));
                     }
                 }
+                None | Some(AdbStatus::Unavailable(_)) => {}
             }
             if let Some(warning) = adb.as_ref().and_then(AdbStatus::warning) {
-                body = body.push(text(format!("Предупреждение. {warning}")).style(WARNING.text()));
+                body = body.push(text(warning).style(WARNING.text()));
+            }
+            if app.enabled(Focus::CheckAdb) {
+                body = body.push(
+                    row![
+                        link(app, Focus::CheckAdb, "Повторить проверку", BLUE),
+                        text("Без записи на колонку").size(14).style(MUTED.text())
+                    ]
+                    .align_y(Center)
+                    .spacing(8),
+                );
             }
             ("Результат прошивки", body, "Закрыть программу", SUCCESS)
         }
         Confirm::Write { plan, .. } => {
-            let mut body = column![].spacing(12);
-            if let Some(update) = &plan.update {
-                body = body.push(text(update.description())).push(text(
-                    "Затем без перезагрузки будет записан образ с оверлеем.",
-                ));
-            }
-            body = body
-                .push(text(format!("{} · {}", plan.partition, humansize(plan.size))).font(BOLD))
-                .push(
-                    if plan.data == DataAction::Format && plan.kind == WriteKind::Jailbreak {
-                        text(&plan.mode).style(DANGER.text())
+            let (title, accept, accent) = match plan.kind {
+                WriteKind::Jailbreak => {
+                    let accept = match (plan.update.is_some(), plan.data == DataAction::Format) {
+                        (true, true) => "Стереть и сменить версию",
+                        (true, false) => "Сменить версию и записать",
+                        (false, true) => "Стереть данные и записать",
+                        (false, false) => "Записать на колонку",
+                    };
+                    let tone = if plan.backup.is_none() || plan.data == DataAction::Format {
+                        DANGER
                     } else {
-                        text(&plan.mode)
-                    },
-                );
-            if plan.kind == WriteKind::RestoreStock && plan.no_backup {
-                body = body.push(text("Новый бэкап не создаётся.").style(DANGER.text()));
-            }
-            body = body
-                .push(text("Запись ещё не началась. Можно отменить операцию.").style(MUTED.text()));
-            if plan.update.is_some() {
-                (
-                    "Обновить прошивку и продолжить?",
-                    body,
-                    "Обновить и записать",
-                    DANGER,
-                )
-            } else if plan.kind == WriteKind::RestoreStock {
-                (
+                        BLUE
+                    };
+                    ("Что изменится на колонке", accept, tone)
+                }
+                WriteKind::RestoreStock => (
                     "Вернуть штатную прошивку?",
-                    body,
                     "Стереть и восстановить",
                     DANGER,
-                )
-            } else if plan.kind == WriteKind::RecoverBackup {
-                (
-                    "Вернуть разметку и данные из бэкапа?",
-                    body,
+                ),
+                WriteKind::RecoverBackup => (
+                    "Вернуть систему и данные из копии?",
                     "Стереть и восстановить",
                     DANGER,
-                )
-            } else if plan.kind == WriteKind::RestoreBackup {
-                ("Восстановить из бэкапа?", body, "Восстановить", DANGER)
-            } else {
-                ("Записать образ на колонку?", body, "Записать", DANGER)
-            }
+                ),
+                WriteKind::RestoreBackup => ("Восстановить из копии?", "Восстановить", DANGER),
+            };
+            (title, write_body(app, plan), accept, accent)
         }
         Confirm::DeleteBackup { entry } => (
-            "Удалить бэкап колонки?",
+            "Удалить копию с компьютера?",
             column![
-                text(format!("Копия от {}", entry.manifest.created_utc)),
+                text(format!(
+                    "Копия от {} · {}",
+                    backup_date(&entry.manifest.created_utc),
+                    humansize(entry.total_bytes()),
+                )),
                 text(entry.dir.display().to_string()),
-                text("Все файлы из этой папки будут удалены.").style(DANGER.text()),
+                text("Папка и все файлы в ней будут удалены.").style(DANGER.text()),
             ]
             .spacing(12),
             "Удалить",
             DANGER,
         ),
         Confirm::RestrictedLoader { notice, .. } => (
-            "Подключить с ограниченным загрузчиком?",
+            "Подключить колонку с ограничениями?",
             column![text(notice.join("\n"))],
             "Подключить",
             BLUE,
@@ -170,7 +292,11 @@ pub(super) fn view<'a>(app: &App, prompt: &'a Confirm) -> View<'a> {
             "Ошибка подключения",
             column![
                 text(why).style(DANGER.text()),
-                text("Переподключите колонку и нажмите «Продолжить», чтобы попробовать снова."),
+                text(match app.selected_model {
+                    Model::Capsula => "Переподключите колонку и нажмите «Продолжить».",
+                    Model::CapsulaMiniAmlogic =>
+                        "Нажмите «Продолжить», затем переподключите Мини по USB.",
+                }),
             ]
             .spacing(12),
             "Продолжить",
@@ -178,7 +304,7 @@ pub(super) fn view<'a>(app: &App, prompt: &'a Confirm) -> View<'a> {
         ),
     };
     let cancel = if matches!(prompt, Confirm::FlashSuccess { .. }) {
-        "К журналу"
+        "К управлению"
     } else {
         "Отмена"
     };
@@ -199,77 +325,121 @@ pub(super) fn settings<'a>(app: &App, draft: &'a AdvancedSettings) -> View<'a> {
     let mut body = column![
         column![
             option(app, Focus::SetAdbd, "Включить ADB", draft.adbd),
-            text("Root-доступ по USB и Wi-Fi без пароля. Только для доверенной сети.")
+            text("Root-доступ по USB и Wi-Fi без пароля. Используйте доверенную сеть.")
                 .style(MUTED.text())
                 .size(14),
         ]
-        .spacing(6),
+        .spacing(5),
         option(
             app,
             Focus::SetVoiceAgent,
-            "Отключить стоковый voice-agent",
-            draft.disable_voice_agent
+            "Запускать голосового помощника",
+            !draft.disable_voice_agent
         ),
-        option(app, Focus::SetWifi, "Прописать Wi-Fi-сеть", draft.wifi),
+        option(app, Focus::SetWifi, "Настроить Wi-Fi", draft.wifi),
     ]
-    .spacing(16);
+    .spacing(12);
     if draft.wifi {
         let password_hint = if draft.has_saved_key(&app.settings) {
-            "Оставьте пустым, чтобы использовать сохранённый ключ"
+            "Пусто — оставить прежний ключ"
         } else {
             "От 8 до 63 байт"
         };
+        let ssid = column![
+            text("Имя сети (SSID)").font(BOLD).size(14),
+            text_input("До 32 байт", &draft.ssid)
+                .id(super::SSID_ID)
+                .on_input(|s| Message::EditWifi(Focus::WifiSsid, s))
+                .on_submit(Message::Activate(Focus::WifiPassword))
+                .padding(9)
+                .style(input_style)
+                .size(15),
+        ]
+        .width(Fill)
+        .spacing(5);
+        let password = column![
+            text("Пароль WPA/WPA2-Personal").font(BOLD).size(14),
+            text_input(password_hint, &draft.password)
+                .id(super::PASSWORD_ID)
+                .secure(true)
+                .on_input(|s| Message::EditWifi(Focus::WifiPassword, s))
+                .on_submit(Message::Activate(Focus::SaveSettings))
+                .padding(9)
+                .style(input_style)
+                .size(15),
+        ]
+        .width(Fill)
+        .spacing(5);
+        let effect = if draft.format_userdata || app.restricted_loader() {
+            "После очистки останется только эта сеть."
+        } else {
+            "Эта сеть получит приоритет. Остальные сети сохранятся."
+        };
         body = body.push(
             column![
-                text(match app.data_mode() {
-                    DataMode::Preserve =>
-                        "Эта сеть получит приоритет. Остальные сети на колонке сохранятся.",
-                    DataMode::OptionsRequired | DataMode::Format =>
-                        "После форматирования останется только эта сеть.",
-                })
-                .size(14)
-                .style(MUTED.text()),
-                text("Имя сети (SSID)").font(BOLD).size(14),
-                text_input("До 32 байт", &draft.ssid)
-                    .id(super::SSID_ID)
-                    .on_input(|s| Message::EditWifi(Focus::WifiSsid, s))
-                    .on_submit(Message::Activate(Focus::WifiPassword))
-                    .padding(10)
-                    .style(input_style)
-                    .size(15),
-                text("Пароль WPA/WPA2-Personal").font(BOLD).size(14),
-                text_input(password_hint, &draft.password)
-                    .id(super::PASSWORD_ID)
-                    .secure(true)
-                    .on_input(|s| Message::EditWifi(Focus::WifiPassword, s))
-                    .on_submit(Message::Activate(Focus::SaveSettings))
-                    .padding(10)
-                    .style(input_style)
-                    .size(15),
+                row![ssid, password].spacing(12),
+                text(effect).size(14).style(MUTED.text()),
             ]
-            .spacing(8),
+            .spacing(5),
         );
-        if let Some(error) = draft.error {
-            body = body.push(text(error.to_string()).size(14).style(DANGER.text()));
-        }
     }
-    body = body.push(
-        text(if draft.wifi {
-            "Настройки и ключ Wi-Fi сохранятся на компьютере для этой колонки."
-        } else if app.settings.wifi.is_some() {
-            "При сохранении ключ Wi-Fi этой колонки удалится из локальных настроек."
+    let mut once = column![
+        text("Только для этой прошивки").font(BOLD),
+        row![
+            option(
+                app,
+                Focus::SetFormat,
+                "Стереть все данные",
+                draft.format_userdata
+            ),
+            option(app, Focus::SetNoBackup, "Пропустить копию", draft.no_backup),
+        ]
+        .spacing(24),
+    ]
+    .spacing(8);
+    let warning = match (draft.format_userdata, draft.no_backup) {
+        (true, true) => Some("Все данные будут удалены. Копию не создам и не проверю."),
+        _ if app.restricted_loader() => {
+            Some("Для прошивки нужны обе галочки. Все данные будут удалены.")
+        }
+        (true, false) => Some("Все данные и сохранённые сети Wi-Fi будут удалены."),
+        (false, true) => Some("Копию не создам и не проверю. Сменить версию прошивки нельзя."),
+        (false, false) => None,
+    };
+    if let Some(warning) = warning {
+        once = once.push(
+            text(warning).size(14).style(
+                if draft.format_userdata {
+                    DANGER
+                } else {
+                    WARNING
+                }
+                .text(),
+            ),
+        );
+    }
+    body = body.push(divider()).push(once);
+
+    // Keep storage and validation messages visible even in the smallest window.
+    let mut footer = column![].spacing(8);
+    if let Some(error) = draft.error {
+        footer = footer.push(text(error.to_string()).size(14).style(DANGER.text()));
+    }
+    if draft.wifi || app.settings.wifi.is_some() {
+        let storage = if draft.wifi {
+            "Ключ Wi-Fi сохранится на этом компьютере."
         } else {
-            "Настройки сохранятся на компьютере для этой колонки."
-        })
-        .size(14)
-        .style(MUTED.text()),
-    );
+            "Ключ Wi-Fi будет удалён из настроек этой колонки на компьютере."
+        };
+        footer = footer.push(text(storage).size(14).style(MUTED.text()));
+    }
     let actions = row![
         action(app, Focus::CancelSettings, "Отмена", MUTED),
         action(app, Focus::SaveSettings, "Сохранить", BLUE),
     ]
     .spacing(12);
-    dialog("Расширенные настройки", body.into(), actions.into())
+    footer = footer.push(actions);
+    dialog("Настройки прошивки", body.into(), footer.into())
 }
 
 fn input_style(theme: &Theme, status: text_input::Status) -> text_input::Style {
@@ -290,11 +460,11 @@ fn input_style(theme: &Theme, status: text_input::Status) -> text_input::Style {
 fn dialog<'a>(title: &'static str, body: View<'a>, actions: View<'a>) -> View<'a> {
     let dialog = column![
         text(title).font(BOLD).size(23),
-        container(scrollable(body).spacing(6)).max_height(355),
+        container(scrollable(body).spacing(6)).max_height(332),
         actions,
     ]
-    .spacing(20);
-    container(container(dialog).padding(26).max_width(530).style(panel))
+    .spacing(16);
+    container(container(dialog).padding(24).max_width(600).style(panel))
         .center(Fill)
         .style(|_| container::background(iced::color!(0x090f21).scale_alpha(0.56)))
         .into()

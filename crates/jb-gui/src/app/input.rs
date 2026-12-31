@@ -1,7 +1,7 @@
 //! Keyboard focus and Iced controls share action guards. A stale
 //! click cannot make a second request or bypass a confirmation.
 
-use super::{AdbStatus, AdvancedSettings, App, Busy, Confirm, DataMode, Screen};
+use super::{AdbStatus, AdvancedSettings, App, Busy, Confirm, Screen};
 use iced::keyboard::{Key, Modifiers, key::Named};
 use iced::widget::text_editor;
 use jb_core::model::Model;
@@ -14,7 +14,6 @@ pub enum Message {
     Activate(Focus),
     EditWifi(Focus, String),
     Journal(text_editor::Action),
-    CopyLog(super::LogCopy),
     Key(Key, Modifiers),
     Close,
 }
@@ -23,6 +22,16 @@ pub enum Message {
 pub enum Focus {
     Model(usize),
     BackToModels,
+    Help,
+    Details,
+    RetryBackup,
+    Journal,
+    Report,
+    CopyReport,
+    CopyFull,
+    More,
+    CopyCommands,
+    CheckAdb,
     TakeBackup,
     Restore,
     RestoreStock,
@@ -44,14 +53,16 @@ pub enum Focus {
 }
 
 impl App {
-    pub fn can_copy(&self, kind: super::LogCopy) -> bool {
-        self.confirm.is_none()
+    pub fn can_read_journal(&self) -> bool {
+        self.log_open
+            && self.confirm.is_none()
             && self.advanced.is_none()
-            && (kind == super::LogCopy::Report || !self.journal.content().is_empty())
+            && self.report_preview.is_none()
+            && !self.journal.content().is_empty()
     }
 
     /// The same catalog rules apply to clicks and planned reconnects.
-    pub(super) fn backup_command(&self, focus: Focus) -> Option<Command> {
+    pub(crate) fn backup_command(&self, focus: Focus) -> Option<Command> {
         if self.restricted_loader() {
             return None;
         }
@@ -67,27 +78,36 @@ impl App {
     }
 
     pub fn enabled(&self, focus: Focus) -> bool {
-        if focus == Focus::CopyIp {
-            return matches!(
-                self.confirm,
-                Some(Confirm::FlashSuccess {
-                    adb: Some(AdbStatus::Connected(_)),
-                    ..
-                })
-            );
+        if let Some(prompt) = &self.confirm {
+            let adb = match prompt {
+                Confirm::FlashSuccess { outcome, .. } => outcome.adb.as_ref(),
+                _ => None,
+            };
+            let has_ip = matches!(adb, Some(AdbStatus::Connected(_)));
+            return match focus {
+                Focus::CheckAdb => {
+                    self.needs_reconnect
+                        && self.busy == Busy::None
+                        && self.session.is_some()
+                        && adb.is_some()
+                        && !has_ip
+                }
+                Focus::More => has_ip || matches!(prompt, Confirm::Write { .. }),
+                Focus::CopyIp => has_ip,
+                Focus::CopyCommands => has_ip && self.more,
+                Focus::ModalOk => !matches!(prompt, Confirm::WaitingForAdb { .. }),
+                Focus::ModalCancel => !matches!(prompt, Confirm::Firmware(_)),
+                _ => false,
+            };
         }
-        if matches!(self.confirm, Some(Confirm::Firmware(_))) {
-            return focus == Focus::ModalOk;
-        }
-        if matches!(self.confirm, Some(Confirm::WaitingForAdb { .. })) {
-            return focus == Focus::ModalCancel;
-        }
-        if self.confirm.is_some() {
-            return matches!(focus, Focus::ModalOk | Focus::ModalCancel);
+        if self.report_preview.is_some() {
+            return matches!(focus, Focus::CopyReport | Focus::ModalCancel);
         }
         if let Some(draft) = &self.advanced {
             return match focus {
-                Focus::SetAdbd
+                Focus::SetFormat
+                | Focus::SetNoBackup
+                | Focus::SetAdbd
                 | Focus::SetVoiceAgent
                 | Focus::SetWifi
                 | Focus::SaveSettings
@@ -96,12 +116,26 @@ impl App {
                 _ => false,
             };
         }
+        match focus {
+            Focus::Help => {
+                return self.screen == Screen::ModelSelect
+                    || (self.screen == Screen::Waiting
+                        && self.session.is_some()
+                        && self.reconnect.is_none());
+            }
+            Focus::Journal => return self.screen != Screen::ModelSelect,
+            Focus::CopyFull => return self.can_read_journal(),
+            Focus::Report => {
+                return self.screen != Screen::ModelSelect || self.journal.has_report();
+            }
+            _ => {}
+        }
         if let Focus::Model(i) = focus {
             return self.screen == Screen::ModelSelect && i < Model::ALL.len();
         }
         if focus == Focus::BackToModels {
             return self.screen == Screen::Waiting
-                && !self.write_started
+                && !self.writing()
                 && (self.busy == Busy::None || self.reconnect.is_some());
         }
         if self.screen != Screen::Main
@@ -113,78 +147,98 @@ impl App {
         if self.recovery.is_some() {
             return !self.restricted_loader()
                 && self.busy == Busy::None
-                && (focus == Focus::RestoreStock
-                    || (focus == Focus::Restore
-                        && self.recovery_backup_version.is_some()
-                        && matches!(self.backup, Some(BackupState::Complete { .. }))));
+                && match focus {
+                    Focus::RestoreStock => true,
+                    Focus::RetryBackup => {
+                        self.session.is_some() && self.recovery_backup_version.is_none()
+                    }
+                    Focus::Restore => {
+                        self.recovery_backup_version.is_some() && self.backup_dir().is_some()
+                    }
+                    _ => false,
+                };
         }
-        // Settings are local. Only device and backup actions have to
-        // wait for the initial read and checksum verification.
-        if matches!(
-            focus,
-            Focus::Advanced | Focus::SetFormat | Focus::SetNoBackup
-        ) {
-            return matches!(
-                self.busy,
-                Busy::None | Busy::InspectDevice | Busy::InspectBackup
-            );
-        }
+        // Device inspection can switch to recovery or request a reconnect.
+        // Do not open a draft that could be discarded by either event.
         if self.busy != Busy::None {
             return false;
         }
         match focus {
-            Focus::TakeBackup | Focus::Restore => self.backup_command(focus).is_some(),
-            Focus::DeleteBackup => self.backup_dir().is_some(),
-            Focus::Flash => {
-                self.data_mode() != DataMode::OptionsRequired
-                    && (self.settings.no_backup
-                        || (!self.incompatible_layout
-                            && !matches!(self.backup, Some(BackupState::Invalid { .. }))))
+            Focus::Details => {
+                self.details
+                    || self.backup_dir().is_some()
+                    || self
+                        .session
+                        .as_ref()
+                        .and_then(Session::device_firmware)
+                        .is_some()
             }
+            Focus::RetryBackup => {
+                self.session.is_some()
+                    && matches!(
+                        self.backup,
+                        Some(BackupState::Invalid { .. } | BackupState::Complete { .. })
+                    )
+                    && (self.details || self.backup_error())
+            }
+            Focus::Advanced => !self.details,
+            Focus::TakeBackup => !self.details && self.backup_command(focus).is_some(),
+            Focus::Restore => self.details && self.backup_command(focus).is_some(),
+            Focus::DeleteBackup => self.details && self.backup_dir().is_some(),
+            Focus::Flash => !self.details && self.can_prepare_flash(),
             _ => false,
         }
     }
 
     fn move_focus(&mut self, backwards: bool) {
-        let mut ring: Vec<_> = if self.confirm.is_some() {
-            vec![Focus::CopyIp, Focus::ModalCancel, Focus::ModalOk]
+        use Focus::*;
+        let mut ring = if self.confirm.is_some() {
+            vec![CopyIp, More, CopyCommands, CheckAdb, ModalCancel, ModalOk]
+        } else if self.report_preview.is_some() {
+            vec![ModalCancel, CopyReport]
         } else if self.advanced.is_some() {
             vec![
-                Focus::SetAdbd,
-                Focus::SetVoiceAgent,
-                Focus::SetWifi,
-                Focus::WifiSsid,
-                Focus::WifiPassword,
-                Focus::CancelSettings,
-                Focus::SaveSettings,
+                SetAdbd,
+                SetVoiceAgent,
+                SetWifi,
+                WifiSsid,
+                WifiPassword,
+                SetFormat,
+                SetNoBackup,
+                CancelSettings,
+                SaveSettings,
             ]
-        } else if self.screen == Screen::ModelSelect {
-            (0..Model::ALL.len()).map(Focus::Model).collect()
-        } else if self.screen == Screen::Waiting {
-            vec![Focus::BackToModels]
         } else {
-            vec![
-                Focus::TakeBackup,
-                Focus::Restore,
-                Focus::RestoreStock,
-                Focus::DeleteBackup,
-                Focus::SetFormat,
-                Focus::SetNoBackup,
-                Focus::Advanced,
-                Focus::Flash,
-            ]
+            let mut items = match self.screen {
+                Screen::ModelSelect => (0..jb_core::model::Model::ALL.len())
+                    .map(Model)
+                    .chain([Help])
+                    .collect(),
+                Screen::Waiting => vec![BackToModels, Help],
+                Screen::Preparing => vec![],
+                Screen::Main if self.recovery.is_some() => vec![Restore, RetryBackup, RestoreStock],
+                Screen::Main if self.details => vec![Details, Restore, RetryBackup, DeleteBackup],
+                Screen::Main if self.backup_error() => vec![Details, RetryBackup, Advanced],
+                Screen::Main => vec![Flash, TakeBackup, Details, Advanced],
+            };
+            items.extend([Journal, CopyFull, Report]);
+            items
         };
         ring.retain(|f| self.enabled(*f));
         if backwards {
             ring.reverse();
         }
         if let Some(first) = ring.first() {
+            let leaving_log = matches!(self.focus, Journal | CopyFull | Report);
             self.focus = ring
                 .iter()
                 .position(|f| *f == self.focus)
                 .and_then(|i| ring.get(i + 1))
                 .copied()
                 .unwrap_or(*first);
+            if leaving_log && !matches!(self.focus, Journal | CopyFull | Report) {
+                self.log_open = false;
+            }
         }
     }
 
@@ -209,6 +263,11 @@ impl App {
             Key::Named(Named::Escape) | Key::Character("n") if self.confirm.is_some() => {
                 self.activate(Focus::ModalCancel)
             }
+            Key::Named(Named::Escape) if self.report_preview.is_some() => {
+                self.activate(Focus::ModalCancel)
+            }
+            Key::Named(Named::Escape) if self.help_open => self.activate(Focus::Help),
+            Key::Named(Named::Escape) if self.details => self.activate(Focus::Details),
             Key::Named(Named::Escape) if self.screen == Screen::Waiting => {
                 self.activate(Focus::BackToModels)
             }
@@ -219,7 +278,7 @@ impl App {
 
     pub fn request_quit(&mut self) {
         if !matches!(self.busy, Busy::None | Busy::WaitingForAdb) {
-            self.notice = Some("Идёт операция. Дождитесь завершения перед выходом.".into());
+            self.notice = Some("Дождитесь завершения операции.".into());
             return;
         }
         if let Some(confirm) = self.confirm.take() {
@@ -240,7 +299,7 @@ impl App {
                 return;
             };
             self.notice = Some(format!(
-                "Подключите колонку с серийным номером {}. После проверки операция начнётся автоматически.",
+                "Подключите ту же колонку (S/N {}). После проверки продолжу.",
                 identity.serial
             ));
             self.error = None;
@@ -283,18 +342,45 @@ impl App {
                 };
                 self.journal.report = report;
             }
+            Focus::Help => self.help_open = !self.help_open,
+            Focus::Journal => self.log_open = !self.log_open,
+            Focus::Report => {
+                self.report_preview = Some(self.journal.report.text(self.selected_model, "GUI"));
+                self.focus = Focus::ModalCancel;
+            }
+            Focus::CopyReport => {
+                self.clipboard = self.report_preview.clone();
+                self.journal.copied(super::LogCopy::Report);
+            }
+            Focus::CopyFull => {
+                self.clipboard = Some(self.journal.content().text());
+                self.journal.copied(super::LogCopy::Full);
+            }
+            Focus::Details => {
+                self.details = !self.details;
+                if !self.details {
+                    self.focus = self.primary_focus();
+                }
+            }
+            Focus::RetryBackup => {
+                self.details = false;
+                self.notice = None;
+                self.error = None;
+                self.recovery_backup_version = None;
+                self.run(Command::InspectBackup);
+            }
             Focus::Advanced => {
                 self.advanced = Some(AdvancedSettings::from_settings(&self.settings));
                 self.focus = Focus::SetAdbd;
             }
-            Focus::SetAdbd
+            Focus::SetFormat
+            | Focus::SetNoBackup
+            | Focus::SetAdbd
             | Focus::SetVoiceAgent
             | Focus::SetWifi
             | Focus::SaveSettings
             | Focus::CancelSettings => self.edit_settings(focus),
             Focus::WifiSsid | Focus::WifiPassword => {}
-            Focus::SetFormat => self.settings.format_userdata = !self.settings.format_userdata,
-            Focus::SetNoBackup => self.settings.no_backup = !self.settings.no_backup,
             Focus::TakeBackup | Focus::Restore | Focus::RestoreStock | Focus::Flash => {
                 self.notice = None;
                 self.error = None;
@@ -308,20 +394,32 @@ impl App {
                 if let (Some(dir), Some(id)) = (self.backup_dir(), &self.identity) {
                     match jb_core::backup_catalog::read_for(dir, id.model, &id.serial) {
                         Ok(entry) => self.show_prompt(Confirm::DeleteBackup { entry }),
-                        Err(e) => self.report_error(format!("Не удалось открыть бэкап. {e:#}")),
+                        Err(e) => self.report_error(format!("Не удалось открыть копию. {e:#}")),
                     }
                 }
             }
-            Focus::CopyIp => {
-                if let Some(Confirm::FlashSuccess {
-                    adb: Some(AdbStatus::Connected(ip)),
-                    copied_at,
-                    ..
-                }) = &mut self.confirm
-                {
-                    self.copy_ip = Some(*ip);
-                    *copied_at = Some(std::time::Instant::now());
+            Focus::More => self.more = !self.more,
+            Focus::CheckAdb => {
+                if let Some(Confirm::FlashSuccess { outcome, .. }) = self.confirm.take() {
+                    self.retrying_adb = Some(outcome);
+                    self.run(Command::CheckAdb);
                 }
+            }
+            Focus::CopyCommands | Focus::CopyIp => {
+                if let Some(Confirm::FlashSuccess { outcome, copied_at }) = &mut self.confirm
+                    && let Some(AdbStatus::Connected(ip)) = &outcome.adb
+                {
+                    self.clipboard = Some(if focus == Focus::CopyCommands {
+                        AdbStatus::wifi_commands(*ip).join("\n")
+                    } else {
+                        ip.to_string()
+                    });
+                    *copied_at = Some((focus, std::time::Instant::now()));
+                }
+            }
+            Focus::ModalCancel if self.report_preview.is_some() => {
+                self.report_preview = None;
+                self.focus = Focus::Report;
             }
             Focus::ModalCancel => self.answer(Decision::Abort),
             Focus::ModalOk => self.answer(Decision::Proceed),
@@ -330,6 +428,8 @@ impl App {
 
     pub(super) fn wait_for_device(&mut self) {
         self.advanced = None;
+        self.help_open = false;
+        self.details = false;
         if self.pending.is_none() {
             // Unplanned reconnects can attach a different speaker.
             self.settings = Default::default();
@@ -352,24 +452,34 @@ impl App {
         let Some(prompt) = self.confirm.take() else {
             return;
         };
-        if matches!(prompt, Confirm::Firmware(_) | Confirm::WaitingForAdb { .. }) {
+        if matches!(prompt, Confirm::WaitingForAdb { .. }) {
+            self.log_open = true;
+            self.focus = Focus::Journal;
+            return;
+        }
+        if matches!(prompt, Confirm::Firmware(_)) {
             self.focus = Focus::Flash;
             return;
         }
-        if matches!(prompt, Confirm::FlashSuccess { .. }) {
+        if let Confirm::FlashSuccess { outcome, .. } = prompt {
             if decision == Decision::Proceed {
                 self.request_quit();
+            } else {
+                self.notice = Some(outcome.summary());
+                self.focus = self.primary_focus();
             }
             return;
         }
         let Confirm::DeleteBackup { entry } = prompt else {
+            self.approved =
+                matches!(prompt, Confirm::Write { .. }) && decision == Decision::Proceed;
             prompt.reply(decision);
             if self.screen == Screen::Waiting {
                 self.focus = Focus::BackToModels;
             }
             return;
         };
-        self.focus = Focus::DeleteBackup;
+        self.focus = Focus::Details;
         if decision == Decision::Abort {
             log::info!(target: super::SESSION, "Удаление бэкапа отменено пользователем.");
             return;
@@ -385,11 +495,12 @@ impl App {
                     session.forget_backup();
                 }
                 self.backup = Some(BackupState::None);
+                self.details = false;
                 self.incompatible_layout = false;
-                self.notice = Some(format!("Бэкап удалён. {}", entry.dir.display()));
-                self.focus = Focus::TakeBackup;
+                self.notice = Some("Копия удалена с компьютера.".into());
+                self.focus = self.primary_focus();
             }
-            Err(e) => self.report_error(format!("Не удалось удалить бэкап. {e}")),
+            Err(e) => self.report_error(format!("Не удалось удалить копию. {e}")),
         }
     }
 
@@ -397,6 +508,7 @@ impl App {
         self.journal.report.begin(&command);
         self.busy = match command {
             Command::InspectDevice => Busy::InspectDevice,
+            Command::CheckAdb => Busy::WaitingForAdb,
             Command::InspectBackup => Busy::InspectBackup,
             Command::Backup => Busy::Backup,
             Command::Restore => Busy::Restore,

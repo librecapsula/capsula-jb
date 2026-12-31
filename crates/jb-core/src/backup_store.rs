@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
-    #[error("контрольные суммы: {0}")]
+    #[error("Не совпала контрольная сумма SHA256 файла {0}.")]
     Checksum(String),
     #[error("файл {path}: {reason}")]
     Bad { path: PathBuf, reason: String },

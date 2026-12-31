@@ -14,11 +14,10 @@ use jb_core::backend::{Backend, DeviceDisconnected};
 use jb_core::firmware::{FirmwareError, RecoveryAvailable};
 use jb_core::model::Model;
 use jb_core::progress::{AdbStatus, DeviceWait, Progress, UserCancelled};
-use jb_core::scenario::{BackupState, Params, WriteKind, WritePlan};
+use jb_core::scenario::{BackupState, Params, WriteKind, WriteOutcome, WritePlan};
 use jb_core::session::{Command, Event, Identity, Session};
 use journal::Journal;
 pub use journal::LogCopy;
-use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Sender, TryRecvError};
 use std::time::Instant;
@@ -28,8 +27,8 @@ pub enum Screen {
     ModelSelect,
     Waiting,
     /// A device showed up and the worker is bringing it up (loader
-    /// download, driver installs — potentially tens of seconds); the
-    /// live bring-up log is the content. Leaves for [`Screen::Main`]
+    /// download, driver installs — potentially tens of seconds).
+    /// Leaves for [`Screen::Main`]
     /// (connected), the restricted loader prompt or back to
     /// [`Screen::Waiting`] after a declined attention.
     Preparing,
@@ -67,6 +66,36 @@ pub struct ActiveProgress {
     pub total: u64,
 }
 
+pub struct BackupInfo {
+    pub date: String,
+    pub size: u64,
+}
+
+pub(crate) fn backup_date(utc: &str) -> String {
+    const MONTHS: [&str; 12] = [
+        "января",
+        "февраля",
+        "марта",
+        "апреля",
+        "мая",
+        "июня",
+        "июля",
+        "августа",
+        "сентября",
+        "октября",
+        "ноября",
+        "декабря",
+    ];
+    let mut parts = utc.split('T').next().unwrap_or_default().split('-');
+    let mut number = || parts.next()?.parse::<usize>().ok();
+    match (number(), number(), number()) {
+        (Some(year @ 1..=9999), Some(month @ 1..=12), Some(day @ 1..=31)) => {
+            format!("{day} {} {year} года", MONTHS[month - 1])
+        }
+        _ => "неизвестной даты".into(),
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Confirm {
     /// Local, informational only. Dismissing cannot authorize a write.
@@ -98,9 +127,8 @@ pub enum Confirm {
     WaitingForAdb { since: Instant },
     /// Local: offer to exit or inspect the journal after flashing.
     FlashSuccess {
-        message: String,
-        adb: Option<AdbStatus>,
-        copied_at: Option<Instant>,
+        outcome: WriteOutcome,
+        copied_at: Option<(Focus, Instant)>,
     },
 }
 
@@ -141,18 +169,25 @@ pub struct App {
     pub selected_model: Model,
 
     pub hints: Vec<String>,
+    pub help_open: bool,
     /// Manual re-entry during identification or an ongoing operation.
     reconnect: Option<DeviceWait>,
-    write_started: bool,
+    /// The plan was accepted. This alone does not mean a write has started.
+    pub approved: bool,
+    pub write_stage: Option<String>,
+    /// Keep the read-back result even if the user opens the log during a retry.
+    retrying_adb: Option<WriteOutcome>,
 
     pub identity: Option<Identity>,
     /// Pending until the first catalog lookup finishes.
     pub backup: Option<BackupState>,
+    pub details: bool,
     pub(crate) incompatible_layout: bool,
     pub recovery: Option<RecoveryAvailable>,
     /// Populated by the worker only for a verified five-partition recovery.
     pub recovery_backup_version: Option<String>,
     pub settings: Params,
+    pub profile_warning: bool,
     settings_dir: Option<PathBuf>,
     pub advanced: Option<AdvancedSettings>,
     pub busy: Busy,
@@ -164,12 +199,16 @@ pub struct App {
     pub progress: Option<ActiveProgress>,
 
     pub confirm: Option<Confirm>,
+    pub more: bool,
     /// A one-shot clipboard request from either mouse or keyboard activation.
-    pub copy_ip: Option<Ipv4Addr>,
+    pub clipboard: Option<String>,
     pub error: Option<String>,
     pub notice: Option<String>,
 
     pub journal: Journal,
+    pub log_open: bool,
+    /// Copy exactly the preview, even if new events arrive in the meantime.
+    pub report_preview: Option<String>,
     pub focus: Focus,
 }
 
@@ -182,14 +221,19 @@ impl App {
             quit: false,
             selected_model: Model::Capsula,
             hints: Vec::new(),
+            help_open: false,
             reconnect: None,
-            write_started: false,
+            approved: false,
+            write_stage: None,
+            retrying_adb: None,
             identity: None,
             backup: None,
+            details: false,
             incompatible_layout: false,
             recovery: None,
             recovery_backup_version: None,
             settings: Params::default(),
+            profile_warning: false,
             settings_dir,
             advanced: None,
             busy: Busy::None,
@@ -197,10 +241,13 @@ impl App {
             pending: None,
             progress: None,
             confirm: None,
-            copy_ip: None,
+            more: false,
+            clipboard: None,
             error: None,
             notice: None,
             journal: Journal::default(),
+            log_open: false,
+            report_preview: None,
             focus: Focus::Model(0),
         }
     }
@@ -215,6 +262,45 @@ impl App {
 
     pub fn backup_dir(&self) -> Option<&Path> {
         self.backup.as_ref().and_then(BackupState::dir)
+    }
+
+    pub fn verified_backup(&self) -> Option<BackupInfo> {
+        self.backup_dir()?;
+        let (utc, size) = self.session.as_ref()?.verified_backup()?;
+        Some(BackupInfo {
+            date: backup_date(&utc),
+            size,
+        })
+    }
+
+    pub fn backup_error(&self) -> bool {
+        matches!(self.backup, Some(BackupState::Invalid { .. }))
+            && !self.settings.no_backup
+            && !self.restricted_loader()
+    }
+
+    pub fn primary_focus(&self) -> Focus {
+        if self.details || self.backup_error() {
+            Focus::Details
+        } else if self.enabled(Focus::Flash) {
+            Focus::Flash
+        } else {
+            Focus::Advanced
+        }
+    }
+
+    pub fn can_prepare_flash(&self) -> bool {
+        if self.data_mode() == DataMode::OptionsRequired {
+            return false;
+        }
+        if self.settings.no_backup {
+            return self
+                .session
+                .as_ref()
+                .and_then(Session::device_firmware)
+                .is_none_or(|f| f.check_version().is_ok());
+        }
+        !self.incompatible_layout && !self.backup_error()
     }
 
     pub fn restricted_loader(&self) -> bool {
@@ -235,9 +321,9 @@ impl App {
 
     fn pending_action_unavailable(&mut self) {
         let reason = if self.restricted_loader() {
-            "Выбранная операция отменена из-за ограничений загрузчика."
+            "Операция отменена из-за ограничений загрузчика."
         } else {
-            "Состояние бэкапа изменилось. Выберите действие заново."
+            "Копия изменилась. Выберите действие заново."
         };
         self.report_error(reason.into());
     }
@@ -247,7 +333,7 @@ impl App {
     }
 
     pub fn writing(&self) -> bool {
-        self.write_started
+        self.write_stage.is_some()
     }
 
     /// Drain the pending worker events of this tick into the state
@@ -264,6 +350,9 @@ impl App {
                 Err(TryRecvError::Disconnected) => {
                     self.session = None;
                     self.busy = Busy::None;
+                    self.approved = false;
+                    self.write_stage = None;
+                    self.retrying_adb = None;
                     self.progress = None;
                     self.confirm = None;
                     self.advanced = None;
@@ -289,6 +378,7 @@ impl App {
                 }
             }
             Event::Connecting => {
+                self.help_open = false;
                 self.screen = Screen::Preparing;
             }
             Event::DeviceConnected { identity } => {
@@ -296,9 +386,7 @@ impl App {
                     self.notice = None;
                     if expected.model != identity.model || expected.serial != identity.serial {
                         self.pending = None;
-                        self.report_error(
-                            "Подключена другая колонка. Выбранная операция отменена.".into(),
-                        );
+                        self.report_error("Подключена другая колонка. Операция отменена.".into());
                     }
                 }
                 // A planned reconnect keeps the exact choices made for the
@@ -310,18 +398,20 @@ impl App {
                 self.recovery_backup_version = None;
                 self.identity = Some(identity);
                 self.backup = None;
+                self.details = false;
                 self.incompatible_layout = false;
                 self.screen = Screen::Main;
                 self.busy = Busy::InspectDevice;
-                self.focus = Focus::TakeBackup;
+                if self.report_preview.is_none() {
+                    self.focus = Focus::Flash;
+                }
                 self.needs_reconnect = false;
                 self.progress = None;
             }
             Event::RecoveryBackupReady { version } => {
-                if self.recovery.is_some()
-                    && self.busy == Busy::InspectBackup
-                    && matches!(self.backup, Some(BackupState::Complete { .. }))
-                {
+                // This precedes the refreshed catalog state. The previous
+                // attempt may have seen a missing or damaged capture.
+                if self.recovery.is_some() && self.busy == Busy::InspectBackup {
                     self.recovery_backup_version = Some(version);
                 }
             }
@@ -366,7 +456,9 @@ impl App {
                 }
                 let inspect_backup = finished == Busy::InspectDevice
                     || result.as_ref().is_err_and(|e| e.is::<RecoveryAvailable>());
-                let wrote = std::mem::take(&mut self.write_started);
+                self.approved = false;
+                let wrote = self.write_stage.take().is_some();
+                let retry = self.retrying_adb.take();
                 if self.reconnect.take().is_some() && self.identity.is_some() {
                     self.screen = Screen::Main;
                 }
@@ -378,6 +470,7 @@ impl App {
                 match result {
                     Ok(Some(outcome)) => {
                         self.needs_reconnect = true;
+                        self.details = false;
                         self.incompatible_layout = false;
                         self.settings.format_userdata = false;
                         self.settings.no_backup = false;
@@ -385,8 +478,7 @@ impl App {
                         self.recovery_backup_version = None;
                         if outcome.kind == WriteKind::Jailbreak {
                             self.show_prompt(Confirm::FlashSuccess {
-                                message: outcome.message,
-                                adb: outcome.adb,
+                                outcome,
                                 copied_at: None,
                             });
                         } else {
@@ -403,7 +495,22 @@ impl App {
                         }
                         self.pending_action_unavailable();
                     }
-                    Ok(None) => {}
+                    Ok(None) if finished == Busy::Backup => {
+                        self.notice = Some("Копия проверена и сохранена.".into());
+                    }
+                    Ok(None) if finished == Busy::InspectBackup => {
+                        // A replacement may be in the same folder. The actual
+                        // write plan always checks its layout against the target.
+                        self.incompatible_layout = false;
+                    }
+                    Ok(None) => {
+                        if let Some(outcome) = retry {
+                            self.show_prompt(Confirm::FlashSuccess {
+                                outcome,
+                                copied_at: None,
+                            });
+                        }
+                    }
                     Err(e) if wrote || e.is::<DeviceDisconnected>() => {
                         // Never replay a command or reuse the writing session.
                         // Keep the worker's exact stage and cause on the search screen.
@@ -412,6 +519,7 @@ impl App {
                     }
                     Err(e) if e.is::<RecoveryAvailable>() => {
                         self.advanced = None;
+                        self.details = false;
                         log::warn!(target: SESSION, "{e:#}");
                         self.recovery = e.downcast::<RecoveryAvailable>().ok();
                         self.recovery_backup_version = None;
@@ -443,6 +551,9 @@ impl App {
                         if e.is::<jb_core::backup::IncompatibleLayout>() {
                             self.incompatible_layout = true;
                         }
+                        if self.backup_error() {
+                            self.details = false;
+                        }
                         if matches!(finished, Busy::Restore | Busy::InspectBackup) {
                             self.recovery_backup_version = None;
                         }
@@ -454,20 +565,21 @@ impl App {
                 }
                 // Restore keyboard focus only after the operation is over.
                 // A catalog event must never move focus inside a dialog.
-                if self.screen == Screen::Main && self.confirm.is_none() && self.advanced.is_none()
+                if self.screen == Screen::Main
+                    && self.confirm.is_none()
+                    && self.advanced.is_none()
+                    && self.report_preview.is_none()
                 {
                     if self.recovery.is_some() {
                         self.focus = if self.recovery_backup_version.is_some() {
                             Focus::Restore
+                        } else if self.enabled(Focus::RetryBackup) {
+                            Focus::RetryBackup
                         } else {
                             Focus::RestoreStock
                         };
                     } else if !self.enabled(self.focus) {
-                        self.focus = if self.enabled(Focus::Flash) {
-                            Focus::Flash
-                        } else {
-                            Focus::Advanced
-                        };
+                        self.focus = self.primary_focus();
                     }
                 }
             }
@@ -477,6 +589,8 @@ impl App {
 
     fn show_prompt(&mut self, prompt: Confirm) {
         self.advanced = None;
+        self.report_preview = None;
+        self.more = false;
         // A second Enter must never approve a destructive action.
         self.focus = match prompt {
             Confirm::Write { .. }
@@ -499,19 +613,36 @@ impl App {
                     since: Instant::now(),
                 });
             }
-            Progress::AdbChecked(status) => status.log(),
-            Progress::WriteStarted { .. } => self.write_started = true,
+            Progress::AdbChecked(status) => {
+                status.log();
+                if let Some(outcome) = &mut self.retrying_adb {
+                    outcome.adb = Some(status);
+                }
+            }
+            Progress::WriteStarted { name } => self.write_stage = Some(format!("Записываю {name}")),
+            Progress::VerifyStarted { name } if self.writing() => {
+                self.write_stage = Some(format!("Проверяю {name}"))
+            }
+            Progress::Verified { name } if self.writing() => {
+                self.write_stage = Some(format!("Раздел {name} проверен"))
+            }
+            Progress::Unverified { name } if self.writing() => {
+                self.write_stage = Some(format!("Проверка {name} недоступна"))
+            }
             Progress::VerifyStarted { .. }
             | Progress::Verified { .. }
             | Progress::Unverified { .. } => {}
             Progress::WaitingForDevice { hint, wait } => {
                 self.advanced = None;
+                self.help_open = false;
                 log::info!(target: SESSION, "{hint}");
                 self.notice = None;
                 self.screen = Screen::Waiting;
                 self.hints = vec![hint];
                 self.reconnect = Some(wait);
-                self.focus = Focus::BackToModels;
+                if self.report_preview.is_none() {
+                    self.focus = Focus::BackToModels;
+                }
             }
             Progress::DeviceFound => {
                 self.reconnect = None;
@@ -521,12 +652,14 @@ impl App {
                     self.hints = vec![crate::hint_text(self.selected_model)];
                     Screen::Preparing
                 };
-                self.focus = match self.busy {
-                    Busy::Restore => Focus::Restore,
-                    Busy::RestoreStock => Focus::RestoreStock,
-                    Busy::Jailbreak => Focus::Flash,
-                    _ => Focus::TakeBackup,
-                };
+                if self.report_preview.is_none() {
+                    self.focus = match self.busy {
+                        Busy::Restore => Focus::Restore,
+                        Busy::RestoreStock => Focus::RestoreStock,
+                        Busy::Backup => Focus::TakeBackup,
+                        _ => Focus::Flash,
+                    };
+                }
             }
             // A step is a log record like any other: route it through
             // the `log` facade so the bridge formats it with the

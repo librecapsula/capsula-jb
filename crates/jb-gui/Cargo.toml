@@ -16,4 +16,6 @@ tempfile = { workspace = true }
 # defaults on, and the bridge needs set_boxed_logger
 log = { workspace = true, features = ["std"] }
 iced = { workspace = true }
+# Draw the small dashboard symbols with Iced's existing software renderer.
+tiny-skia = { version = "0.11", default-features = false, features = ["std"] }
 image = { workspace = true }

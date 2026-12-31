@@ -50,7 +50,11 @@ fn flash_plan_matches_the_image_and_reboot_policy() {
                 trace.push(Confirm);
                 assert!(plan.update.is_none());
                 assert_eq!(
-                    (plan.size, plan.data == DataAction::Format, plan.no_backup),
+                    (
+                        plan.size,
+                        plan.data == DataAction::Format,
+                        plan.backup.is_none()
+                    ),
                     (4096, fresh, params.no_backup)
                 );
                 assert_eq!(plan.mode.contains("будут удалены"), fresh);
@@ -252,7 +256,7 @@ fn post_flash_diagnostics_are_optional_and_never_repeat_the_write() {
         ),
     ] {
         let mut device = Device {
-            adb,
+            adb: std::collections::VecDeque::from([adb.transpose()]).into(),
             ..Default::default()
         };
         let params = Params {
@@ -327,6 +331,10 @@ fn restore_confirms_the_entire_backup_and_counts_metadata_without_a_new_capture(
             );
             assert_eq!(plan.size, 6144);
             assert_eq!(plan.data, DataAction::Restore);
+            assert_eq!(
+                plan.backup.as_ref().unwrap().created_utc,
+                catalog::manifest(Model::Capsula).created_utc
+            );
             assert!(
                 plan.mode
                     .contains(&catalog::manifest(Model::Capsula).created_utc)

@@ -429,9 +429,8 @@ impl Platform for Rockchip {
 /// power-cycle it back into the loader mode.
 fn degraded_notice(by_serial: bool) -> Vec<String> {
     let mut notice = vec![
-        "Снять бэкап или восстановить его на этом загрузчике нельзя.".into(),
-        "Подключение не изменит данные. Прошивка потребует форматирования и удалит все данные."
-            .into(),
+        "Загрузчик не позволяет создать или восстановить копию.".into(),
+        "Подключение не меняет данные. Прошивка удалит все данные.".into(),
     ];
     notice.push(if by_serial {
         "Колонка первого поколения уже в режиме загрузчика.".into()
@@ -525,7 +524,7 @@ impl Rockchip {
                         let by_serial = crate::firstgen::is_first_generation(&serial);
                         log::warn!(
                             "полный бэкап невозможен: колонка {serial} не запускает \
-                         наш лоадер (первое поколение или несовместимая партия)"
+                         загрузчик Capsula JB (первое поколение или несовместимая партия)"
                         );
                         self.prep = Prep::StockOnly { serial };
                         ConnectError::Attention {

@@ -270,9 +270,7 @@ fn reconnect_window(
     manual_reconnect(progress)
 }
 
-const POWER_CYCLE: &str = "Убедитесь, что колонка подключена к компьютеру по USB.\n\
-    Отключите питание колонки и подключите его снова.\n\
-    USB-кабель при этом оставьте подключённым.";
+const POWER_CYCLE: &str = "Отсоедините USB-кабель от Мини и подключите его снова.";
 
 /// The manual re-entry: ask for a power cycle, wait for the board to
 /// leave the bus (a dying gadget still hangs around and breaks the
@@ -286,7 +284,7 @@ fn manual_reconnect(progress: ProgressFn) -> Result<AmlogicSession<NusbTransport
             break;
         }
         if reminder.elapsed() >= Duration::from_secs(30) {
-            log::warn!("...плата всё ещё на шине: выдерните питание колонки и вставьте обратно");
+            log::warn!("Мини всё ещё подключена. {POWER_CYCLE}");
             reminder = Instant::now();
         }
         std::thread::sleep(POLL_INTERVAL);
@@ -1242,9 +1240,7 @@ pub fn open_and_identify(
 pub fn require_tpl(soc: &amlogic::SocId) -> Result<()> {
     if soc.stage() != amlogic::Stage::Tpl {
         bail!(
-            "устройство в стадии {} — storage-команды доступны только из \
-             u-boot-гаджета; передёрните питание колонки, чтобы поймать её \
-             download-окно",
+            "Мини в режиме {}. Для доступа к памяти нужен режим загрузчика U-Boot.",
             soc.stage().label()
         );
     }
@@ -1498,8 +1494,8 @@ mod tests {
                 let Progress::WaitingForDevice { hint, wait } = event else {
                     panic!("expected a reconnect prompt");
                 };
-                assert!(hint.contains("питание колонки"));
-                assert!(hint.contains("USB-кабель"));
+                assert!(hint.contains("Отсоедините USB-кабель"));
+                assert!(hint.contains("подключите его снова"));
                 assert!(wait.cancel());
                 asked.set(true);
             });

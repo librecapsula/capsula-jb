@@ -53,6 +53,8 @@ impl Trace {
     }
 }
 
+type AdbReply = Result<Option<std::net::Ipv4Addr>, &'static str>;
+
 #[derive(Default)]
 struct Device {
     trace: Trace,
@@ -60,7 +62,7 @@ struct Device {
     fail_update: bool,
     fail_write: bool,
     incompatible_target: bool,
-    adb: Option<Result<std::net::Ipv4Addr, &'static str>>,
+    adb: std::cell::RefCell<VecDeque<AdbReply>>,
     marker: std::cell::RefCell<Vec<u8>>,
     recovery: bool,
     connection_errors: VecDeque<ConnectError>,
@@ -311,6 +313,10 @@ impl Platform for Device {
         assert_eq!(stable, Duration::from_secs(10));
         assert_eq!(marker.as_bytes(), self.marker.borrow().as_slice());
         self.trace.push(Call::CheckAdb);
-        self.adb.transpose().map_err(|why| anyhow::anyhow!(why))
+        self.adb
+            .borrow_mut()
+            .pop_front()
+            .unwrap_or(Ok(None))
+            .map_err(|why| anyhow::anyhow!(why))
     }
 }

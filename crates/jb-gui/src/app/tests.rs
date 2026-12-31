@@ -37,7 +37,10 @@ fn pending_write(update: Option<Update>) -> (App, Receiver<Decision>) {
             partition: "data",
             size: 4096,
             data: jb_core::scenario::DataAction::Format,
-            no_backup: update.is_none(),
+            backup: update.as_ref().map(|_| jb_core::scenario::PlanBackup {
+                created_utc: "2026-01-01T00:00:00Z".into(),
+                recovery_version: None,
+            }),
             kind: jb_core::scenario::WriteKind::Jailbreak,
             update,
             mode: String::new(),
@@ -96,6 +99,12 @@ fn delete_prompt_defaults_to_cancel_and_never_approves_a_replacement() {
     let saved = backup_catalog::publish(dir.path(), manifest.clone()).unwrap();
     app.backup = Some(BackupState::Complete { dir: saved.dir });
     app.activate(Focus::DeleteBackup);
+    assert!(
+        app.confirm.is_none(),
+        "deletion is available only in the details"
+    );
+    app.activate(Focus::Details);
+    app.activate(Focus::DeleteBackup);
     app.on_key(Key::Character("y".into()), Modifiers::CTRL);
     assert_eq!(app.focus, Focus::ModalCancel);
     assert!(matches!(app.confirm, Some(Confirm::DeleteBackup { .. })));
@@ -147,8 +156,10 @@ fn waiting_after_consent_can_be_cancelled_before_the_first_write() {
 #[test]
 fn writing_and_verification_cannot_be_cancelled_during_reconnect() {
     let (mut app, answer) = pending_write(None);
+    assert!(!app.approved && !app.writing());
     app.activate(Focus::ModalOk);
     assert_eq!(answer.try_recv().unwrap(), Decision::Proceed);
+    assert!(app.approved && !app.writing());
 
     app.on_session_event(Event::Progress(Progress::WriteStarted {
         name: "data".into(),
@@ -156,6 +167,7 @@ fn writing_and_verification_cannot_be_cancelled_during_reconnect() {
     app.on_session_event(Event::Progress(Progress::VerifyStarted {
         name: "data".into(),
     }));
+    assert_eq!(app.write_stage.as_deref(), Some("Проверяю data"));
     app.on_session_event(Event::Progress(Progress::TransferProgress {
         name: "data".into(),
         done: 16,
@@ -213,15 +225,46 @@ fn opening_the_journal_during_adb_wait_keeps_the_check_and_its_result() {
     app.activate(Focus::ModalOk);
     app.on_session_event(Event::Progress(Progress::WaitingForAdb));
     app.activate(Focus::ModalCancel);
-    assert!(app.confirm.is_none() && !app.quit);
+    assert!(app.confirm.is_none() && !app.quit && app.log_open);
     assert_eq!(app.busy, Busy::WaitingForAdb);
 
     let status = AdbStatus::Connected([192, 0, 2, 42].into());
     app.on_session_event(Event::Progress(Progress::AdbChecked(status.clone())));
     app.on_session_event(success(WriteKind::Jailbreak, Some(status.clone())));
     assert!(
-        matches!(app.confirm, Some(Confirm::FlashSuccess { adb: Some(result), .. }) if result == status)
+        matches!(app.confirm, Some(Confirm::FlashSuccess { outcome, .. }) if outcome.adb == Some(status))
     );
+}
+
+#[test]
+fn retrying_adb_shows_the_new_result_and_still_requires_reconnect_before_writing() {
+    let mut app = test_app();
+    app.screen = Screen::Main;
+    app.needs_reconnect = true;
+    app.busy = Busy::WaitingForAdb;
+    app.retrying_adb = Some(WriteOutcome {
+        kind: WriteKind::Jailbreak,
+        message: "Запись завершена. Проверка чтением недоступна для userdata.".into(),
+        adb: Some(AdbStatus::Unavailable("timeout".into())),
+    });
+    app.on_session_event(Event::Progress(Progress::WaitingForAdb));
+    app.activate(Focus::ModalCancel);
+    assert!(app.log_open && !app.writing());
+    app.on_session_event(Event::Progress(Progress::AdbChecked(AdbStatus::Connected(
+        [192, 0, 2, 17].into(),
+    ))));
+    assert!(matches!(
+        app.on_session_event(Event::Finished(Ok(None))),
+        Next::None
+    ));
+    assert_eq!(app.busy, Busy::None);
+    assert!(app.needs_reconnect && app.pending.is_none());
+    assert!(app.enabled(Focus::CopyIp) && !app.enabled(Focus::CheckAdb));
+    app.activate(Focus::CopyIp);
+    assert_eq!(app.clipboard.as_deref(), Some("192.0.2.17"));
+    app.activate(Focus::ModalCancel);
+    let message = app.notice.unwrap();
+    assert!(message.contains("userdata") && message.contains("Запуск подтверждён"));
 }
 
 #[test]
@@ -243,18 +286,27 @@ fn flash_success_keeps_the_address_or_warning_and_requires_reconnect() {
         app.on_session_event(success(WriteKind::Jailbreak, adb.clone()));
         assert!(app.needs_reconnect && app.error.is_none());
         assert!(
-            matches!(&app.confirm, Some(Confirm::FlashSuccess { message, adb: report, .. }) if report == &adb && message == "Итог из сессии")
+            matches!(&app.confirm, Some(Confirm::FlashSuccess { outcome, .. }) if outcome.adb == adb && outcome.message == "Итог из сессии")
         );
         app.activate(Focus::CopyIp);
         let expected = match adb {
             Some(AdbStatus::Connected(ip)) => Some(ip),
             _ => None,
         };
-        assert_eq!(app.copy_ip.take(), expected);
+        assert_eq!(app.clipboard.take(), expected.map(|ip| ip.to_string()));
+        assert!(!app.enabled(Focus::CopyCommands));
+        if let Some(ip) = expected {
+            app.activate(Focus::More);
+            app.activate(Focus::CopyCommands);
+            assert_eq!(
+                app.clipboard.take().unwrap(),
+                AdbStatus::wifi_commands(ip).join("\n")
+            );
+        }
         assert!(app.confirm.is_some() && !app.quit);
         app.activate(Focus::ModalCancel);
         app.activate(Focus::CopyIp);
-        assert!(app.copy_ip.is_none());
+        assert!(app.clipboard.is_none());
     }
 }
 
@@ -270,7 +322,7 @@ fn only_a_verified_recovery_offer_replaces_the_normal_controls() {
     ));
     assert_eq!(app.focus, Focus::RestoreStock);
     assert!(app.recovery.is_some());
-    assert!(!app.write_started);
+    assert!(!app.writing());
 }
 
 fn mini(serial: &str) -> Identity {
@@ -308,23 +360,24 @@ fn only_restricted_loaders_require_both_explicit_options() {
         };
         assert_eq!(app.data_mode(), default_mode);
         assert_eq!(app.enabled(Focus::Flash), !restricted_loader);
-        app.activate(Focus::SetFormat);
+        toggle_option(&mut app, Focus::SetFormat);
         assert!(app.settings.format_userdata && !app.settings.no_backup);
         assert_eq!(app.enabled(Focus::Flash), !restricted_loader);
         if restricted_loader {
             app.activate(Focus::Flash);
             assert!(app.pending.is_none());
         }
-        app.activate(Focus::SetNoBackup);
+        toggle_option(&mut app, Focus::SetNoBackup);
         assert_eq!(app.data_mode(), DataMode::Format);
         assert!(app.enabled(Focus::Flash));
-        app.activate(Focus::SetFormat);
+        toggle_option(&mut app, Focus::SetFormat);
         assert!(!app.settings.format_userdata && app.settings.no_backup);
         assert_eq!(app.data_mode(), default_mode);
         assert_eq!(app.enabled(Focus::Flash), !restricted_loader);
 
         app.backup = Some(BackupState::Complete { dir: "test".into() });
         assert_eq!(app.enabled(Focus::Flash), !restricted_loader);
+        app.activate(Focus::Details);
         assert_eq!(app.enabled(Focus::Restore), !restricted_loader);
         assert!(app.enabled(Focus::DeleteBackup));
     }
@@ -392,7 +445,7 @@ fn incomplete_attempts_can_be_retried_but_invalid_backups_are_protected() {
     ] {
         assert!(!app.enabled(focus));
     }
-    app.activate(Focus::SetNoBackup);
+    toggle_option(&mut app, Focus::SetNoBackup);
     assert!(app.enabled(Focus::Flash));
     assert!(!app.enabled(Focus::Restore) && !app.enabled(Focus::DeleteBackup));
     app.recovery = Some(RecoveryAvailable { size: 1024 });
@@ -414,15 +467,23 @@ fn stock_restore_unlocks_controls_without_reusing_the_usb_connection() {
     assert!(app.enabled(Focus::Flash));
     assert!(app.enabled(Focus::TakeBackup));
     assert!(!app.enabled(Focus::Restore));
-    app.activate(Focus::SetFormat);
+    toggle_option(&mut app, Focus::SetFormat);
     assert!(app.settings.format_userdata);
 
     app.on_session_event(Event::BackupState(BackupState::Complete {
         dir: "test".into(),
     }));
     assert!(!app.enabled(Focus::TakeBackup));
+    assert!(!app.enabled(Focus::Restore));
+    app.activate(Focus::Details);
     assert!(app.enabled(Focus::Restore));
     assert!(app.enabled(Focus::DeleteBackup));
+}
+
+fn toggle_option(app: &mut App, option: Focus) {
+    app.activate(Focus::Advanced);
+    app.activate(option);
+    app.activate(Focus::SaveSettings);
 }
 
 fn settings_app(dir: &Path) -> App {
@@ -442,12 +503,14 @@ fn advanced_settings_apply_together_and_block_background_actions() {
     let connect = || settings_app(dir.path());
     let mut app = connect();
     assert!(!app.settings.format_userdata && !app.settings.no_backup);
+    assert!(!app.enabled(Focus::SetFormat) && !app.enabled(Focus::SetNoBackup));
+    app.activate(Focus::Advanced);
     app.activate(Focus::SetFormat);
     app.activate(Focus::SetNoBackup);
-    app.activate(Focus::Advanced);
     let draft = app.advanced.as_ref().unwrap();
     assert!(draft.adbd && !draft.disable_voice_agent && !draft.wifi);
-    assert!(!app.enabled(Focus::Flash) && !app.enabled(Focus::SetNoBackup));
+    assert!(!app.enabled(Focus::Flash) && draft.no_backup && draft.format_userdata);
+    assert!(!app.settings.no_backup && !app.settings.format_userdata);
     app.activate(Focus::SetAdbd);
     app.activate(Focus::SetVoiceAgent);
     app.activate(Focus::SetWifi);
@@ -459,6 +522,7 @@ fn advanced_settings_apply_together_and_block_background_actions() {
     app.edit_wifi(Focus::WifiPassword, "password".into());
     app.activate(Focus::SaveSettings);
     assert!(app.advanced.is_none() && app.enabled(Focus::Flash));
+    assert!(app.settings.no_backup && app.settings.format_userdata);
     assert!(!app.settings.adbd && app.settings.disable_voice_agent);
     assert_eq!(app.settings.wifi.as_ref().unwrap().ssid(), "Дом");
 
@@ -611,6 +675,8 @@ fn layout_recovery_prefers_verified_backup_then_unlocks_after_reboot() {
     assert!(app.needs_reconnect);
     assert!(app.recovery.is_none() && app.recovery_backup_version.is_none());
     assert!(app.enabled(Focus::Flash));
+    assert!(!app.enabled(Focus::Restore));
+    app.activate(Focus::Details);
     assert!(app.enabled(Focus::Restore));
 }
 
@@ -631,8 +697,20 @@ fn target_mismatch_blocks_rollback_without_marking_the_copy_corrupt() {
     )
     .into())));
     assert!(matches!(app.backup, Some(BackupState::Complete { .. })));
-    assert!(!app.enabled(Focus::Restore) && !app.enabled(Focus::Flash));
+    assert!(!app.enabled(Focus::Flash));
+    app.activate(Focus::Details);
+    assert!(!app.enabled(Focus::Restore));
     assert!(app.enabled(Focus::DeleteBackup));
+    app.busy = Busy::InspectBackup;
+    app.on_session_event(Event::BackupState(BackupState::Complete {
+        dir: "test".into(),
+    }));
+    app.on_session_event(Event::Finished(Ok(None)));
+    assert!(
+        app.enabled(Focus::Restore),
+        "a replacement may use the same directory"
+    );
+    app.incompatible_layout = true;
     app.on_session_event(Event::DeviceConnected {
         identity: mini("B"),
     });
@@ -651,6 +729,21 @@ fn recovery_recheck_failure_revokes_the_preview_even_if_catalog_still_says_compl
     app.on_session_event(Event::Finished(Err(anyhow::anyhow!("BBT"))));
     assert!(app.recovery_backup_version.is_none() && app.recovery.is_some());
     assert!(app.error.is_some());
+
+    // The verified version arrives before the replacement's catalog event.
+    app.on_session_event(Event::BackupState(BackupState::Invalid {
+        dir: "test".into(),
+        reason: "SHA256".into(),
+    }));
+    app.busy = Busy::InspectBackup;
+    app.on_session_event(Event::RecoveryBackupReady {
+        version: "44.90".into(),
+    });
+    app.on_session_event(Event::BackupState(BackupState::Complete {
+        dir: "test".into(),
+    }));
+    app.on_session_event(Event::Finished(Ok(None)));
+    assert_eq!(app.recovery_backup_version.as_deref(), Some("44.90"));
 }
 
 #[test]
@@ -713,8 +806,79 @@ fn github_report_keeps_the_failure_and_progress_but_excludes_untrusted_text() {
     assert!(
         report.contains("1234") && report.contains("boot_a") && report.contains("срок ожидания")
     );
-    for secret in ["SERIAL", "PRIVATE", "password", "testuser", "192.0.2.1"] {
+    assert!(report.contains("S/N SERIAL…"));
+    for secret in ["SERIAL-", "PRIVATE", "password", "testuser", "192.0.2.1"] {
         assert!(!report.contains(secret), "{report}");
     }
     assert!(app.journal.content().text().contains(private));
+}
+
+#[test]
+fn cancel_or_apply_one_off_options_without_saving_a_profile() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = settings_app(dir.path());
+    app.activate(Focus::Advanced);
+    app.activate(Focus::SetFormat);
+    app.activate(Focus::SetNoBackup);
+    app.on_key(Key::Named(Named::Escape), Modifiers::default());
+    assert!(!app.settings.no_backup && !app.settings.format_userdata);
+    toggle_option(&mut app, Focus::SetNoBackup);
+    assert!(app.settings.no_backup && !app.settings.format_userdata);
+    assert!(app.error.is_none());
+    assert!(!dir.path().join("settings.toml").exists());
+}
+
+#[test]
+fn inspecting_a_device_cannot_lose_a_draft_or_focus_a_destructive_action() {
+    for state in [
+        BackupState::None,
+        BackupState::Complete { dir: "test".into() },
+    ] {
+        let mut app = test_app();
+        app.on_session_event(Event::DeviceConnected {
+            identity: mini("A"),
+        });
+        app.needs_reconnect = true;
+        app.on_session_event(Event::BackupState(state));
+        app.activate(Focus::Advanced);
+        assert!(app.advanced.is_none());
+        let next = app.on_session_event(Event::Finished(Ok(None)));
+        if matches!(next, Next::Run(Command::InspectBackup)) {
+            app.busy = Busy::InspectBackup;
+            app.on_session_event(Event::Finished(Ok(None)));
+        }
+        assert_eq!(app.focus, Focus::Flash);
+        assert!(!app.enabled(Focus::Restore) && !app.enabled(Focus::DeleteBackup));
+        if app.backup_dir().is_none() {
+            assert!(
+                !app.enabled(Focus::Details),
+                "no firmware or backup to show"
+            );
+            continue;
+        }
+        app.activate(Focus::Details);
+        assert!(app.details);
+        app.on_key(Key::Named(Named::Escape), Modifiers::default());
+        assert!(!app.quit && !app.details && app.focus == Focus::Flash);
+    }
+}
+
+#[test]
+fn report_copies_the_visible_snapshot_and_never_the_local_journal() {
+    let mut app = test_app();
+    app.screen = Screen::Waiting;
+    app.journal.extend(std::iter::once("PRIVATE".into()));
+    assert!(!app.can_read_journal());
+    app.activate(Focus::Journal);
+    assert!(app.can_read_journal());
+    app.activate(Focus::Report);
+    let shown = app.report_preview.clone().unwrap();
+    app.on_session_event(Event::Connecting);
+    assert!(!app.enabled(Focus::CopyFull) && !shown.contains("PRIVATE"));
+    app.activate(Focus::CopyReport);
+    assert_eq!(app.clipboard.take().unwrap(), shown);
+    app.on_key(Key::Named(Named::Escape), Modifiers::default());
+    assert!(app.report_preview.is_none() && !app.quit);
+    app.activate(Focus::CopyFull);
+    assert_eq!(app.clipboard.as_deref(), Some("PRIVATE"));
 }

@@ -31,16 +31,8 @@ impl Journal {
         &self.content
     }
 
-    pub fn copy(
-        &mut self,
-        kind: LogCopy,
-        model: jb_core::model::Model,
-    ) -> iced::Task<super::Message> {
+    pub fn copied(&mut self, kind: LogCopy) {
         self.copied_at = Some((kind, Instant::now()));
-        iced::clipboard::write(match kind {
-            LogCopy::Full => self.content.text(),
-            LogCopy::Report => self.report.text(model, "GUI"),
-        })
     }
 
     pub fn recently_copied(&self) -> Option<LogCopy> {

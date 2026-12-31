@@ -25,7 +25,7 @@ impl Model {
     pub fn label(&self) -> &'static str {
         match self {
             Model::Capsula => "Капсула (Большая)",
-            Model::CapsulaMiniAmlogic => "Капсула Мини (Amlogic)",
+            Model::CapsulaMiniAmlogic => "Капсула Мини",
         }
     }
 

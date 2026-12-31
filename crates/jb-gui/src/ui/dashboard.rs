@@ -1,121 +1,385 @@
-use super::{BLUE, BOLD, DANGER, INK, MUTED, SUCCESS, View, WARNING, action, option, panel};
+//! A single next action, with rollback and technical information one step away.
+use super::{
+    BLUE, BOLD, DANGER, INK, MUTED, SUCCESS, Tone, View, WARNING, action, divider, firmware_update,
+    icons, link, panel, settings_summary,
+};
 use crate::app::{App, Busy, DataMode, Focus};
 use iced::widget::{column, container, row, space, text};
-use iced::{Center, Fill, Right};
+use iced::{Center, Fill};
+use jb_core::firmware::{FirmwareInfo, REQUIRED_VERSION};
+use jb_core::format::humansize;
+use jb_core::model::Model;
 use jb_core::overlay::JailbreakStatus;
 use jb_core::scenario::BackupState;
 
-pub(super) fn view(app: &App) -> View<'_> {
-    let identity = app.identity.as_ref().expect("connected speaker");
+pub(super) fn view(app: &App, compact: bool) -> View<'_> {
+    let id = app.identity.as_ref().expect("connected speaker");
     let firmware = app.session.as_ref().and_then(|s| s.device_firmware());
-    let status = match app.busy {
-        Busy::InspectDevice if identity.restricted_loader => "Проверяем колонку…",
-        Busy::InspectDevice if firmware.is_some() => "Проверяем джейлбрейк…",
-        Busy::InspectDevice => "Читаем версию прошивки…",
-        Busy::InspectBackup => "Проверяем бэкап…",
-        Busy::Backup => "Снимаем бэкап…",
-        Busy::Jailbreak => "Выполняем прошивку…",
-        Busy::RestoreStock => "Восстанавливаем из OTA…",
-        Busy::Restore => "Восстанавливаем…",
-        Busy::WaitingForAdb => "Проверяем ADB и IP-адрес Wi-Fi…",
-        Busy::None if app.needs_reconnect => "Готово",
-        Busy::None if app.session.is_none() => "Сессия завершена",
-        Busy::None => "Подключено",
+    let variant = match id.model {
+        Model::Capsula if id.firstgen => "· Большая, первое поколение",
+        Model::Capsula => "· Большая",
+        Model::CapsulaMiniAmlogic => "· Мини",
     };
-    let detail = |value| text(value).size(14).style(MUTED.text());
-    let mut details = row![detail("S/N"), detail(identity.serial.as_str())]
-        .spacing(6)
-        .align_y(Center);
-    if let Some(info) = firmware {
-        let color = if info.check_version().is_ok() {
-            INK
-        } else {
-            WARNING
-        };
-        details = details
-            .push(detail("/"))
-            .push(text(info.platform).size(14).style(MUTED.text()))
-            .push(detail("/"))
-            .push(text(info.fw_version).size(14).style(color.text()))
-            .push(
-                text(format!("· слот {}", info.active_slot))
-                    .size(14)
-                    .style(MUTED.text()),
-            );
-    } else if !identity.restricted_loader && app.busy != Busy::InspectDevice && !app.needs_reconnect
-    {
-        details = details.push(detail("/")).push(detail("Версия неизвестна"));
-    }
-    if identity.firstgen {
-        details = details.push(detail("/")).push(detail("Первое поколение"));
-    }
-    let mut device = column![
+    let version = match firmware.as_ref() {
+        Some(info) => format!("Прошивка {}  ·  ", info.fw_version),
+        None if id.restricted_loader => "Ограниченный загрузчик  ·  ".into(),
+        None if app.busy == Busy::None && !app.needs_reconnect => "Версия неизвестна  ·  ".into(),
+        None => String::new(),
+    };
+    let device = column![
         row![
-            text(identity.model.label()).size(20).font(BOLD),
-            details,
-            text(status)
-                .width(Fill)
-                .align_x(Right)
-                .style(
-                    (if app.busy == Busy::None {
-                        SUCCESS
-                    } else {
-                        BLUE
-                    })
-                    .text()
-                )
-                .size(14),
+            text("Капсула").font(BOLD).size(22),
+            text(variant).style(MUTED.text()).size(22)
         ]
-        .spacing(12)
-        .align_y(Center)
+        .spacing(7),
+        text(format!("{version}S/N {}", id.serial))
+            .size(14)
+            .style(MUTED.text())
     ]
-    .spacing(6);
-    if let Some(jailbreak) = app.session.as_ref().and_then(|s| s.device_jailbreak())
-        && !(identity.restricted_loader && jailbreak == JailbreakStatus::Unknown)
+    .spacing(3)
+    .width(Fill);
+    let (status, tone) = if app.busy == Busy::WaitingForAdb {
+        ("Проверка ADB", BLUE)
+    } else if app.needs_reconnect {
+        ("Нужно переподключить", MUTED)
+    } else if app.session.is_none() {
+        ("Сессия завершена", DANGER)
+    } else {
+        ("USB подключён", SUCCESS)
+    };
+    let mut header = row![device].align_y(Center).spacing(10);
+    if app.backup_dir().is_none()
+        && !app.backup_error()
+        && !app.details
+        && app.enabled(Focus::Details)
     {
-        let color = match jailbreak {
-            JailbreakStatus::Current => SUCCESS,
-            JailbreakStatus::Different(_) | JailbreakStatus::Legacy => WARNING,
-            JailbreakStatus::NotFound | JailbreakStatus::Unknown => MUTED,
-        };
-        device = device.push(text(jailbreak.to_string()).size(14).style(color.text()));
+        header = header.push(link(app, Focus::Details, "Подробнее", MUTED));
     }
+    header = header
+        .push(
+            container(space().width(8).height(8)).style(move |theme| container::Style {
+                background: Some(tone.get(theme).into()),
+                border: iced::border::rounded(4),
+                ..Default::default()
+            }),
+        )
+        .push(text(status).font(BOLD).size(14).style(tone.text()));
+    let body = column![header]
+        .spacing(if compact { 14 } else { 22 })
+        .width(Fill);
+    if let Some(offer) = &app.recovery
+        && matches!(app.busy, Busy::None | Busy::InspectBackup)
+    {
+        return body
+            .push(text(offer.to_string()).style(WARNING.text()))
+            .push(
+                text("Выберите, как восстановить штатную разметку. Текущие данные будут заменены.")
+                    .size(15),
+            )
+            .push(recovery(app))
+            .into();
+    }
+    let content = if app.busy != Busy::None {
+        working(app)
+    } else if app.details {
+        details(app, firmware.as_ref())
+    } else if app.backup_error() {
+        damaged(app)
+    } else {
+        preparation(app, firmware.as_ref(), compact)
+    };
+    body.push(
+        container(content)
+            .width(Fill)
+            .padding(if compact { 20 } else { 28 })
+            .style(panel),
+    )
+    .into()
+}
+
+fn intro(title: &str, description: impl Into<String>, tone: Tone) -> View<'_> {
+    column![
+        text(title).font(BOLD).size(25).style(tone.text()),
+        text(description.into()).size(15).style(MUTED.text()),
+    ]
+    .spacing(5)
+    .into()
+}
+
+fn working(app: &App) -> View<'_> {
+    if let Some(stage) = &app.write_stage
+        && app.busy != Busy::WaitingForAdb
+    {
+        let title = if app.busy == Busy::Jailbreak {
+            "Устанавливаю прошивку…"
+        } else {
+            "Восстанавливаю колонку…"
+        };
+        return intro(title, stage, BLUE);
+    }
+    let title = match app.busy {
+        Busy::InspectDevice => "Проверяю прошивку колонки…",
+        Busy::InspectBackup => "Проверяю копию…",
+        Busy::Backup => "Создаю копию для отката…",
+        Busy::WaitingForAdb => "Жду ответа по ADB…",
+        Busy::Jailbreak if app.approved => "Готовлю файлы для записи…",
+        Busy::Jailbreak if app.settings.no_backup => "Готовлю прошивку без копии…",
+        Busy::Jailbreak => match app.backup {
+            Some(BackupState::None | BackupState::Incomplete) => "Создаю копию для отката…",
+            _ => "Проверяю копию для отката…",
+        },
+        Busy::RestoreStock => "Проверяю штатную прошивку и разметку…",
+        Busy::Restore => "Проверяю копию и разметку колонки…",
+        Busy::None => unreachable!(),
+    };
+    text(title).font(BOLD).size(25).style(BLUE.text()).into()
+}
+
+fn preparation<'a>(app: &'a App, firmware: Option<&FirmwareInfo>, compact: bool) -> View<'a> {
+    let marker = app.session.as_ref().and_then(|s| s.device_jailbreak());
+    let current = marker == Some(JailbreakStatus::Current);
+    let mut sheet = column![].spacing(if compact { 15 } else { 21 });
     if app.needs_reconnect {
-        device = device.push(
-            text("Выберите следующее действие. Если потребуется подключение по USB, появится инструкция.")
+        sheet = sheet.push(text("Выберите действие, затем подключите ту же колонку."));
+    } else if let Some(info) = firmware.filter(|f| f.check_version().is_err()) {
+        if app.settings.no_backup {
+            sheet = sheet.push(
+                text(format!(
+                    "Для версии {REQUIRED_VERSION} снимите галочку «Пропустить копию»."
+                ))
+                .style(WARNING.text()),
+            );
+        } else {
+            sheet = sheet.push(firmware_update(&info.fw_version).size(20));
+        }
+    } else if let Some(status) = marker {
+        let label = match status {
+            JailbreakStatus::Current => Some("Джейлбрейк уже установлен".into()),
+            JailbreakStatus::Different(v) => Some(format!("Установлен джейлбрейк версии {v}")),
+            JailbreakStatus::Legacy => Some("Установлен джейлбрейк неизвестной версии".into()),
+            JailbreakStatus::Unknown if !app.restricted_loader() => {
+                Some("Не удалось проверить наличие джейлбрейка".into())
+            }
+            _ => None,
+        };
+        if let Some(label) = label {
+            sheet = sheet.push(text(label).font(BOLD).size(20));
+        }
+    }
+    let (backup, tone) = if app.restricted_loader() {
+        ("Создание и восстановление копий недоступны".into(), WARNING)
+    } else if app.settings.no_backup {
+        ("Копию не создам и не проверю".into(), WARNING)
+    } else if app.incompatible_layout {
+        ("Копия не подходит к разметке колонки".into(), WARNING)
+    } else if let Some(info) = app.verified_backup() {
+        (format!("Копия от {} проверена", info.date), INK)
+    } else {
+        match app.backup {
+            Some(BackupState::Complete { .. }) => {
+                ("Перед записью проверю копию для отката".into(), INK)
+            }
+            Some(BackupState::Incomplete) => ("Копирование прервалось. Начну заново".into(), INK),
+            _ => ("Перед записью создам копию для отката".into(), INK),
+        }
+    };
+    let mut info = row![
+        icons::shield(),
+        text(backup)
+            .font(BOLD)
+            .size(16)
+            .style(tone.text())
+            .width(Fill)
+    ]
+    .align_y(Center)
+    .spacing(12);
+    if app.backup_command(Focus::TakeBackup).is_some() {
+        info = info.push(link(app, Focus::TakeBackup, "Только создать копию", BLUE));
+    } else if app.backup_dir().is_some() {
+        info = info.push(link(app, Focus::Details, "Подробнее о копии", BLUE));
+    }
+    let mut prefs = column![
+        text("Настройки прошивки").font(BOLD).size(16),
+        text(settings_summary(&app.settings))
+            .style(MUTED.text())
+            .size(14)
+    ]
+    .spacing(4)
+    .width(Fill);
+    match app.data_mode() {
+        DataMode::OptionsRequired => {
+            prefs = prefs.push(
+                text("Для прошивки выберите «Стереть все данные» и «Пропустить копию».")
+                    .size(14)
+                    .style(WARNING.text()),
+            );
+        }
+        DataMode::Format => {
+            prefs = prefs.push(
+                text("Все данные и сети Wi-Fi будут удалены.")
+                    .size(14)
+                    .style(DANGER.text()),
+            );
+        }
+        DataMode::Preserve => {}
+    }
+    if app.profile_warning {
+        prefs = prefs.push(
+            text("Не удалось загрузить профиль. Проверьте настройки.")
                 .size(14)
-                .style(MUTED.text()),
+                .style(WARNING.text()),
         );
     }
-    if let Some(offer) = &app.recovery {
-        device = device.push(text(offer.to_string()).style(WARNING.text()))
-            .push(text("Оба варианта вернут штатную разметку и заменят текущую систему и данные на колонке.").size(14));
+    let options = row![
+        icons::controls(),
+        prefs,
+        link(app, Focus::Advanced, "Изменить", BLUE)
+    ]
+    .align_y(Center)
+    .spacing(12);
+    sheet = sheet.push(info).push(divider()).push(options);
+    if app.can_prepare_flash() {
+        let label = if current {
+            "Переустановить…"
+        } else {
+            "Подготовить прошивку…"
+        };
+        let tone = if app.settings.format_userdata {
+            DANGER
+        } else {
+            BLUE
+        };
+        sheet = sheet.push(
+            container(action(app, Focus::Flash, label, tone)).width(if current {
+                186
+            } else {
+                236
+            }),
+        );
     }
-    let actions = if app.recovery.is_some() {
-        recovery(app)
-    } else {
-        row![backups(app), settings(app)].spacing(16).into()
+    sheet.into()
+}
+
+fn damaged(app: &App) -> View<'_> {
+    let Some(BackupState::Invalid { reason, .. }) = &app.backup else {
+        unreachable!()
     };
-    column![device, actions].spacing(14).width(Fill).into()
+    let cause = reason
+        .strip_prefix("бэкап не прошёл проверку: ")
+        .unwrap_or(reason);
+    let mut actions =
+        row![container(action(app, Focus::Details, "Как сохранить копию", BLUE)).width(210),]
+            .spacing(12)
+            .align_y(Center);
+    if app.enabled(Focus::RetryBackup) {
+        actions = actions.push(link(app, Focus::RetryBackup, "Проверить ещё раз", BLUE));
+    }
+    column![
+        intro(
+            "Копия не прошла проверку",
+            "Файлы на компьютере остались без изменений.",
+            DANGER
+        ),
+        divider(),
+        text(cause).size(15).style(DANGER.text()),
+        text("Чтобы создать новую копию, сначала перенесите старую.")
+            .size(15)
+            .style(MUTED.text()),
+        actions,
+        link(app, Focus::Advanced, "Настройки прошивки", MUTED)
+    ]
+    .spacing(16)
+    .into()
+}
+
+fn details<'a>(app: &'a App, firmware: Option<&FirmwareInfo>) -> View<'a> {
+    let id = app.identity.as_ref().unwrap();
+    let mut info = column![
+        row![
+            text("Сведения о колонке").size(21).font(BOLD),
+            space::horizontal(),
+            link(app, Focus::Details, "К управлению", BLUE)
+        ]
+        .align_y(Center),
+    ]
+    .spacing(12);
+    if let Some(f) = firmware {
+        let slot = match id.model {
+            Model::Capsula => format!("{}  ·  активный слот {}", f.platform, f.active_slot),
+            Model::CapsulaMiniAmlogic => format!("Активный слот {}", f.active_slot),
+        };
+        info = info.push(text(slot).size(14).style(MUTED.text()));
+    }
+    match &app.backup {
+        Some(BackupState::Complete { dir }) => {
+            info = info
+                .push(divider())
+                .push(text("Копия для отката").font(BOLD).size(18));
+            if let Some(saved) = app.verified_backup() {
+                info = info
+                    .push(text(format!("{}  ·  {}", saved.date, humansize(saved.size))).size(15));
+            }
+            if let Some(f) = app.session.as_ref().and_then(|s| s.backup_firmware()) {
+                info = info.push(
+                    text(format!(
+                        "Прошивка {}  ·  слот {}",
+                        f.fw_version, f.active_slot
+                    ))
+                    .size(14),
+                );
+            }
+            info = info.push(text(dir.display().to_string()).size(14).style(MUTED.text()));
+            let mut actions = row![].spacing(6).align_y(Center);
+            if app.backup_command(Focus::Restore).is_some() {
+                actions = actions
+                    .push(container(action(app, Focus::Restore, "Восстановить…", BLUE)).width(168));
+            }
+            if app.enabled(Focus::RetryBackup) {
+                actions = actions.push(link(app, Focus::RetryBackup, "Проверить ещё раз", BLUE));
+            }
+            info = info.push(actions.push(space::horizontal()).push(link(
+                app,
+                Focus::DeleteBackup,
+                "Удалить копию…",
+                DANGER,
+            )));
+        }
+        Some(BackupState::Invalid { dir, .. }) => {
+            let hint = if app.restricted_loader() {
+                "Загрузчик не позволяет создать новую копию."
+            } else {
+                "После переноса нажмите «Проверить ещё раз»."
+            };
+            info = info
+                .push(divider())
+                .push(text("Как сохранить файлы").font(BOLD).size(18))
+                .push(text("Переместите эту папку со всеми файлами за пределы backup.").size(15))
+                .push(
+                    text(dir.display().to_string())
+                        .size(14)
+                        .font(iced::Font::MONOSPACE),
+                )
+                .push(text(hint).size(15))
+                .push(link(app, Focus::RetryBackup, "Проверить ещё раз", BLUE));
+        }
+        _ => {}
+    }
+    info.into()
 }
 
 fn recovery(app: &App) -> View<'_> {
     let details = match (&app.backup, &app.recovery_backup_version) {
+        _ if app.busy == Busy::InspectBackup => "Проверяю, подходит ли копия…".into(),
         (Some(BackupState::Complete { .. }), Some(version)) => {
-            format!(
-                "Версия прошивки в бэкапе — {version}. Вернутся оба слота и данные на момент захвата."
-            )
-        }
-        (Some(BackupState::Complete { .. }), None) if app.busy == Busy::InspectBackup => {
-            "Проверяем образы, разметку и контрольные суммы…".into()
+            format!("Верну прошивку {version} и данные из копии.")
         }
         (_, None) if app.incompatible_layout => {
-            "Бэкап не подходит к штатной разметке этой Мини.".into()
+            "Разметка в копии не подходит для этой Мини.".into()
         }
         (Some(BackupState::Complete { .. } | BackupState::Invalid { .. }), None) => {
-            "Бэкап не прошёл проверку для восстановления обоих слотов.".into()
+            "Копия не прошла проверку.".into()
         }
-        _ => "Полного бэкапа этой колонки нет.".into(),
+        _ => "Полной копии нет. Если она у вас есть, верните её в папку backup.".into(),
     };
     let choice = |title, description: String, focus, label, color| {
         container(
@@ -130,148 +394,24 @@ fn recovery(app: &App) -> View<'_> {
         .padding(20)
         .style(panel)
     };
+    let (focus, label) = if app.recovery_backup_version.is_some() {
+        (Focus::Restore, "Восстановить из копии…")
+    } else {
+        (Focus::RetryBackup, "Проверить ещё раз")
+    };
     row![
-        choice("Система и данные из бэкапа", details,
-            Focus::Restore, "Восстановить из бэкапа…", BLUE),
-        choice("Чистая система из OTA",
-            format!("Прошивка {} в обоих слотах. Данные на колонке будут удалены. Локальный бэкап сохранится.", jb_core::firmware::REQUIRED_VERSION),
-            Focus::RestoreStock, "Восстановить из OTA…", DANGER),
-    ].spacing(16).into()
-}
-
-fn backups(app: &App) -> View<'_> {
-    let restricted = app.restricted_loader();
-    let mut info = column![text("Бэкап и восстановление").font(BOLD).size(18)].spacing(8);
-    if restricted {
-        info = info.push(
-            text("Ограниченный загрузчик не позволяет снять бэкап или восстановить колонку.")
-                .style(WARNING.text()),
-        );
-    }
-    match &app.backup {
-        None => info = info.push(text("Проверяем каталог…").style(MUTED.text())),
-        Some(BackupState::None) if restricted => {}
-        Some(BackupState::None) => {
-            info = info.push(text("Бэкап пока не создан.").style(MUTED.text()));
-            if !app.settings.no_backup {
-                info = info.push(
-                    text("При прошивке он создастся автоматически.")
-                        .size(14)
-                        .style(MUTED.text()),
-                );
-            }
-            info = info.push(action(app, Focus::TakeBackup, "Снять бэкап", BLUE));
-        }
-        Some(BackupState::Incomplete) => {
-            info = info.push(text("Бэкап не завершён.").style(WARNING.text()));
-            if !restricted {
-                info = info
-                    .push(
-                        text("При следующей попытке создадим новый с нуля.")
-                            .size(14)
-                            .style(MUTED.text()),
-                    )
-                    .push(action(app, Focus::TakeBackup, "Снять бэкап заново", BLUE));
-            }
-        }
-        Some(BackupState::Invalid { dir, reason }) => {
-            info = info.push(text("Бэкап не прошёл проверку.").style(DANGER.text()));
-            if app.error.as_deref() != Some(reason.as_str()) {
-                info = info.push(text(reason).size(14));
-            }
-            info = info.push(text(dir.display().to_string()).size(14).style(MUTED.text()));
-            if !restricted {
-                info = info.push(
-                    text("Переместите папку в другое место, перезапустите программу и переподключите колонку.").size(14),
-                );
-            }
-        }
-        Some(BackupState::Complete { dir }) => {
-            if matches!(app.busy, Busy::InspectDevice | Busy::InspectBackup) {
-                info = info.push(text("Бэкап найден.").style(MUTED.text()));
-            } else if app.incompatible_layout {
-                info =
-                    info.push(text("Бэкап не подходит к разметке колонки.").style(WARNING.text()));
-            } else {
-                let version = match app.session.as_ref().and_then(|s| s.backup_firmware()) {
-                    Some(saved) => {
-                        format!("Версия {} · слот {}", saved.fw_version, saved.active_slot)
-                    }
-                    None => "Версия неизвестна".into(),
-                };
-                info = info.push(
-                    row![
-                        text("Полный бэкап").style(SUCCESS.text()),
-                        space::horizontal(),
-                        text(version).size(14).style(MUTED.text())
-                    ]
-                    .align_y(Center),
-                );
-            }
-            info = info.push(text(dir.display().to_string()).size(14).style(MUTED.text()));
-            if restricted {
-                info = info
-                    .push(
-                        text("Прошивка не изменит копию на компьютере.")
-                            .size(14)
-                            .style(MUTED.text()),
-                    )
-                    .push(action(
-                        app,
-                        Focus::DeleteBackup,
-                        "Удалить локальную копию",
-                        DANGER,
-                    ));
-            } else {
-                info = info.push(
-                    row![
-                        action(app, Focus::Restore, "Восстановить", BLUE),
-                        action(app, Focus::DeleteBackup, "Удалить", DANGER)
-                    ]
-                    .spacing(8),
-                );
-            }
-        }
-    }
-    container(info).width(Fill).padding(20).style(panel).into()
-}
-
-fn settings(app: &App) -> View<'_> {
-    let mut settings = column![
-        text("Настройки прошивки").font(BOLD).size(18),
-        option(
-            app,
-            Focus::SetFormat,
-            "Форматировать раздел данных",
-            app.settings.format_userdata
-        ),
-        option(
-            app,
-            Focus::SetNoBackup,
-            "Не делать бэкап",
-            app.settings.no_backup
+        choice("Резервная копия", details, focus, label, BLUE),
+        choice(
+            "Штатная прошивка",
+            format!(
+                "Установлю версию {} и удалю все данные с колонки.",
+                jb_core::firmware::REQUIRED_VERSION
+            ),
+            Focus::RestoreStock,
+            "Скачать и установить…",
+            DANGER
         ),
     ]
-    .spacing(10);
-    let (effect, tone) = match app.data_mode() {
-        DataMode::Preserve => ("Текущие данные на колонке сохранятся.", MUTED),
-        DataMode::OptionsRequired => (
-            "Для прошивки отметьте оба пункта. Все данные на колонке будут удалены.",
-            WARNING,
-        ),
-        DataMode::Format => ("Данные на колонке будут удалены.", DANGER),
-    };
-    settings = settings.push(text(effect).style(tone.text()).size(14));
-    settings = settings.push(
-        column![
-            action(app, Focus::Advanced, "Расширенные настройки", BLUE),
-            action(app, Focus::Flash, "Прошить", BLUE),
-        ]
-        .spacing(8),
-    );
-    container(settings)
-        .width(Fill)
-        .padding(20)
-        .style(panel)
-        .into()
+    .spacing(16)
+    .into()
 }

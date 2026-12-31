@@ -195,7 +195,7 @@ fn check(dir: &Path, file: &str, sha256: &str, size: u64) -> Result<(), StoreErr
     let path = dir.join(file);
     check_size(&path, size)?;
     if !file_sha256(&path)?.eq_ignore_ascii_case(sha256) {
-        return Err(StoreError::Checksum(format!("SHA256 не сошёлся: {file}")));
+        return Err(StoreError::Checksum(file.to_owned()));
     }
     Ok(())
 }

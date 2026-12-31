@@ -40,6 +40,10 @@ impl Update {
         self.source.active_slot
     }
 
+    pub fn source_version(&self) -> &str {
+        &self.source.fw_version
+    }
+
     pub(crate) fn installed(self) -> FirmwareInfo {
         FirmwareInfo {
             fw_version: REQUIRED_VERSION.into(),
@@ -59,9 +63,12 @@ impl Update {
     pub fn description(&self) -> String {
         let slot = self.slot();
         let parts = self.partitions().join(", ");
+        let device = match self.model {
+            Model::Capsula => self.source.platform.as_str(),
+            Model::CapsulaMiniAmlogic => self.model.label(),
+        };
         format!(
-            "{} · на колонке версия {}. Программа скачает прошивку {REQUIRED_VERSION} с vcfw.vkcdn.ru ({}) и обновит активный слот {slot} ({parts}).",
-            self.source.platform,
+            "{device} · версия {}. Скачаю прошивку {REQUIRED_VERSION} с vcfw.vkcdn.ru ({}) и обновлю активный слот {slot} ({parts}).",
             self.source.fw_version,
             humansize(self.package.size as u64),
         )
@@ -220,6 +227,8 @@ mod tests {
     #[test]
     fn exact_board_and_application_version() {
         let update = Update::new(Model::CapsulaMiniAmlogic, source("Capsula-mini-6")).unwrap();
+        assert!(update.description().starts_with("Капсула Мини ·"));
+        assert!(!update.description().contains("Capsula-mini-6"));
         assert_eq!(
             update.package.url(),
             concat!(

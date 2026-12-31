@@ -126,8 +126,40 @@ pub enum DataAction {
 #[derive(Debug, Clone)]
 pub struct WriteOutcome {
     pub kind: WriteKind,
+    /// The completed write and read-back, independent of the latest boot check.
     pub message: String,
     pub adb: Option<AdbStatus>,
+}
+
+impl WriteOutcome {
+    pub fn summary(&self) -> String {
+        if self.kind != WriteKind::Jailbreak {
+            return self.message.clone();
+        }
+        let boot = match self.adb {
+            Some(AdbStatus::Unavailable(_)) => "Запуск не подтверждён.",
+            Some(_) => "Запуск подтверждён.",
+            None => "Проверка запуска отключена.",
+        };
+        format!("{} {boot}", self.message)
+    }
+}
+
+/// Rollback point verified for this specific plan, independent of any earlier preview.
+#[derive(Clone, Debug)]
+pub struct PlanBackup {
+    pub created_utc: String,
+    /// Only layout recovery requires a recognisable stock version in the backup.
+    pub recovery_version: Option<String>,
+}
+
+impl PlanBackup {
+    fn new(entry: &BackupEntry, version: Option<&str>) -> Self {
+        Self {
+            created_utc: entry.manifest.created_utc.clone(),
+            recovery_version: version.map(str::to_owned),
+        }
+    }
 }
 
 /// The write about to happen, as the confirmation prompt sees it.
@@ -140,8 +172,7 @@ pub struct WritePlan {
     /// cover the partition and fit it.
     pub size: u64,
     pub data: DataAction,
-    /// --no-backup run.
-    pub no_backup: bool,
+    pub backup: Option<PlanBackup>,
     pub kind: WriteKind,
     /// Optional stock firmware installation covered by the same consent.
     pub update: Option<Update>,
@@ -158,7 +189,7 @@ impl WritePlan {
             DataAction::Format => "очистить",
             DataAction::Restore => "из бэкапа",
         };
-        let backup = if self.no_backup {
+        let backup = if self.backup.is_none() {
             "пропущен"
         } else {
             "проверен"
@@ -310,6 +341,42 @@ pub fn jailbreak(
     confirm: Confirm,
     progress: ProgressFn,
 ) -> Result<(Option<Update>, WriteOutcome)> {
+    let (update, outcome, _) = flash(platform, params, check_firmware, confirm, progress)?;
+    Ok((update, outcome))
+}
+
+/// Keep only the identity of this installation and whether Wi-Fi was requested.
+/// A retry must not use a new marker or retain the user's network credentials.
+pub(crate) struct AdbCheck {
+    marker: String,
+    wifi_requested: bool,
+}
+
+impl AdbCheck {
+    pub(crate) fn run(&self, platform: &dyn Platform, progress: ProgressFn) -> AdbStatus {
+        progress(Progress::WaitingForAdb);
+        log::info!("Жду подключения по ADB через USB, затем проверю IP-адрес Wi-Fi…");
+        let status = match platform.check_adb(ADB_STABLE, &self.marker) {
+            Ok(Some(ip)) => AdbStatus::Connected(ip),
+            Ok(None) => AdbStatus::NoIp {
+                wifi_requested: self.wifi_requested,
+            },
+            Err(error) => {
+                AdbStatus::Unavailable(format!("Не удалось проверить ADB по USB. {error}"))
+            }
+        };
+        progress(Progress::AdbChecked(status.clone()));
+        status
+    }
+}
+
+pub(crate) fn flash(
+    platform: &mut dyn Platform,
+    params: &Params,
+    check_firmware: CheckFirmware,
+    confirm: Confirm,
+    progress: ProgressFn,
+) -> Result<(Option<Update>, WriteOutcome, Option<AdbCheck>)> {
     anyhow::ensure!(
         !platform.restricted_loader() || params.allows_restricted_flash(),
         "Загрузчик не позволяет снять бэкап или прочитать текущие данные. \
@@ -328,29 +395,29 @@ pub fn jailbreak(
     let size = platform.data_size(backup.as_ref(), progress)?;
     let fresh = params.format_userdata;
     let mut mode = String::from(if fresh {
-        "Раздел данных будет отформатирован. Все текущие данные будут удалены."
+        "Все данные и сети Wi-Fi на колонке будут удалены."
     } else {
-        "Джейлбрейк будет применён к текущим данным колонки."
+        "Применю джейлбрейк к текущим данным колонки."
     });
     if params.no_backup {
         mode.push_str("\nБез проверки и создания бэкапа.");
     }
     if platform.restricted_loader() {
-        mode.push_str("\nЗагрузчик не позволит проверить запись данных чтением.");
+        mode.push_str("\nЗагрузчик не позволяет проверить запись чтением.");
     }
     if params.adbd {
-        mode.push_str("\nADB по USB и Wi-Fi будет доступен без пароля.");
+        mode.push_str("\nADB по USB и Wi-Fi без пароля.");
     } else {
         mode.push_str("\nБез установки ADB.");
     }
     if params.disable_voice_agent {
-        mode.push_str("\nАвтозапуск штатного voice-agent будет отключён.");
+        mode.push_str("\nГолосовой помощник не будет запускаться автоматически.");
     }
     if params.wifi.is_some() {
         mode.push_str(if fresh {
-            "\nВ чистом разделе будет только выбранная сеть Wi-Fi."
+            "\nОстанется только выбранная сеть Wi-Fi."
         } else {
-            "\nНастройки выбранной сети Wi-Fi обновятся. Остальные сети на колонке сохранятся."
+            "\nОбновлю выбранную сеть Wi-Fi. Остальные сети сохранятся."
         });
     }
     let plan = WritePlan {
@@ -361,7 +428,7 @@ pub fn jailbreak(
         } else {
             DataAction::ApplyToCurrent
         },
-        no_backup: params.no_backup,
+        backup: backup.as_ref().map(|entry| PlanBackup::new(entry, None)),
         kind: WriteKind::Jailbreak,
         update,
         mode,
@@ -425,35 +492,19 @@ pub fn jailbreak(
     platform.write_data_image(&image, progress)?;
     drop(image);
     platform.finish(progress)?;
-    let adb = if params.adbd {
-        progress(Progress::WaitingForAdb);
-        log::info!("Ждём появления колонки по ADB через USB, затем проверим IP-адрес Wi-Fi…");
-        let status = match platform.check_adb(ADB_STABLE, &marker) {
-            Ok(Some(ip)) => AdbStatus::Connected(ip),
-            Ok(None) => AdbStatus::NoIp {
-                wifi_requested: params.wifi.is_some(),
-            },
-            Err(error) => {
-                AdbStatus::Unavailable(format!("Не удалось проверить ADB по USB. {error}"))
-            }
-        };
-        progress(Progress::AdbChecked(status.clone()));
-        Some(status)
-    } else {
-        None
-    };
-    let message = match &adb {
-        Some(AdbStatus::Unavailable(_)) => "Запись завершена. Проверить запуск не удалось.",
-        Some(_) => "Запись завершена. Запуск подтверждён.",
-        None => "Запись завершена. Проверка запуска отключена.",
-    };
+    let check = params.adbd.then_some(AdbCheck {
+        marker,
+        wifi_requested: params.wifi.is_some(),
+    });
+    let adb = check.as_ref().map(|check| check.run(platform, progress));
     Ok((
         plan.update,
         WriteOutcome {
             kind: plan.kind,
-            message: message.into(),
+            message: "Прошивка записана.".into(),
             adb,
         },
+        check,
     ))
 }
 
@@ -489,11 +540,11 @@ pub fn restore(
         partition: "все разделы",
         size: total,
         data: DataAction::Restore,
-        no_backup: false,
+        backup: Some(PlanBackup::new(&set.entry, None)),
         kind: WriteKind::RestoreBackup,
         update: None,
         mode: format!(
-            "Бэкап от {date}. Текущие данные и настройки будут заменены содержимым бэкапа.\n{}",
+            "Бэкап от {date}. Текущие данные и настройки будут заменены данными из этой копии.\n{}",
             set.note
         ),
     };
@@ -529,17 +580,17 @@ pub fn recover_layout(
         RecoverySource::Ota => (
             WriteKind::RestoreStock,
             format!(
-                "{offer} Программа скачает штатную прошивку Capsula-mini-6 {REQUIRED_VERSION} с vcfw.vkcdn.ru, \
-             восстановит разметку и оба слота A/B, создаст чистый data и вернёт штатную загрузку U-Boot. \
-             Текущая система и все пользовательские данные будут удалены. Локальные бэкапы сохранятся."
+                "{offer}\nСкачаю штатную прошивку {REQUIRED_VERSION} с vcfw.vkcdn.ru. \
+                 Верну штатную разметку, оба слота и загрузку U-Boot.\n\
+                 Все данные на колонке будут удалены. Копии на компьютере сохранятся."
             ),
         ),
         RecoverySource::Backup { entry, version } => (
             WriteKind::RecoverBackup,
             format!(
-                "{offer} Бэкап колонки {} от {}. Версия прошивки на момент захвата — {version}. \
-                 Программа восстановит штатную разметку, оба слота и загрузку U-Boot. \
-                 Текущая система и данные будут заменены содержимым бэкапа. Изменения после его создания будут потеряны.",
+                "{offer}\nБэкап колонки {} от {} · прошивка {version}.\n\
+                 Верну штатную разметку, оба слота, загрузку U-Boot и данные из копии. \
+                 Более поздние изменения будут потеряны.",
                 entry.manifest.serial, entry.manifest.created_utc
             ),
         ),
@@ -552,7 +603,12 @@ pub fn recover_layout(
             RecoverySource::Ota => DataAction::Format,
             RecoverySource::Backup { .. } => DataAction::Restore,
         },
-        no_backup: matches!(source, RecoverySource::Ota),
+        backup: match source {
+            RecoverySource::Ota => None,
+            RecoverySource::Backup { entry, version } => {
+                Some(PlanBackup::new(entry, Some(version)))
+            }
+        },
         update: None,
         mode,
     })?;

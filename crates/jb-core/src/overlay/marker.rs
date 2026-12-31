@@ -92,7 +92,7 @@ impl fmt::Display for JailbreakStatus {
         match self {
             Self::NotFound => f.write_str("Джейлбрейк не найден."),
             Self::Legacy => f.write_str(
-                "Джейлбрейк установлен, версия неизвестна. Рекомендуем повторить установку.",
+                "Джейлбрейк установлен, версия неизвестна. Рекомендую повторить установку.",
             ),
             Self::Current => write!(
                 f,
@@ -100,7 +100,7 @@ impl fmt::Display for JailbreakStatus {
             ),
             Self::Different(version) => write!(
                 f,
-                "Установлен джейлбрейк v{version}. Рекомендуем повторить установку с помощью Capsula JB v{VERSION}."
+                "Установлен джейлбрейк v{version}. Рекомендую повторить установку с помощью Capsula JB v{VERSION}."
             ),
             Self::Unknown => f.write_str("Не удалось проверить наличие джейлбрейка."),
         }

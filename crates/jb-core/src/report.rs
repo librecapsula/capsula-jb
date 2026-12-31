@@ -12,18 +12,21 @@ use std::collections::VecDeque;
 
 #[derive(Default)]
 pub struct Report {
+    serial_prefix: Option<String>,
     stage: Option<&'static str>,
     writing: bool,
     planned_write: bool,
     transfer: Option<(String, u64, u64)>,
     lines: VecDeque<String>,
     last_backup: Option<&'static str>,
+    adb: Option<&'static str>,
 }
 
 impl Report {
     pub fn begin(&mut self, command: &Command) {
         self.stage = Some(match command {
             Command::Jailbreak(_) => "Прошивка",
+            Command::CheckAdb => "Повторная проверка ADB",
             Command::InspectDevice => "Проверка колонки",
             Command::InspectBackup => "Проверка бэкапа",
             Command::Backup => "Снятие бэкапа",
@@ -48,10 +51,21 @@ impl Report {
                 self.last_backup = None;
                 "Подключение".into()
             }
-            Event::DeviceConnected { identity } => format!(
-                "Подключено, ограниченный загрузчик={}",
-                identity.restricted_loader
-            ),
+            Event::DeviceConnected { identity } => {
+                // Keep only the public prefix, even after the connection event
+                // rolls out of the last 100 lines.
+                let serial = &identity.serial;
+                self.serial_prefix = (serial.len() > 6
+                    && serial
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')))
+                .then(|| serial[..6].to_owned());
+                if identity.restricted_loader {
+                    "Подключено с ограниченным загрузчиком".into()
+                } else {
+                    "Колонка подключена".into()
+                }
+            }
             Event::AttentionRequested { .. } => "Обнаружен ограниченный загрузчик".into(),
             Event::ConnectFailed { .. } => "Ошибка подключения".into(),
             Event::BackupState(state) => {
@@ -97,17 +111,16 @@ impl Report {
             Event::Progress(Progress::WaitingForDevice { .. }) => {
                 format!("{stage} — переподключение")
             }
+            Event::Progress(Progress::AdbChecked(status)) => {
+                self.adb = Some(adb_result(status));
+                return;
+            }
             Event::Finished(Ok(Some(outcome))) => format!(
                 "Выполнено — {}, ADB={}",
                 outcome.kind.label(),
-                match outcome.adb {
-                    Some(AdbStatus::Connected(_)) => "есть IP",
-                    Some(AdbStatus::NoIp { .. }) => "нет IP",
-                    Some(AdbStatus::Unavailable(_)) => "недоступен",
-                    None => "пропущен",
-                }
+                outcome.adb.as_ref().map_or("пропущен", adb_result)
             ),
-            Event::Finished(Ok(None)) => format!("{stage} — готово"),
+            Event::Finished(Ok(None)) => format!("{stage} — {}", self.adb.unwrap_or("готово")),
             Event::Finished(Err(error)) => {
                 let reason = if error.is::<DeviceDisconnected>() {
                     "потеря USB"
@@ -155,6 +168,7 @@ impl Report {
             line.push_str(&format!(", {done}/{total} байт"));
         }
         if matches!(event, Event::Finished(_)) {
+            self.adb = None;
             self.transfer = None;
             self.stage = None;
             self.writing = false;
@@ -168,18 +182,65 @@ impl Report {
 
     pub fn text(&self, model: Model, client: &'static str) -> String {
         let mut text = format!(
-            "Capsula JB {} · {client} · {} · {} · {} · {} · UTC",
+            "Capsula JB {} · {client} · {} · {} · {} · UTC\n{}",
             env!("CARGO_PKG_VERSION"),
             std::env::consts::OS,
             std::env::consts::ARCH,
-            model.name(),
-            crate::format::utc_now_iso()
+            crate::format::utc_now_iso(),
+            model.name()
         );
+        if let Some(prefix) = &self.serial_prefix {
+            text.push_str(&format!(" · S/N {prefix}…"));
+        }
         for line in &self.lines {
             text.push('\n');
             text.push_str(line);
         }
         text
+    }
+}
+
+#[test]
+fn report_keeps_only_a_safe_prefix_of_the_last_connected_speaker() {
+    use crate::session::Identity;
+    let mut report = Report::default();
+    let model = Model::Capsula;
+    for (serial, expected) in [
+        ("01139EB3613ABD80", Some("01139E")),
+        ("e5fe5a07c23ce39a", Some("e5fe5a")),
+        ("ABC123", None),
+        ("12345", None),
+        ("", None),
+        ("01234я567", None),
+        ("ABC123\nsecret", None),
+    ] {
+        report.record(&Event::DeviceConnected {
+            identity: Identity {
+                serial: serial.into(),
+                model,
+                firstgen: false,
+                restricted_loader: true,
+            },
+        });
+        for _ in 0..101 {
+            report.record(&Event::Progress(Progress::Verified {
+                name: "boot_a".into(),
+            }));
+        }
+        let text = report.text(model, "CLI");
+        let device = text.lines().nth(1).unwrap();
+        match expected {
+            Some(prefix) => assert_eq!(device, format!("capsula · S/N {prefix}…")),
+            None => assert_eq!(device, "capsula"),
+        }
+    }
+}
+
+fn adb_result(status: &AdbStatus) -> &'static str {
+    match status {
+        AdbStatus::Connected(_) => "есть IP",
+        AdbStatus::NoIp { .. } => "нет IP",
+        AdbStatus::Unavailable(_) => "недоступен",
     }
 }
 

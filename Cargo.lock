@@ -1848,6 +1848,7 @@ dependencies = [
  "log",
  "serde",
  "tempfile",
+ "tiny-skia",
  "toml",
 ]
 
