@@ -1798,6 +1798,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "ubifs",
+ "win-drv",
 ]
 
 [[package]]
@@ -4467,6 +4468,8 @@ name = "win-drv"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "log",
+ "tempfile",
  "windows-sys 0.59.0",
 ]
 

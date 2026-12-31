@@ -788,6 +788,12 @@ fn wait_for_backend(
     events: &Sender<Event>,
     waiting: &AtomicBool,
 ) -> Result<Identity> {
+    if !waiting.load(Ordering::SeqCst) {
+        bail!(UserCancelled);
+    }
+    // Let the platform stage drivers before asking for a connection.
+    // Setup time does not consume the user's --wait budget.
+    backend.prepare_connection()?;
     let mut start = Instant::now();
     let mut hint_shown = false;
     loop {

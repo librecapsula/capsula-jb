@@ -70,6 +70,25 @@ fn stopped(session: &Session) {
 }
 
 #[test]
+fn failed_preparation_precedes_discovery_and_any_queued_operation() {
+    for absent in [true, false] {
+        let device = Device {
+            absent,
+            prepare_error: Some(anyhow!("driver setup failed")),
+            ..Device::default()
+        };
+        let trace = device.trace.clone();
+        let session = Session::spawn(Box::new(device), None);
+        session.command(Command::Backup);
+        let Event::Finished(Err(error)) = raw_event(&session) else {
+            panic!("must not announce discovery or connect before setup succeeds");
+        };
+        assert_eq!(error.to_string(), "driver setup failed");
+        assert!(trace.take().is_empty());
+    }
+}
+
+#[test]
 fn cancel_stops_an_indefinite_wait() {
     let device = Device {
         absent: true,

@@ -423,9 +423,9 @@
   Проверить потолок на новом железе:
   `cargo run -p jb-rockchip --example readsize --release`.
 - Файлы в `resources/drivers/winusb/` (INF+CAT+CER) — подписанные
-  артефакты Zadig/libwdi: каталог подписывает ровно этот INF, поэтому
-  их нельзя переименовывать и править (включая DriverVer). Новый PID =
-  новый пакет против живого устройства — процедура в
+  пакеты Rockchip и Amlogic. Каталог подписывает ровно этот INF, поэтому
+  их нельзя переименовывать и править (включая DriverVer). Для нового
+  PID нужен отдельный пакет. Процедура описана в
   `resources/drivers/winusb/README.md`.
 
 ## Amlogic (Capsula Mini поздних ревизий, A113X)
@@ -597,14 +597,15 @@ Protocol Specification» (AML-A113X-USB-1.0), pyamlboot и дизасму
   identify-keepalive, `readtest <n> <size>` — мерить пропускную
   способность сессии, `dlmem <size>` — media-флоу до DRAM со
   сверкой).
-- Windows: WinUSB-пакета под `1b8e:c003` нет (новый PID = генерация
-  пакета против живого устройства, процедура в
-  `resources/drivers/winusb/README.md`) — привязка вручную через Zadig,
-  win-drv об amlogic-устройствах не ведает.
+- Windows: пакет WinUSB для `1b8e:c003` готовится до ожидания Мини.
+  Не добавляйте проверку драйвера между открытием и identify.
 
 ## win-drv (Windows-драйверы)
 
-Крейт `crates/win-drv` держит плату на WinUSB без ручного Zadig: пакеты
+Перед первым опросом шины `Backend::prepare_connection` запускает
+`win_drv::Session` для выбранной модели. `SetupCopyOEMInfW` заранее
+помещает в Driver Store оба пакета Rockchip или один пакет Amlogic.
+Работа с локальным каталогом пропускает этот шаг. Пакеты
 зашиты в бинарник, сертификаты ставятся в **машинные**
 Root/TrustedPublisher (`CertOpenStore(CERT_SYSTEM_STORE_LOCAL_MACHINE)`;
 `CertOpenSystemStore` здесь ошибка — он пишет в хранилища текущего
@@ -614,11 +615,11 @@ Zadig), сессия следит за шиной и перевязывает у
 вендорским Rockusb. Повышение — манифестом requireAdministrator,
 вшитым ресурсом через `embed-resource` в jb-cli (путь через
 `/MANIFESTUAC` в rustflags не работает — link.exe не принимает его в
-этой форме). Живой тест: удалить libwdi-пакеты (`pnputil
-/delete-driver oemNN.inf /uninstall /force`) и сертификаты (`certutil
--delstore Root/TrustedPublisher <thumbprint>`), запустить
-`capsula-jb backup` из непривилегированного контекста — сценарий должен
-сам дойти до чтения GPT и полного дампа.
+этой форме). Проверка в чистой Windows без Test Mode —
+`cargo test -p win-drv stage_signed_packages_without_hardware -- --ignored`
+из повышенной консоли на одноразовой ВМ. Тест меняет системные хранилища.
+Для проверки на устройстве выберите модель, дождитесь подсказки
+и подключите колонку. Проверьте запуск WinUSB на каждом этапе.
 
 ## Бэкапы: раскладка v2 и каталог
 

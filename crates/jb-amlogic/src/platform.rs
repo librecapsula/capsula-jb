@@ -12,8 +12,7 @@
 //! sacrificial `echo` (prime). The BootROM and the u-boot burning
 //! gadget are indistinguishable on the bus (same VID:PID) — the stage
 //! is told by identify, and only TPL (the u-boot gadget) carries the
-//! storage commands. There is no signed WinUSB package for 1b8e:c003:
-//! on Windows the board is moved to WinUSB once, manually (Zadig).
+//! storage commands. Stage WinUSB before waiting for this short window.
 
 mod recovery;
 
@@ -299,6 +298,7 @@ fn manual_reconnect(progress: ProgressFn) -> Result<AmlogicSession<NusbTransport
 /// must match the initial environment.
 pub struct Amlogic {
     config: &'static Config,
+    drivers: Option<win_drv::Session>,
     session: Option<AmlogicSession<NusbTransport>>,
     /// The environment bytes read at connect — the identity source and
     /// the input of `capture::start_capture`.
@@ -314,6 +314,7 @@ impl Amlogic {
     pub fn new() -> Self {
         Amlogic {
             config: Config::embedded(),
+            drivers: None,
             session: None,
             env_raw: None,
             last_live: None,
@@ -343,6 +344,11 @@ impl Backend for Amlogic {
 
     fn name(&self) -> &'static str {
         "amlogic"
+    }
+
+    fn prepare_connection(&mut self) -> Result<()> {
+        self.drivers = Some(win_drv::Session::start(win_drv::Target::Amlogic)?);
+        Ok(())
     }
 
     fn present(&self) -> Result<bool> {
@@ -1164,6 +1170,7 @@ fn bring_up_inner(
 ) -> Result<AmlogicSession<NusbTransport>> {
     let start = Instant::now();
     let mut open_failures = 0u32;
+    let mut driver_wait = None;
     let mut seen = false;
     loop {
         if let Some(wait) = &wait {
@@ -1178,6 +1185,7 @@ fn bring_up_inner(
                 return Ok(session);
             }
             Err(amlogic::Error::DeviceNotFound) => {
+                driver_wait = None;
                 if seen {
                     log::info!("usb: 1b8e:c003 пропал (+{}мс)", start.elapsed().as_millis());
                     seen = false;
@@ -1187,6 +1195,17 @@ fn bring_up_inner(
             }
             Err(e @ amlogic::Error::MultipleDevices) => {
                 bail!("{e}: подключите ровно одну колонку");
+            }
+            // Don't slow down a healthy open/identify with another bus
+            // scan. Only charge the retry budget after PnP has settled.
+            Err(_) if win_drv::PACKAGE_C003.binding_pending() => {
+                let since = driver_wait.get_or_insert_with(|| {
+                    log::info!("Жду запуска WinUSB для 1b8e:c003");
+                    Instant::now()
+                });
+                if since.elapsed() >= Duration::from_secs(30) {
+                    bail!("Windows не запустила WinUSB для 1b8e:c003. См. DRIVER-SETUP.txt");
+                }
             }
             Err(e) => {
                 if !seen {
@@ -1199,10 +1218,9 @@ fn bring_up_inner(
                 open_failures += 1;
                 if open_failures >= MAX_OPEN_FAILURES {
                     bail!(
-                        "устройство Amlogic на шине есть, но не открывается: {e}.\n  \
-                         на Windows переведите 1b8e:c003 на WinUSB вручную (Zadig, \
-                         см. DRIVER-SETUP.txt); macOS/Linux — проверьте права \
-                         (udev-правило из архива)"
+                        "Устройство Amlogic на шине есть, но не открывается: {e}.\n  \
+                         В Windows проверьте журнал WinUSB (см. DRIVER-SETUP.txt). \
+                         В macOS/Linux проверьте права доступа к USB."
                     );
                 }
                 log::warn!(

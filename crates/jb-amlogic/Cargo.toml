@@ -10,6 +10,7 @@ repository.workspace = true
 jb-core = { workspace = true }
 jb-adb = { workspace = true }
 amlogic = { workspace = true }
+win-drv = { workspace = true }
 anyhow = { workspace = true }
 thiserror = { workspace = true }
 log = { workspace = true }

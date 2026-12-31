@@ -9,7 +9,7 @@
 //! nusb rides the OS USB stack directly on Linux/macOS and the built-in
 //! WinUSB driver on Windows, so no libusb and no kernel patches are
 //! needed; on Windows the device only needs a WinUSB-class driver
-//! assignment (the vendor update tool's driver or Zadig).
+//! assignment (prepared by capsula-jb before discovery).
 
 use crate::error::{Error, Result};
 use nusb::MaybeFuture;

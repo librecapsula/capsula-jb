@@ -440,7 +440,12 @@ impl App {
         self.backup = None;
         self.screen = Screen::Waiting;
         self.focus = Focus::BackToModels;
-        self.hints = vec![crate::hint_text(self.selected_model)];
+        // Show the actual connection steps once the worker has staged WinUSB.
+        self.hints = if cfg!(windows) {
+            vec!["Подготавливаю драйверы WinUSB. Дождитесь инструкции по подключению.".into()]
+        } else {
+            vec![crate::hint_text(self.selected_model)]
+        };
     }
 
     fn answer(&mut self, decision: Decision) {

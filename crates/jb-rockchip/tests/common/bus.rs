@@ -93,6 +93,7 @@ pub struct FakeBus {
     pub polls: VecDeque<Option<DeviceMode>>,
     pub serials: VecDeque<String>,
     pub loader_scenarios: VecDeque<Vec<Step>>,
+    pub opened: Vec<DeviceMode>,
     pub maskrom_scenario: Vec<Step>,
     /// wait_mode results in call order (empty = always Ok).
     pub wait_mode_results: VecDeque<bool>,
@@ -105,6 +106,7 @@ impl FakeBus {
             polls: polls.into(),
             serials: VecDeque::from([serial.to_string()]),
             loader_scenarios: VecDeque::new(),
+            opened: Vec::new(),
             maskrom_scenario: Vec::new(),
             wait_mode_results: VecDeque::new(),
             serial_reads: 0,
@@ -136,7 +138,8 @@ impl super::Bus for FakeBus {
         self.serials.pop_front()
     }
 
-    fn open_loader(&mut self) -> rockusb::Result<LoaderSession<MockTransport>> {
+    fn open_loader(&mut self, mode: DeviceMode) -> rockusb::Result<LoaderSession<MockTransport>> {
+        self.opened.push(mode);
         let steps = self
             .loader_scenarios
             .pop_front()
@@ -145,6 +148,7 @@ impl super::Bus for FakeBus {
     }
 
     fn open_maskrom(&mut self) -> rockusb::Result<MockTransport> {
+        self.opened.push(DeviceMode::MaskRom);
         Ok(MockTransport::new(std::mem::take(
             &mut self.maskrom_scenario,
         )))

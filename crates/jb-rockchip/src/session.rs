@@ -83,9 +83,9 @@ pub trait Bus {
     fn poll(&mut self) -> rockusb::Result<Option<rockusb::DeviceMode>>;
     /// iSerialNumber of the loader persona (330d), if it is on the bus.
     fn loader_serial(&mut self) -> Option<String>;
-    /// Open a rockusb session: the loader persona, or a leftover usbplug
-    /// (both speak the same protocol).
-    fn open_loader(&mut self) -> rockusb::Result<LoaderSession<Self::T>>;
+    /// Open the exact loader persona just observed on the bus.
+    fn open_loader(&mut self, mode: rockusb::DeviceMode)
+    -> rockusb::Result<LoaderSession<Self::T>>;
     /// Open the raw MaskROM transport (330e without USB-MSC).
     fn open_maskrom(&mut self) -> rockusb::Result<Self::T>;
     /// Wait for any download persona with debounce; prints the hint.
@@ -109,6 +109,20 @@ fn normalize_serial(raw: Option<String>) -> String {
 /// The real bus: thin wrappers over the rockusb global helpers.
 pub struct UsbBus;
 
+/// Wait in the current mode. Retrying the whole bring-up after a rebind
+/// would lose the serial obtained from 330d and wait for another reset.
+fn open_mode(mode: rockusb::DeviceMode) -> rockusb::Result<NusbTransport> {
+    let package = match mode {
+        rockusb::DeviceMode::Loader => &win_drv::PACKAGE_330D,
+        rockusb::DeviceMode::MaskRom | rockusb::DeviceMode::UsbPlug => &win_drv::PACKAGE_330E,
+        _ => return Err(UsbError::WrongMode(mode.label())),
+    };
+    package
+        .wait_for_driver(Duration::from_secs(30))
+        .map_err(|e| UsbError::Usb(e.to_string()))?;
+    NusbTransport::open(&mode)
+}
+
 impl Bus for UsbBus {
     type T = NusbTransport;
 
@@ -120,15 +134,17 @@ impl Bus for UsbBus {
         rockusb::device_serial(&rockusb::DeviceMode::Loader)
     }
 
-    fn open_loader(&mut self) -> rockusb::Result<LoaderSession<NusbTransport>> {
-        let t = NusbTransport::open(&rockusb::DeviceMode::Loader)
-            .or_else(|_| NusbTransport::open(&rockusb::DeviceMode::UsbPlug))?;
+    fn open_loader(
+        &mut self,
+        mode: rockusb::DeviceMode,
+    ) -> rockusb::Result<LoaderSession<NusbTransport>> {
+        let t = open_mode(mode)?;
         let (ep_in, ep_out) = (t.ep_in, t.ep_out);
         Ok(LoaderSession::new(t, ep_in, ep_out))
     }
 
     fn open_maskrom(&mut self) -> rockusb::Result<NusbTransport> {
-        NusbTransport::open(&rockusb::DeviceMode::MaskRom)
+        open_mode(rockusb::DeviceMode::MaskRom)
     }
 
     fn wait_download_mode(
@@ -354,7 +370,7 @@ pub fn reattach<B: Bus>(
             // our own leftover usbplug from the interrupted attempt —
             // the identity is known, open it
             rockusb::DeviceMode::UsbPlug => {
-                let mut s = bus.open_loader()?;
+                let mut s = bus.open_loader(rockusb::DeviceMode::UsbPlug)?;
                 verify_usbplug_signatures(&mut s, config, progress)?;
                 return Ok(s);
             }
@@ -380,7 +396,7 @@ fn load_usbplug<B: Bus>(
     progress(Progress::Step(
         "штатный загрузчик: перезапускаю колонку в MaskROM".into(),
     ));
-    let mut s = bus.open_loader()?;
+    let mut s = bus.open_loader(rockusb::DeviceMode::Loader)?;
     if let Err(e) = s.ready() {
         return Err(UsbError::WrongMode(format!(
             "штатный загрузчик не отвечает ({e}): передёрните \
@@ -449,7 +465,7 @@ fn download_usbplug<B: Bus>(
         progress(Progress::Step("служебный загрузчик не запустился".into()));
         return Err(BringUpError::LoaderRejected);
     }
-    let mut s = bus.open_loader()?;
+    let mut s = bus.open_loader(rockusb::DeviceMode::UsbPlug)?;
     verify_usbplug_signatures(&mut s, config, progress)?;
     Ok(s)
 }
@@ -464,7 +480,7 @@ fn attach_stock_loader<B: Bus>(
     progress(Progress::Step(format!(
         "{why}: работаю через штатный загрузчик колонки"
     )));
-    let mut s = bus.open_loader()?;
+    let mut s = bus.open_loader(rockusb::DeviceMode::Loader)?;
     if let Err(e) = s.ready() {
         return Err(UsbError::WrongMode(format!(
             "штатный загрузчик не отвечает ({e}): передёрните питание \

@@ -76,14 +76,7 @@ fn troubleshooting(model: Model) -> View<'static> {
         }
     };
     let os = if cfg!(windows) {
-        match model {
-            Model::Capsula => {
-                "Если Windows не установила драйвер, откройте DRIVER-SETUP.txt из архива."
-            }
-            Model::CapsulaMiniAmlogic => {
-                "Установите WinUSB для 1b8e:c003 через Zadig. Инструкция — в DRIVER-SETUP.txt."
-            }
-        }
+        "Программа устанавливает WinUSB автоматически. Если возникла ошибка, откройте DRIVER-SETUP.txt из архива."
     } else if cfg!(target_os = "linux") {
         "Проверьте правила udev из архива. Если обновили их, переподключите колонку."
     } else {

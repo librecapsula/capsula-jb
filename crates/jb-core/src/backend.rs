@@ -63,6 +63,12 @@ pub trait Backend: Platform + Send {
         (self.backup_format().verify)(entry)
     }
 
+    /// Prepare the selected platform once, before the first bus poll.
+    /// Offline catalog operations never enter this hook.
+    fn prepare_connection(&mut self) -> Result<()> {
+        Ok(())
+    }
+
     /// Is a device of this platform on the bus right now. The session
     /// worker waits for the selected model; the bus enumeration is
     /// the platform's business.

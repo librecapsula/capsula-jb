@@ -61,6 +61,7 @@ type AdbReply = Result<Option<std::net::Ipv4Addr>, &'static str>;
 #[derive(Default)]
 struct Device {
     trace: Trace,
+    prepare_error: Option<anyhow::Error>,
     absent: bool,
     fail_update: bool,
     fail_write: bool,
@@ -90,6 +91,13 @@ const SERIAL: &str = "TESTSERIAL";
 impl Backend for Device {
     fn name(&self) -> &'static str {
         "test"
+    }
+
+    fn prepare_connection(&mut self) -> Result<()> {
+        match self.prepare_error.take() {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     fn present(&self) -> Result<bool> {

@@ -36,6 +36,10 @@ fn regular_column_goes_through_maskrom_to_usbplug() {
     assert!(!up.firstgen);
     assert_eq!(up.serial, REGULAR_SERIAL);
     assert_eq!(bus.serial_reads, 1);
+    assert_eq!(
+        bus.opened,
+        [DeviceMode::Loader, DeviceMode::MaskRom, DeviceMode::UsbPlug]
+    );
     assert!(bus.loader_scenarios.is_empty());
     assert!(bus.maskrom_scenario.is_empty());
 }

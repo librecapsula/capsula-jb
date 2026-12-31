@@ -2,18 +2,16 @@
 //! [`jb_core::scenario::Platform`] implementation. The scenario
 //! skeleton (jb-core) drives the hooks; this module owns everything
 //! device-specific: the Windows driver supervisor, the loader-persona
-//! bring-up with the driver-rebind retries, the full dump, the ext4
-//! image build and the WRITE_LBA write.
+//! bring-up, the full dump, the ext4 image build and the WRITE_LBA write.
 //!
 //! On Windows the board hops between devnodes (330d loader, 330e
 //! MaskROM/usbplug) and a fresh devnode may be grabbed by a vendor
 //! Rockusb driver before our WinUSB package gets it; when that happens
-//! the session rebinds the node and the bring-up — a re-entrant state
-//! machine over the current bus state — is retried.
+//! the session rebinds the node before we open that mode.
 
 mod restore;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow};
 use jb_core::backend::{Backend, ConnectError, DeviceDisconnected};
 use jb_core::backup::Format;
 use jb_core::backup_catalog::{self as catalog, BackupManifest};
@@ -235,6 +233,11 @@ impl Backend for Rockchip {
         "rockchip"
     }
 
+    fn prepare_connection(&mut self) -> Result<()> {
+        self.drivers = Some(win_drv::Session::start(win_drv::Target::Rockchip)?);
+        Ok(())
+    }
+
     fn present(&self) -> Result<bool> {
         match rockusb::current_mode() {
             // In the accepted degraded flow only the stock loader
@@ -264,7 +267,8 @@ impl Backend for Rockchip {
         progress: ProgressFn,
     ) -> Result<Identity, ConnectError> {
         self.gpt = None;
-        let dev = self.connect_device(wait, progress)?;
+        let loader = crate::loader::embedded().context("не удалось разобрать вшитый лоадер")?;
+        let dev = self.connect_once(&mut crate::session::UsbBus, &loader, wait, progress)?;
         if !dev.usbplug {
             log::info!(
                 "{} S/N {} (стоковый лоадер): полный бэкап невозможен — \
@@ -382,7 +386,7 @@ impl Platform for Rockchip {
             dir.parent().context("нет каталога бэкапов")?,
             &jb_core::backup_store::dir_name(&self.backup_serial()?),
         )?;
-        let images = self.dump_with_retries(dir, progress)?;
+        let images = self.dump_once(dir, progress)?;
         Self::seal_backup(dir, images)
     }
 
@@ -532,52 +536,6 @@ fn degraded_notice(serial: &str) -> Vec<String> {
 }
 
 impl Rockchip {
-    /// Connect with the driver-rebind retries: the fresh flow loads our
-    /// usbplug into RAM, the accepted degraded flow attaches the stock
-    /// loader. An Attention (the degraded-flow consent) is NOT retried —
-    /// it is for the user to settle, not a driver problem.
-    fn connect_device(
-        &mut self,
-        wait: Option<Duration>,
-        progress: ProgressFn,
-    ) -> Result<Device, ConnectError> {
-        if win_drv::any_rockchip_node_misbound() {
-            log::info!("устройство Rockchip без WinUSB — ставлю драйвер");
-            self.start_or_wait_drivers(Duration::from_secs(180));
-        }
-
-        let loader = crate::loader::embedded().context("не удалось разобрать вшитый лоадер")?;
-        let mut bus = crate::session::UsbBus;
-        const ATTEMPTS: u32 = 5;
-        for attempt in 1..=ATTEMPTS {
-            match self.connect_once(&mut bus, &loader, wait, progress) {
-                Err(ConnectError::Fatal(e)) => {
-                    let binding_error = win_drv::chain_is_binding_error(&e);
-                    if binding_error && attempt < ATTEMPTS {
-                        log::warn!(
-                            "узел перехвачен чужим драйвером (попытка {attempt}/{ATTEMPTS}) — перевязываю"
-                        );
-                        self.start_or_wait_drivers(Duration::from_secs(120));
-                        continue;
-                    }
-                    if binding_error {
-                        // the driver supervisor could not win in ATTEMPTS tries
-                        return Err(ConnectError::Fatal(e.context(format!(
-                            "драйвер WinUSB не установился; лог: {}\n\
-                             ручной путь: DRIVER-SETUP.txt (Zadig)",
-                            self.drivers().log_path().display()
-                        ))));
-                    }
-                    return Err(ConnectError::Fatal(e));
-                }
-                other => return other,
-            }
-        }
-        Err(ConnectError::Fatal(anyhow!(
-            "перебор попыток перевязки драйвера"
-        )))
-    }
-
     /// One connect attempt (no retries). Fresh: bring the column up on
     /// our usbplug (MaskROM round-trip, RAM download); a column that
     /// cannot run it — the first generation by its serial, or a batch
@@ -645,40 +603,6 @@ impl Rockchip {
                 usbplug: !degraded,
             });
         }
-    }
-
-    /// Restart the full dump after a Windows driver rebind.
-    fn dump_with_retries(
-        &mut self,
-        dir: &Path,
-        progress: ProgressFn,
-    ) -> Result<Vec<catalog::ImageEntry>> {
-        const ATTEMPTS: u32 = 5;
-        for attempt in 1..=ATTEMPTS {
-            match self.dump_once(dir, progress) {
-                Ok(images) => return Ok(images),
-                Err(e) => {
-                    let binding_error = win_drv::chain_is_binding_error(&e);
-                    if binding_error && attempt < ATTEMPTS {
-                        log::warn!(
-                            "узел перехвачен чужим драйвером (попытка {attempt}/{ATTEMPTS}) — перевязываю"
-                        );
-                        self.start_or_wait_drivers(Duration::from_secs(120));
-                        continue;
-                    }
-                    if binding_error {
-                        // the driver supervisor could not win in ATTEMPTS tries
-                        return Err(e.context(format!(
-                            "драйвер WinUSB не установился; лог: {}\n\
-                             ручной путь: DRIVER-SETUP.txt (Zadig)",
-                            self.drivers().log_path().display()
-                        )));
-                    }
-                    return Err(e);
-                }
-            }
-        }
-        bail!("перебор попыток перевязки драйвера")
     }
 
     /// One dump attempt (no retries): make sure the session persona can
@@ -768,38 +692,6 @@ impl Rockchip {
         dev.session = s;
         dev.usbplug = true;
         Ok(())
-    }
-
-    // Offline catalog inspection must not create a WinUSB session.
-    fn drivers(&mut self) -> &mut win_drv::Session {
-        self.drivers.get_or_insert_default()
-    }
-
-    /// Make sure the driver supervisor is running, then wait for the board
-    /// to actually settle on WinUSB. The process is elevated from the very
-    /// start (UAC manifest), so this is pure install time: certificates,
-    /// the driver package import and the devnode restart take a few seconds
-    /// on a first run.
-    fn start_or_wait_drivers(&mut self, settle: Duration) {
-        match self.drivers().ensure_supervision() {
-            Ok(()) => {
-                log::info!("ставлю драйвер WinUSB (до {} с)...", settle.as_secs());
-                if !win_drv::wait_until_bound(settle) {
-                    log::warn!(
-                        "драйвер не установился за {} с (лог: {})",
-                        settle.as_secs(),
-                        self.drivers().log_path().display()
-                    );
-                }
-            }
-            Err(e) => {
-                log::warn!(
-                    "не удалось запустить драйверную сессию: {e}\n  \
-                     ручной путь: DRIVER-SETUP.txt (Zadig)\n  лог: {}",
-                    self.drivers().log_path().display()
-                );
-            }
-        }
     }
 }
 
