@@ -26,17 +26,7 @@ jobs:
       - name: Stage signed WinUSB packages on a clean Windows runner
         if: runner.os == 'Windows'
         shell: pwsh
-        run: |
-          $boot = bcdedit.exe /enum '{current}'
-          if ($LASTEXITCODE -ne 0 -or $boot -match '(testsigning|nointegritychecks)\s+Yes') {
-            throw 'Cannot verify normal Windows driver signing policy'
-          }
-          cargo test --locked -p win-drv stage_signed_packages_without_hardware -- --ignored
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          foreach ($cat in Get-ChildItem resources/drivers/winusb/*/*.cat) {
-            $signature = Get-AuthenticodeSignature -LiteralPath $cat.FullName
-            if ($signature.Status -ne 'Valid') { throw "$cat - $($signature.StatusMessage)" }
-          }
+        run: ./.github/scripts/test-winusb.ps1
       - name: Build
         run: cargo build --workspace --all-targets
       - name: Run the desktop binary in CLI mode without a display
