@@ -11,11 +11,10 @@
 //! caller asks the user and re-connects with [`Goal::StockLoader`]
 //! over the stock u-boot rockusb loader (330d) alone.
 //!
-//! The stock loader is enough whenever nothing above the 32 MiB read
-//! mask is touched (GPT lives at LBA 1, userdata goes through the
-//! stock WRITE_LBA). The degraded flow keeps it without another download.
+//! The stock loader can read GPT and misc below its 32 MiB read limit.
+//! It can write partitions above the limit, with only partial read-back.
 
-use crate::firstgen::is_first_generation;
+use crate::firstgen::{is_batch_0100, is_first_generation};
 use jb_core::config::Config;
 use jb_core::model::Model;
 use jb_core::progress::{DeviceWait, Progress, ProgressFn, WaitTimeout};
@@ -66,17 +65,12 @@ fn session_wait_deadline_is_not_a_user_cancellation() {
     ));
 }
 
-/// The live device session after bring-up. `firstgen` can only be
-/// true under [`Goal::StockLoader`]: the session is the stock u-boot
-/// rockusb loader (330d) — either a genuine first-generation column
-/// (gift serial) or a degraded re-connect the user consented to after
-/// our loader was refused. The full backup is impossible on that path
-/// (the 32 MiB read mask); userdata is written through the stock
-/// WRITE_LBA.
+/// The live device session after bring-up.
 pub struct BroughtUp<T: Transport> {
     pub session: LoaderSession<T>,
     /// The first identifying stock-loader serial, kept for the entire session.
     pub serial: String,
+    /// First-generation mode on the stock loader (gift serial or batch 0100).
     pub firstgen: bool,
 }
 
@@ -194,8 +188,8 @@ pub enum Goal {
     /// Identity + the below-mask range (GPT at LBA 1, stock WRITE_LBA):
     /// the stock loader (330d) is enough — the degraded (first
     /// generation / incompatible-batch) re-connect.
-    /// No MaskROM round-trip, no RAM download; a first-generation
-    /// serial returns `firstgen = true` on the stock-loader session.
+    /// No MaskROM round-trip or RAM download. Gift speakers and batch
+    /// 0100 use the first-generation firmware plan on this path.
     StockLoader,
     /// A session that can read above the stock 32 MiB read mask (the
     /// full dump): our usbplug loaded into RAM. Never degrades on its
@@ -292,6 +286,7 @@ pub fn bring_up<B: Bus>(
     // cannot run our usbplug at all, and a stock-loader
     // goal never reads above the stock read mask.
     if goal == Goal::StockLoader {
+        let firstgen = firstgen || is_batch_0100(&serial);
         let why = if firstgen {
             "первое поколение"
         } else {
@@ -438,9 +433,10 @@ fn download_usbplug<B: Bus>(
     ));
     {
         let mut m = MaskRomSession::new(bus.open_maskrom()?);
-        m.download(loader).map_err(|_| {
+        m.download(loader).map_err(|error| {
+            log::warn!("не удалось передать загрузчик Capsula JB в MaskROM: {error}");
             progress(Progress::Step(
-                "колонка отвергла загрузчик при передаче".into(),
+                "не удалось передать служебный загрузчик".into(),
             ));
             BringUpError::LoaderRejected
         })?;

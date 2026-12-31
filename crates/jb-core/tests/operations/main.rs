@@ -23,6 +23,7 @@ enum Call {
     Backup,
     CheckFirmware,
     ReadFirmware,
+    FirstgenSlot,
     ReadJailbreak,
     ReadData,
     Measure,
@@ -71,6 +72,8 @@ struct Device {
     live: Option<(BootSlot, &'static str)>,
     jailbreak: Option<JailbreakStatus>,
     restricted_loader: bool,
+    firstgen: bool,
+    firstgen_slot: Option<BootSlot>,
     live_byte: u8,
     read_size: Option<usize>,
     fail_read: bool,
@@ -101,7 +104,7 @@ impl Backend for Device {
                 Model::Capsula
             },
             serial: SERIAL.into(),
-            firstgen: false,
+            firstgen: self.firstgen,
             restricted_loader: self.restricted_loader,
         })
     }
@@ -182,6 +185,11 @@ impl Platform for Device {
         self.restricted_loader
     }
 
+    fn firstgen_slot(&mut self, _: ProgressFn) -> Result<BootSlot> {
+        self.trace.push(Call::FirstgenSlot);
+        self.firstgen_slot.context("missing active slot")
+    }
+
     fn read_data(&mut self, _: ProgressFn) -> Result<Vec<u8>> {
         self.trace.push(Call::ReadData);
         anyhow::ensure!(!self.fail_read, "read failed");
@@ -235,15 +243,22 @@ impl Platform for Device {
     fn update_firmware(
         &mut self,
         update: &jb_core::ota::Update,
-        _: &backup_catalog::BackupEntry,
+        backup: Option<&backup_catalog::BackupEntry>,
         progress: ProgressFn,
     ) -> Result<()> {
         assert!(!self.work_dir.borrow().as_ref().unwrap().exists());
-        let name = update.slot().system_partition().to_owned();
-        progress(Progress::WriteStarted { name: name.clone() });
-        self.trace.push(Call::Update(update.slot()));
-        anyhow::ensure!(!self.fail_update, "update failed");
-        progress(Progress::Verified { name });
+        assert_eq!(backup.is_none(), self.restricted_loader);
+        for &slot in update.target_slots() {
+            let name = slot.system_partition().to_owned();
+            progress(Progress::WriteStarted { name: name.clone() });
+            self.trace.push(Call::Update(slot));
+            anyhow::ensure!(!self.fail_update, "update failed");
+            progress(if self.restricted_loader {
+                Progress::Unverified { name }
+            } else {
+                Progress::Verified { name }
+            });
+        }
         Ok(())
     }
 

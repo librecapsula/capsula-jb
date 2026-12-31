@@ -14,7 +14,7 @@ pub fn read(entry: &BackupEntry) -> Result<FirmwareInfo> {
     FirmwareInfo::from_backup(entry, active_slot(&misc)?, read_devinfo)
 }
 
-fn partition<'a>(gpt: &'a Gpt, name: &str) -> Result<&'a GptEntry> {
+pub(crate) fn partition<'a>(gpt: &'a Gpt, name: &str) -> Result<&'a GptEntry> {
     let mut entries = gpt.entries.iter().filter(|part| part.name == name);
     let part = entries
         .next()
@@ -26,6 +26,17 @@ fn partition<'a>(gpt: &'a Gpt, name: &str) -> Result<&'a GptEntry> {
     Ok(part)
 }
 
+pub(crate) fn read_slot(
+    gpt: &Gpt,
+    mut read_lba: impl FnMut(u32, &mut [u8]) -> Result<()>,
+) -> Result<BootSlot> {
+    let misc = partition(gpt, "misc")?;
+    ensure!(misc.sectors >= 5, "короткий раздел misc");
+    let mut ab = [0; 5 * LBA_SIZE];
+    read_lba(misc.first_lba as u32, &mut ab)?;
+    active_slot(&ab)
+}
+
 /// Read just the A/B record and the selected system. The saved misc and
 /// GPT may describe a different slot, even for the same serial number.
 pub(crate) fn read_active_system(
@@ -33,11 +44,7 @@ pub(crate) fn read_active_system(
     mut read_lba: impl FnMut(u32, &mut [u8]) -> Result<()>,
     progress: ProgressFn,
 ) -> Result<(BootSlot, Vec<u8>)> {
-    let misc = partition(gpt, "misc")?;
-    ensure!(misc.sectors >= 5, "короткий раздел misc");
-    let mut ab = [0; 5 * LBA_SIZE];
-    read_lba(misc.first_lba as u32, &mut ab)?;
-    let slot = active_slot(&ab)?;
+    let slot = read_slot(gpt, &mut read_lba)?;
     let image = read_partition(
         gpt,
         slot.system_partition(),
@@ -125,10 +132,10 @@ pub(crate) fn active_slot(misc: &[u8]) -> Result<BootSlot> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn misc(a: [u8; 3], b: [u8; 3]) -> Vec<u8> {
+    pub(crate) fn misc(a: [u8; 3], b: [u8; 3]) -> Vec<u8> {
         let mut data = vec![0; 2080];
         let ab = &mut data[2048..];
         ab[..5].copy_from_slice(b"\0AB0\x01");

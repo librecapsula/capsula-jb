@@ -362,12 +362,12 @@ fn handle_events(
             Event::Progress(ev) => p.handle(ev),
             Event::ConfirmRequested { plan, reply } => answer(reply, confirm_write(&plan, yes)),
             Event::AttentionRequested { notice, reply } => {
+                for line in notice {
+                    log::warn!(target: logging::PROMPT, "{line}");
+                }
                 if let Some(reason) = restricted_error {
                     answer(reply, Err(anyhow::anyhow!("{reason}")));
                 } else {
-                    for line in notice {
-                        log::warn!(target: logging::PROMPT, "{line}");
-                    }
                     answer(reply, Ok(()));
                 }
             }
@@ -422,6 +422,14 @@ fn confirm_write(plan: &WritePlan, yes: bool) -> anyhow::Result<()> {
         WriteKind::RestoreStock => "Стереть данные без бэкапа и восстановить оба слота из OTA?",
         WriteKind::RecoverBackup => "Заменить оба слота и данные содержимым бэкапа?",
         WriteKind::RestoreBackup => "Восстановить из бэкапа?",
+        WriteKind::Jailbreak
+            if plan
+                .update
+                .as_ref()
+                .is_some_and(|update| update.is_firstgen()) =>
+        {
+            "Установить штатную прошивку в оба слота и стереть данные без бэкапа?"
+        }
         WriteKind::Jailbreak if plan.update.is_some() => {
             "Сменить версию прошивки и записать данные?"
         }

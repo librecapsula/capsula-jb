@@ -6,7 +6,8 @@
 //!
 //! Speakers that cannot launch our RAM loader use the stock loader
 //! after explicit consent. Backup and restore require full read access.
-//! Restricted sessions can only format userdata explicitly without a backup.
+//! Restricted sessions require explicit formatting without a backup. On
+//! first-generation speakers the plan also includes the stock firmware.
 
 pub mod backup;
 pub mod firmware;

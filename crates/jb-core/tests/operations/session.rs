@@ -337,7 +337,7 @@ fn update_consent_covers_the_slot_and_userdata_with_one_reboot() {
         assert!(session.device_jailbreak().is_none());
         let update = plan.update.as_ref().unwrap();
         assert_eq!(update.slot(), BootSlot::B);
-        assert_eq!(update.source_version(), "32.7-prod");
+        assert_eq!(update.source_version(), Some("32.7-prod"));
         assert!(update.description().contains("Capsule-14"));
         assert!(update.description().contains("32.7-prod"));
         assert_eq!(plan.data, DataAction::ApplyToCurrent);
@@ -481,6 +481,105 @@ fn inspecting_an_existing_backup_verifies_the_whole_capture_before_caching() {
 }
 
 #[test]
+fn firstgen_updates_both_slots_without_claiming_a_verified_version() {
+    let params = Params {
+        no_backup: true,
+        format_userdata: true,
+        adbd: false,
+        ..Params::default()
+    };
+    use BootSlot::{A, B};
+    for (slot, inactive, decision, fail_update) in [
+        (A, B, Decision::Abort, false),
+        (B, A, Decision::Proceed, true),
+        (A, B, Decision::Proceed, false),
+        (B, A, Decision::Proceed, false),
+    ] {
+        let device = Device {
+            restricted_loader: true,
+            firstgen: true,
+            firstgen_slot: Some(slot),
+            fail_update,
+            ..Default::default()
+        };
+        let trace = device.trace.clone();
+        let session = Session::spawn(Box::new(device), None);
+        connected(&session);
+        // The dashboard preview must not try to read system or userdata either.
+        session.command(Command::InspectDevice);
+        finished(&session).unwrap();
+        assert!(trace.take().is_empty());
+        assert!(session.device_firmware().is_none());
+        assert_eq!(session.device_jailbreak(), Some(JailbreakStatus::Unknown));
+        session.command(Command::Jailbreak(params.clone()));
+        let Event::ConfirmRequested { plan, reply } = next(&session) else {
+            panic!("missing first-generation OTA prompt")
+        };
+        assert_eq!(trace.take(), [Call::FirstgenSlot, Call::Measure]);
+        assert!(plan.backup.is_none());
+        assert_eq!(plan.data, DataAction::Format);
+        assert!(plan.summary().contains("OTA 44.90 · оба слота"));
+        let update = plan.update.unwrap();
+        assert_eq!(update.slot(), slot);
+        assert_eq!(update.target_slots(), [inactive, slot]);
+        assert_eq!(update.source_version(), None);
+        assert_eq!(update.platform(), "Capsule-14");
+        let description = update.description();
+        assert!(description.contains(REQUIRED_VERSION));
+        assert!(description.contains("оба слота"));
+        assert!(description.contains("system_a, boot_a, vbmeta_a"));
+        assert!(description.contains("system_b, boot_b, vbmeta_b"));
+        reply.send(decision).unwrap();
+        let result = completed(&session).1;
+        assert!(session.device_firmware().is_none());
+        let calls = trace.take();
+        if decision == Decision::Abort {
+            assert!(result.unwrap_err().is::<UserCancelled>());
+            assert!(calls.is_empty());
+            continue;
+        }
+        let mut expected = vec![
+            Call::Build {
+                base: None,
+                adbd: false,
+            },
+            Call::Update(inactive),
+        ];
+        if fail_update {
+            assert!(
+                result
+                    .unwrap_err()
+                    .is::<jb_core::session::WriteInterrupted>()
+            );
+        } else {
+            let message = result.unwrap().unwrap().message;
+            assert!(message.contains("system_a") && message.contains("system_b"));
+            expected.extend([Call::Update(slot), Call::Write, Call::Reboot]);
+        }
+        assert_eq!(calls, expected);
+    }
+}
+
+#[test]
+fn firstgen_requires_a_known_slot_before_confirmation() {
+    let device = Device {
+        restricted_loader: true,
+        firstgen: true,
+        ..Default::default()
+    };
+    let trace = device.trace.clone();
+    let session = Session::spawn(Box::new(device), None);
+    connected(&session);
+    session.command(Command::Jailbreak(Params {
+        no_backup: true,
+        format_userdata: true,
+        ..Default::default()
+    }));
+    finished(&session).unwrap_err();
+    assert_eq!(trace.take(), [Call::FirstgenSlot]);
+}
+
+#[test]
 fn a_flash_waits_for_explicit_consent_then_reports_the_wifi_address() {
     let ip = std::net::Ipv4Addr::new(192, 0, 2, 42);
     let device = Device {
@@ -499,7 +598,7 @@ fn a_flash_waits_for_explicit_consent_then_reports_the_wifi_address() {
     let Event::ConfirmRequested { plan, reply } = next(&session) else {
         panic!("no write prompt")
     };
-    assert!(plan.update.is_none()); // restricted loader
+    assert!(plan.update.is_none()); // restricted loader, but a later batch
     assert!(session.device_jailbreak().is_none());
     assert_eq!(trace.take(), [Call::ReadFirmware, Call::Measure]);
     reply.send(Decision::Proceed).unwrap();

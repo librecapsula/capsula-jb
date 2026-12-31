@@ -63,7 +63,14 @@ fn write_body<'a>(app: &App, plan: &'a WritePlan) -> Column<'a, Message> {
     let mut body = column![text(caption).size(15).style(MUTED.text()), divider()].spacing(12);
     if plan.kind == WriteKind::Jailbreak {
         if let Some(update) = &plan.update {
-            body = body.push(firmware_update(update.source_version()));
+            body = body.push(match update.source_version() {
+                Some(version) => firmware_update(version),
+                None => text(format!(
+                    "Установлю прошивку {REQUIRED_VERSION} для {} в оба слота. Текущая версия неизвестна.",
+                    update.platform()
+                ))
+                .font(BOLD),
+            });
         }
         let (effect, tone) = match (plan.data, app.settings.wifi.is_some()) {
             (DataAction::Format, _) => ("Все данные и сети Wi-Fi будут удалены", DANGER),
@@ -91,7 +98,7 @@ fn write_body<'a>(app: &App, plan: &'a WritePlan) -> Column<'a, Message> {
         }
         if app.restricted_loader() {
             data = data.push(
-                text("Загрузчик не позволяет проверить запись чтением.")
+                text("Загрузчик не позволяет полностью проверить запись чтением.")
                     .size(14)
                     .style(WARNING.text()),
             );
@@ -238,11 +245,12 @@ pub(super) fn view<'a>(app: &App, prompt: &'a Confirm) -> View<'a> {
         Confirm::Write { plan, .. } => {
             let (title, accept, accent) = match plan.kind {
                 WriteKind::Jailbreak => {
-                    let accept = match (plan.update.is_some(), plan.data == DataAction::Format) {
-                        (true, true) => "Стереть и сменить версию",
-                        (true, false) => "Сменить версию и записать",
-                        (false, true) => "Стереть данные и записать",
-                        (false, false) => "Записать на колонку",
+                    let accept = match (&plan.update, plan.data == DataAction::Format) {
+                        (Some(update), true) if update.is_firstgen() => "Стереть и установить",
+                        (Some(_), true) => "Стереть и сменить версию",
+                        (Some(_), false) => "Сменить версию и записать",
+                        (None, true) => "Стереть данные и записать",
+                        (None, false) => "Записать на колонку",
                     };
                     let tone = if plan.backup.is_none() || plan.data == DataAction::Format {
                         DANGER

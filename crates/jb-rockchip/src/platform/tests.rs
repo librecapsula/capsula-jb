@@ -1,9 +1,11 @@
 use super::*;
 use crate::backup::GUARD_LBA;
 use crate::common::synth_gpt;
+use crate::session::Bus;
 use jb_core::backup::InvalidBackup;
 use jb_core::backup_store::{file_sha256, image_name};
 use jb_core::progress::Progress;
+use rockusb::DeviceMode;
 use rockusb::loader::opcode;
 use std::cell::RefCell;
 use std::fs;
@@ -11,6 +13,100 @@ use std::fs;
 #[path = "../../tests/common/script.rs"]
 mod script;
 use script::{LIMIT_ADDR, READ_LIMIT, Script};
+
+#[path = "../../tests/common/bus.rs"]
+mod bus;
+use bus::{FakeBus, signature_steps, stock_probe_steps, synth_loader};
+
+const BATCH_0100: &str = "01009EB3613ABD80";
+
+#[test]
+fn rejected_usbplug_requests_reentry_then_identifies_the_same_stock_loader() {
+    let loader = synth_loader();
+    // Fail either transfer, or complete both and time out waiting for UsbPlug.
+    for (serial, stages_sent, firstgen) in [
+        (BATCH_0100, 0, true),
+        (BATCH_0100, 1, true),
+        (BATCH_0100, 2, true),
+        ("01130100613ABD80", 0, false),
+        ("01139EB3613ABD80", 2, false),
+    ] {
+        let mut platform = Rockchip::new();
+        let mut bus = FakeBus::regular(serial);
+        bus.maskrom_scenario.truncate(stages_sent);
+        bus.wait_mode_results.push_back(true); // MaskROM
+        if stages_sent == 2 {
+            bus.wait_mode_results.push_back(false); // UsbPlug
+        }
+        let Err(ConnectError::Attention { notice }) =
+            platform.connect_once(&mut bus, &loader, None, &|_| {})
+        else {
+            panic!("expected a prompt after {stages_sent} stages for {serial}");
+        };
+        assert!(notice.iter().any(|line| line.contains("Recovery")));
+        assert!(bus.loader_scenarios.is_empty());
+        assert!(bus.maskrom_scenario.is_empty());
+        assert!(bus.wait_mode_results.is_empty());
+
+        // After consent the only allowed USB command is a stock-loader probe.
+        let mut reentry = FakeBus::new(vec![Some(DeviceMode::Loader)], serial)
+            .with_loader(vec![stock_probe_steps()]);
+        let id = platform
+            .connect_once(&mut reentry, &loader, None, &|_| {})
+            .unwrap()
+            .identity();
+        assert_eq!(id.serial, serial);
+        assert!(id.restricted_loader);
+        assert_eq!(id.restricted_firstgen(), firstgen);
+        assert!(reentry.loader_scenarios.is_empty());
+    }
+}
+
+#[test]
+fn batch_0100_keeps_full_access_after_an_unrelated_connection_error() {
+    let loader = synth_loader();
+    let mut platform = Rockchip::new();
+    let mut bus = FakeBus::regular(BATCH_0100);
+    bus.wait_mode_results.push_back(false); // MaskROM itself never appeared
+    assert!(matches!(
+        platform.connect_once(&mut bus, &loader, None, &|_| {}),
+        Err(ConnectError::Fatal(_))
+    ));
+    let mut retry = FakeBus::regular(BATCH_0100);
+    retry.loader_scenarios.push_back(signature_steps(None));
+    let id = platform
+        .connect_once(&mut retry, &loader, None, &|_| {})
+        .unwrap()
+        .identity();
+    assert!(!id.firstgen && !id.restricted_loader);
+    assert!(retry.loader_scenarios.is_empty());
+}
+
+#[test]
+fn another_0100_speaker_does_not_inherit_the_rejected_loader() {
+    let loader = synth_loader();
+    let mut platform = Rockchip::new();
+    let mut bus = FakeBus::regular(BATCH_0100);
+    bus.maskrom_scenario.clear();
+    assert!(matches!(
+        platform.connect_once(&mut bus, &loader, None, &|_| {}),
+        Err(ConnectError::Attention { .. })
+    ));
+    let other = "01009EB3613ABD81";
+    let mut reentry = FakeBus::regular(other);
+    // First the serial check, then a fresh attempt for the new speaker.
+    reentry.polls.push_back(Some(DeviceMode::Loader));
+    reentry.serials.push_back(other.into());
+    reentry.loader_scenarios.push_front(stock_probe_steps());
+    reentry.loader_scenarios.push_back(signature_steps(None));
+    let id = platform
+        .connect_once(&mut reentry, &loader, None, &|_| {})
+        .unwrap()
+        .identity();
+    assert_eq!(id.serial, other);
+    assert!(!id.firstgen && !id.restricted_loader);
+    assert!(reentry.loader_scenarios.is_empty());
+}
 
 const LAYOUT: [(&str, u64, u64); 7] = [
     ("uboot", 128, 1),
@@ -75,6 +171,91 @@ fn flash_refuses_a_moved_partition_even_if_the_size_is_unchanged() {
     let mut session = usb.session();
     recheck_gpt(&mut session, &expected).unwrap();
     assert!(recheck_gpt(&mut session, &expected).is_err());
+}
+
+#[test]
+fn firstgen_planning_reads_only_gpt_and_misc() {
+    let raw = synth_gpt(&[
+        ("misc", 24576, 2048),
+        ("boot_a", 26624, 32976),
+        ("boot_b", 59600, 32976),
+        ("system_a", 92576, 88064),
+        ("system_b", 180640, 88064),
+    ]);
+    for (a, b, slot) in [(15, 14, BootSlot::A), (14, 15, BootSlot::B)] {
+        let mut usb = Script::default();
+        usb.read_lba(1, raw.clone());
+        let mut misc = crate::firmware::tests::misc([a, 0, 1], [b, 0, 1]);
+        misc.resize(5 * 512, 0);
+        usb.read_lba(24576, misc);
+        // Any probe of a boot or system partition is an unexpected USB command.
+        let (_, selected) = read_firstgen_slot(&mut usb.session(), &|_| {}).unwrap();
+        assert_eq!(selected, slot);
+    }
+}
+
+#[test]
+fn restricted_update_rechecks_misc_and_verifies_readable_bytes_of_both_slots() {
+    let raw = synth_gpt(&[
+        ("misc", 256, 5),
+        ("boot_a", 512, 2),
+        ("boot_b", 65535, 2),
+        ("system_b", 65537, 1),
+        ("vbmeta_b", 65538, 1),
+        ("system_a", 65539, 1),
+        ("vbmeta_a", 65540, 1),
+    ]);
+    let gpt = crate::gpt::Gpt::parse(&raw).unwrap();
+    let update = jb_core::ota::Update::firstgen(BootSlot::B).unwrap();
+    let images = [
+        ("system_a", 65539, vec![1; 512]),
+        ("boot_a", 512, vec![2; 1024]),
+        ("vbmeta_a", 65540, vec![3; 512]),
+        ("system_b", 65537, vec![1; 512]),
+        ("boot_b", 65535, vec![2; 1024]),
+        ("vbmeta_b", 65538, vec![3; 512]),
+    ]
+    .map(|(name, lba, bytes)| crate::rkfw::Image {
+        name,
+        lba,
+        bytes: bytes.into(),
+    });
+    for changed in [true, false] {
+        let mut usb = Script::default();
+        usb.read_lba(1, raw.clone());
+        let a = if changed { 15 } else { 13 };
+        let mut misc = crate::firmware::tests::misc([a, 0, 1], [14, 0, 1]);
+        misc.resize(5 * 512, 0);
+        usb.read_lba(256, misc);
+        if !changed {
+            usb.transfer(opcode::WRITE_LBA, 65539, vec![1; 512]);
+            usb.transfer(opcode::WRITE_LBA, 512, vec![2; 1024]);
+            usb.read_lba(512, vec![2; 1024]);
+            usb.transfer(opcode::WRITE_LBA, 65540, vec![3; 512]);
+            usb.transfer(opcode::WRITE_LBA, 65537, vec![1; 512]);
+            usb.transfer(opcode::WRITE_LBA, 65535, vec![2; 1024]);
+            usb.read_lba(65535, vec![2; 512]);
+            usb.transfer(opcode::WRITE_LBA, 65538, vec![3; 512]);
+        }
+        let verified = RefCell::new(Vec::new());
+        let unchecked = RefCell::new(Vec::new());
+        let result = write_update(&mut usb.session(), &gpt, &update, &images, &|ev| match ev {
+            Progress::WriteStarted { .. } => assert!(!changed),
+            Progress::Unverified { name } => unchecked.borrow_mut().push(name),
+            Progress::Verified { name } => verified.borrow_mut().push(name),
+            _ => {}
+        });
+        if changed {
+            assert!(result.unwrap_err().to_string().contains("слот изменился"));
+        } else {
+            result.unwrap();
+            assert_eq!(verified.into_inner(), ["boot_a"]);
+            assert_eq!(
+                unchecked.into_inner(),
+                ["system_a", "vbmeta_a", "system_b", "boot_b", "vbmeta_b"]
+            );
+        }
+    }
 }
 
 #[test]

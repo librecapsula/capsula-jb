@@ -3,10 +3,10 @@
 //! CRC and MD5) is pinned by jb-core before parsing.
 
 use crate::firmware::read_devinfo;
-use crate::gpt::{Gpt, GptEntry};
+use crate::gpt::{Gpt, GptEntry, LBA_SIZE};
 use anyhow::{Context, Result, ensure};
-use jb_core::firmware::BootSlot;
 use jb_core::ota::Update;
+use std::borrow::Cow;
 
 const BLOCK: usize = 2048;
 
@@ -102,89 +102,86 @@ fn parse(data: &[u8]) -> Result<Package<'_>> {
 }
 
 fn partition<'a>(gpt: &'a Gpt, layout: &str, name: &str) -> Result<&'a GptEntry> {
-    let mut entries = gpt.entries.iter().filter(|e| e.name == name);
-    let part = entries
-        .next()
-        .with_context(|| format!("в GPT нет {name}"))?;
+    let part = crate::firmware::partition(gpt, name)?;
     let expected = format!("0x{:08X}@0x{:08X}({name})", part.sectors, part.first_lba);
     ensure!(
-        entries.next().is_none()
-            && part.last_lba <= u32::MAX as u64
-            && layout.split(',').any(|entry| entry == expected),
+        layout.split(',').any(|entry| entry == expected),
         "разметка {name} в GPT не совпадает с прошивкой"
     );
     Ok(part)
 }
 
-pub(crate) struct Image {
+pub(crate) struct Image<'a> {
     pub name: &'static str,
     pub lba: u32,
-    pub bytes: Vec<u8>,
+    pub bytes: Cow<'a, [u8]>,
 }
 
-impl Package<'_> {
-    fn images(&self, slot: BootSlot, gpt: &Gpt) -> Result<Vec<Image>> {
-        // Only these three slot images are installed. Never use a package
-        // offset as a flash address, or write parameter, loader or misc.
+impl<'a> Package<'a> {
+    fn images(&self, update: &Update, gpt: &Gpt) -> Result<Vec<Image<'a>>> {
+        // Validate every target before the first write. Both slots can
+        // share the package bytes unless the last sector needs padding.
         let mut images = Vec::new();
-        for (name, data) in [
-            (slot.system_partition(), self.system),
-            (slot.boot_partition(), self.boot),
-            (slot.vbmeta_partition(), self.vbmeta),
-        ] {
-            let part = partition(gpt, self.layout, name)?;
-            let sectors = data.len().div_ceil(512);
-            ensure!(
-                sectors as u64 <= part.sectors,
-                "образ больше раздела {name}"
-            );
-            let mut bytes = vec![0; sectors * 512];
-            bytes[..data.len()].copy_from_slice(data);
-            images.push(Image {
-                name,
-                lba: part.first_lba as u32,
-                bytes,
-            });
+        for slot in update.target_slots() {
+            for (name, data) in [
+                (slot.system_partition(), self.system),
+                (slot.boot_partition(), self.boot),
+                (slot.vbmeta_partition(), self.vbmeta),
+            ] {
+                let part = partition(gpt, self.layout, name)?;
+                let sectors = data.len().div_ceil(LBA_SIZE);
+                ensure!(
+                    sectors as u64 <= part.sectors,
+                    "образ больше раздела {name}"
+                );
+                let mut bytes = Cow::Borrowed(data);
+                if !data.len().is_multiple_of(LBA_SIZE) {
+                    bytes.to_mut().resize(sectors * LBA_SIZE, 0);
+                }
+                images.push(Image {
+                    name,
+                    lba: part.first_lba as u32,
+                    bytes,
+                });
+            }
         }
         Ok(images)
     }
 }
 
-pub(crate) fn prepare(data: &[u8], update: &Update, gpt: &Gpt) -> Result<(u32, Vec<Image>)> {
+pub(crate) fn prepare<'a>(data: &'a [u8], update: &Update, gpt: &Gpt) -> Result<Vec<Image<'a>>> {
     let package = parse(data)?;
     update.verify_devinfo(&read_devinfo(package.system)?)?;
-    let misc = partition(gpt, package.layout, "misc")?;
-    Ok((misc.first_lba as u32, package.images(update.slot(), gpt)?))
+    partition(gpt, package.layout, "misc")?;
+    if update.is_firstgen() {
+        let userdata = crate::firmware::partition(gpt, "userdata")?;
+        let expected = format!("-@0x{:08X}(userdata:grow)", userdata.first_lba);
+        ensure!(
+            package.layout.split(',').any(|entry| entry == expected),
+            "разметка userdata в GPT не совпадает с прошивкой"
+        );
+    }
+    package.images(update, gpt)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use jb_core::firmware::FirmwareInfo;
+    use jb_core::firmware::{BootSlot, FirmwareInfo};
     use jb_core::model::Model;
 
     fn gpt() -> Gpt {
-        let entries = [
+        Gpt::parse(&crate::common::synth_gpt(&[
             ("misc", 24576, 2048),
+            ("boot_a", 26624, 32976),
             ("boot_b", 59600, 32976),
+            ("system_a", 92576, 88064),
             ("system_b", 180640, 88064),
+            ("vbmeta_a", 268704, 2048),
             ("vbmeta_b", 270752, 2048),
-        ]
-        .into_iter()
-        .map(|(name, first_lba, sectors)| GptEntry {
-            idx: 0,
-            name: name.into(),
-            first_lba,
-            last_lba: first_lba + sectors - 1,
-            sectors,
-        })
-        .collect();
-        Gpt {
-            entries,
-            first_usable_lba: 34,
-            last_usable_lba: 447454,
-            entries_end_lba: 34,
-        }
+            ("userdata", 280992, 166463),
+        ]))
+        .unwrap()
     }
 
     fn sample() -> Vec<u8> {
@@ -201,7 +198,10 @@ mod tests {
         af[4..8].copy_from_slice(&14336u32.to_le_bytes());
         af[8..14].copy_from_slice(b"RK3308");
         af[136..140].copy_from_slice(&6u32.to_le_bytes());
-        let layout = b"CMDLINE:mtdparts=rk29xxnand:0x000080D0@0x0000E8D0(boot_b),0x00015800@0x0002C1A0(system_b),0x00000800@0x000421A0(vbmeta_b)\n";
+        let layout = b"CMDLINE:mtdparts=rk29xxnand:\
+            0x000080D0@0x00006800(boot_a),0x000080D0@0x0000E8D0(boot_b),\
+            0x00015800@0x000169A0(system_a),0x00015800@0x0002C1A0(system_b),\
+            0x00000800@0x000419A0(vbmeta_a),0x00000800@0x000421A0(vbmeta_b)\n";
         let parameter = [
             &b"PARM"[..],
             &(layout.len() as u32).to_le_bytes(),
@@ -234,11 +234,21 @@ mod tests {
     }
 
     #[test]
-    fn only_the_selected_gpt_slot_is_planned_and_every_target_must_fit() {
+    fn ordinary_ota_validates_and_writes_only_the_active_slot() {
         let data = sample();
         let package = parse(&data).unwrap();
+        let update = Update::new(
+            Model::Capsula,
+            FirmwareInfo {
+                active_slot: BootSlot::B,
+                platform: "Capsule-14".into(),
+                fw_version: "41.4".into(),
+            },
+        )
+        .unwrap();
         let mut table = gpt();
-        let plan = package.images(BootSlot::B, &table).unwrap();
+        table.entries.retain(|e| e.name != "boot_a");
+        let plan = package.images(&update, &table).unwrap();
         assert_eq!(
             plan.iter()
                 .map(|img| (img.name, img.lba))
@@ -253,9 +263,70 @@ mod tests {
         assert_eq!(&plan[1].bytes[..8], b"ANDROID!");
         assert_eq!(plan[2].bytes.len(), 512);
         assert!(plan[2].bytes[4..].iter().all(|&b| b == 0));
-        assert!(package.images(BootSlot::A, &table).is_err());
-        table.entries[3].first_lba += 1;
-        assert!(package.images(BootSlot::B, &table).is_err());
+        table
+            .entries
+            .iter_mut()
+            .find(|e| e.name == "vbmeta_b")
+            .unwrap()
+            .first_lba += 1;
+        assert!(package.images(&update, &table).is_err());
+    }
+
+    #[test]
+    fn firstgen_requires_both_complete_slots_before_writing_either() {
+        let data = sample();
+        let package = parse(&data).unwrap();
+        let a = [("system_a", 92576), ("boot_a", 26624), ("vbmeta_a", 268704)];
+        let b = [
+            ("system_b", 180640),
+            ("boot_b", 59600),
+            ("vbmeta_b", 270752),
+        ];
+        for (active, expected) in [(BootSlot::A, [b, a]), (BootSlot::B, [a, b])] {
+            let update = Update::firstgen(active).unwrap();
+            let images = package.images(&update, &gpt()).unwrap();
+            let expected = expected.concat();
+            assert_eq!(
+                images
+                    .iter()
+                    .map(|img| (img.name, img.lba))
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            for (name, _) in expected {
+                let mut table = gpt();
+                table.entries.retain(|e| e.name != name);
+                assert!(package.images(&update, &table).is_err(), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the local Capsule-14 OTA in CAPSULA_TEST_RK_OTA_DIR"]
+    fn real_firstgen_rkfw() {
+        use jb_core::firmware::REQUIRED_VERSION;
+        use jb_core::ota::Package as Stock;
+        let dir = std::path::PathBuf::from(std::env::var_os("CAPSULA_TEST_RK_OTA_DIR").unwrap());
+        let file =
+            std::fs::File::open(dir.join(format!("Capsule-14-{REQUIRED_VERSION}.bin"))).unwrap();
+        let data = Stock::new(Model::Capsula, "Capsule-14")
+            .unwrap()
+            .receive(file, &|_| {})
+            .unwrap();
+        let package = parse(&data).unwrap();
+        for slot in [BootSlot::A, BootSlot::B] {
+            let update = Update::firstgen(slot).unwrap();
+            let images = prepare(&data, &update, &gpt()).unwrap();
+            assert_eq!(images.len(), 6);
+            assert_ne!(images[0].name, slot.system_partition());
+            assert_eq!(images[3].name, slot.system_partition());
+            for [system, boot, vbmeta] in images.as_chunks::<3>().0 {
+                assert_eq!(system.bytes, package.system);
+                assert_eq!(boot.bytes, package.boot);
+                assert_eq!(&vbmeta.bytes[..package.vbmeta.len()], package.vbmeta);
+                assert_eq!(vbmeta.bytes.len(), 11 * 512);
+            }
+        }
     }
 
     #[test]
@@ -302,8 +373,7 @@ mod tests {
             )
             .unwrap();
             let data = update.download(&|_| {}).unwrap();
-            let (misc, images) = prepare(&data, &update, &gpt()).unwrap();
-            assert_eq!(misc, 24576);
+            let images = prepare(&data, &update, &gpt()).unwrap();
             assert_eq!(images[2].bytes.len(), 11 * 512);
         }
     }

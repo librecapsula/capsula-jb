@@ -36,10 +36,17 @@ pub struct Identity {
     pub model: Model,
     /// Speaker serial number from the Rockchip loader or Amlogic U-Boot.
     pub serial: String,
-    /// First generation by serial number (Rockchip only).
+    /// First-generation mode, including batch 0100 after UsbPlug rejection.
     pub firstgen: bool,
     /// The loader cannot read user data, including some later batches.
     pub restricted_loader: bool,
+}
+
+impl Identity {
+    /// Other boards can have the same read limit without qualifying for this OTA.
+    pub fn restricted_firstgen(&self) -> bool {
+        self.model == Model::Capsula && self.firstgen && self.restricted_loader
+    }
 }
 
 /// What the UI asks the session to run. Served one at a time; the
@@ -185,7 +192,11 @@ impl FirmwareCache {
     /// Reading the marker can mean transferring the whole data partition.
     /// Only the initial dashboard needs this preview.
     fn inspect_device(&self, platform: &mut dyn Platform, progress: ProgressFn) -> Result<()> {
-        let firmware = self.read_device(platform, progress)?;
+        let firmware = if platform.restricted_loader() {
+            None
+        } else {
+            self.read_device(platform, progress)?
+        };
         let status = if firmware.is_some() {
             platform.read_jailbreak(progress)?
         } else {
@@ -375,7 +386,7 @@ impl Drop for Session {
     }
 }
 
-/// OTA is authorized only by this operation's verified capture.
+/// Ordinary OTA requires this operation's verified capture.
 fn planned_update(backup: Option<&BackupEntry>, current: FirmwareInfo) -> Result<Option<Update>> {
     let Err(mismatch) = current.check_version() else {
         return Ok(None);
@@ -492,6 +503,9 @@ fn run_flash(
         if let Some(entry) = backup {
             firmware.inspect_verified(entry, identity, reader)?;
         }
+        if identity.restricted_firstgen() {
+            return Update::firstgen(platform.firstgen_slot(progress)?).map(Some);
+        }
         match firmware.current(platform, progress)? {
             Some(info) => planned_update(backup, info),
             None => Ok(None), // restricted stock loader
@@ -499,7 +513,7 @@ fn run_flash(
     };
     let (update, outcome, adb) = scenario::flash(backend, params, &check, confirm, progress)?;
     if let Some(update) = update {
-        firmware.device.lock().unwrap().firmware = Some(update.installed());
+        firmware.device.lock().unwrap().firmware = update.installed();
     }
     Ok((outcome, adb))
 }

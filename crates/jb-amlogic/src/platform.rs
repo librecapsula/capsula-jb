@@ -490,9 +490,10 @@ impl Platform for Amlogic {
     fn update_firmware(
         &mut self,
         update: &jb_core::ota::Update,
-        entry: &BackupEntry,
+        entry: Option<&BackupEntry>,
         progress: ProgressFn,
     ) -> Result<()> {
+        let entry = entry.context("для обновления Мини нужен бэкап")?;
         let env = self.env_raw.as_deref().context(DeviceDisconnected)?;
         let slot = update.slot();
         anyhow::ensure!(

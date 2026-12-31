@@ -1,4 +1,4 @@
-//! Stock OTA for the platform identified by the speaker's active system.
+//! Stock OTA for the platform identified on the speaker.
 //! Pin the complete packages, including the partition table/manifest and
 //! signatures, before either backend gets to parse any network input.
 
@@ -13,18 +13,34 @@ use std::time::Duration;
 
 #[derive(Clone, Debug)]
 pub struct Update {
-    source: FirmwareInfo,
+    source: Source,
     model: Model,
     package: Package,
+}
+
+#[derive(Clone, Debug)]
+enum Source {
+    Installed(FirmwareInfo),
+    // The stock loader can read the active slot, but not system.
+    FirstGeneration(BootSlot),
 }
 
 impl Update {
     pub fn new(model: Model, source: FirmwareInfo) -> Result<Self> {
         let package = Package::new(model, &source.platform)?;
         Ok(Self {
-            source,
+            source: Source::Installed(source),
             model,
             package,
+        })
+    }
+
+    /// All first-generation speakers use the Capsule-14 board.
+    pub fn firstgen(slot: BootSlot) -> Result<Self> {
+        Ok(Self {
+            source: Source::FirstGeneration(slot),
+            model: Model::Capsula,
+            package: Package::new(Model::Capsula, "Capsule-14")?,
         })
     }
 
@@ -36,40 +52,78 @@ impl Update {
         self.package.verify_devinfo(self.slot(), data)
     }
 
+    /// Active slot observed during planning, rechecked before writing.
     pub fn slot(&self) -> BootSlot {
-        self.source.active_slot
+        match &self.source {
+            Source::Installed(info) => info.active_slot,
+            Source::FirstGeneration(slot) => *slot,
+        }
     }
 
-    pub fn source_version(&self) -> &str {
-        &self.source.fw_version
+    /// Write the inactive slot first when replacing both copies, so a
+    /// failure there leaves the currently selected firmware untouched.
+    pub fn target_slots(&self) -> &'static [BootSlot] {
+        use BootSlot::{A, B};
+        match (self.is_firstgen(), self.slot()) {
+            (true, A) => &[B, A],
+            (true, B) => &[A, B],
+            (false, A) => &[A],
+            (false, B) => &[B],
+        }
     }
 
-    pub(crate) fn installed(self) -> FirmwareInfo {
-        FirmwareInfo {
-            fw_version: REQUIRED_VERSION.into(),
-            ..self.source
+    pub fn source_version(&self) -> Option<&str> {
+        match &self.source {
+            Source::Installed(info) => Some(&info.fw_version),
+            Source::FirstGeneration(_) => None,
+        }
+    }
+
+    pub fn is_firstgen(&self) -> bool {
+        matches!(self.source, Source::FirstGeneration(_))
+    }
+
+    pub fn platform(&self) -> &str {
+        &self.package.platform
+    }
+
+    pub(crate) fn installed(self) -> Option<FirmwareInfo> {
+        match self.source {
+            Source::Installed(info) => Some(FirmwareInfo {
+                fw_version: REQUIRED_VERSION.into(),
+                ..info
+            }),
+            // Restricted writes lack full read-back, even after a successful reboot.
+            Source::FirstGeneration(_) => None,
         }
     }
 
     pub(crate) fn partitions(&self) -> Vec<&'static str> {
-        let slot = self.slot();
-        let mut parts = vec![slot.system_partition(), slot.boot_partition()];
-        if self.model == Model::Capsula {
-            parts.push(slot.vbmeta_partition());
+        let mut parts = Vec::new();
+        for slot in self.target_slots() {
+            parts.extend([slot.system_partition(), slot.boot_partition()]);
+            if self.model == Model::Capsula {
+                parts.push(slot.vbmeta_partition());
+            }
         }
         parts
     }
 
     pub fn description(&self) -> String {
-        let slot = self.slot();
         let parts = self.partitions().join(", ");
         let device = match self.model {
-            Model::Capsula => self.source.platform.as_str(),
+            Model::Capsula => self.platform(),
             Model::CapsulaMiniAmlogic => self.model.label(),
         };
+        let (version, target) = match self.source_version() {
+            Some(version) => (
+                format!("версия {version}"),
+                format!("активный слот {}", self.slot()),
+            ),
+            None => ("текущая версия неизвестна".into(), "оба слота".into()),
+        };
         format!(
-            "{device} · версия {}. Скачаю прошивку {REQUIRED_VERSION} с vcfw.vkcdn.ru ({}) и обновлю активный слот {slot} ({parts}).",
-            self.source.fw_version,
+            "{device} · {version}. Скачаю прошивку {REQUIRED_VERSION} с vcfw.vkcdn.ru ({}) и обновлю {target} ({parts}).",
             humansize(self.package.size as u64),
         )
     }

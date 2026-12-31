@@ -141,6 +141,17 @@ fn preparation<'a>(app: &'a App, firmware: Option<&FirmwareInfo>, compact: bool)
     let mut sheet = column![].spacing(if compact { 15 } else { 21 });
     if app.needs_reconnect {
         sheet = sheet.push(text("Выберите действие, затем подключите ту же колонку."));
+    } else if app
+        .identity
+        .as_ref()
+        .is_some_and(|id| id.restricted_firstgen())
+    {
+        sheet = sheet.push(
+            text(format!(
+                "Установлю версию {REQUIRED_VERSION} в оба слота. Нужен интернет."
+            ))
+            .font(BOLD),
+        );
     } else if let Some(info) = firmware.filter(|f| f.check_version().is_err()) {
         if app.settings.no_backup {
             sheet = sheet.push(

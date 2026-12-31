@@ -12,7 +12,7 @@
 
 use crate::backup::{Format, InvalidBackup};
 use crate::backup_catalog::BackupEntry;
-use crate::firmware::{FirmwareInfo, REQUIRED_VERSION, RecoveryAvailable};
+use crate::firmware::{BootSlot, FirmwareInfo, REQUIRED_VERSION, RecoveryAvailable};
 use crate::ota::Update;
 use crate::overlay::{JailbreakStatus, Overlay, WifiNetwork, overlay_marker};
 use crate::progress::{AdbStatus, Progress, ProgressFn};
@@ -201,10 +201,12 @@ impl WritePlan {
             self.size
         );
         if let Some(update) = &self.update {
-            line.push_str(&format!(
-                " · OTA {REQUIRED_VERSION} · слот {}",
-                update.slot()
-            ));
+            line.push_str(&format!(" · OTA {REQUIRED_VERSION} · "));
+            if update.is_firstgen() {
+                line.push_str("оба слота");
+            } else {
+                line.push_str(&format!("слот {}", update.slot()));
+            }
         } else if self.kind == WriteKind::RestoreStock {
             line.push_str(&format!(" · {REQUIRED_VERSION} · оба слота"));
         }
@@ -267,6 +269,11 @@ pub trait Platform {
         false
     }
 
+    /// Read the slot from misc without inspecting boot or system.
+    fn firstgen_slot(&mut self, _progress: ProgressFn) -> Result<BootSlot> {
+        bail!("не удалось определить активный слот Капсулы первого поколения")
+    }
+
     /// The entire current partition, independent of previews and backup files.
     fn read_data(&mut self, progress: ProgressFn) -> Result<Vec<u8>>;
 
@@ -290,7 +297,7 @@ pub trait Platform {
     fn update_firmware(
         &mut self,
         update: &Update,
-        backup: &BackupEntry,
+        backup: Option<&BackupEntry>,
         progress: ProgressFn,
     ) -> Result<()>;
 
@@ -333,8 +340,7 @@ pub struct RestoreSet {
     pub extra_bytes: u64,
 }
 
-/// The jailbreak flow over any platform. Return the stock update, if
-/// installed and verified.
+/// The jailbreak flow over any platform. Return the stock update, if installed.
 pub fn jailbreak(
     platform: &mut dyn Platform,
     params: &Params,
@@ -393,6 +399,12 @@ pub(crate) fn flash(
         Some(entry)
     };
     let update = check_firmware(platform, backup.as_ref())?;
+    if let Some(update) = &update {
+        anyhow::ensure!(
+            backup.is_some() || (platform.restricted_loader() && update.is_firstgen()),
+            "для обновления нужен бэкап"
+        );
+    }
     let size = platform.data_size(backup.as_ref(), progress)?;
     let fresh = params.format_userdata;
     let mut mode = String::from(if fresh {
@@ -404,7 +416,7 @@ pub(crate) fn flash(
         mode.push_str("\nБез проверки и создания бэкапа.");
     }
     if platform.restricted_loader() {
-        mode.push_str("\nЗагрузчик не позволяет проверить запись чтением.");
+        mode.push_str("\nЗагрузчик не позволяет полностью проверить запись чтением.");
     }
     if params.adbd {
         mode.push_str("\nADB по USB и Wi-Fi без пароля.");
@@ -479,16 +491,9 @@ pub(crate) fn flash(
     drop(private_dir);
     if let Some(update) = &plan.update {
         platform
-            .update_firmware(
-                update,
-                backup.as_ref().context("для обновления нужен бэкап")?,
-                progress,
-            )
+            .update_firmware(update, backup.as_ref(), progress)
             .context("обновление прошивки")?;
-        log::info!(
-            "прошивка записана и проверена, перехожу к записи {}",
-            plan.partition
-        );
+        log::info!("прошивка записана, перехожу к записи {}", plan.partition);
     }
     platform.write_data_image(&image, progress)?;
     drop(image);
