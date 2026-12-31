@@ -12,8 +12,8 @@
 
 use crate::backup::{Format, InvalidBackup};
 use crate::backup_catalog::BackupEntry;
-use crate::firmware::{BootSlot, FirmwareInfo, REQUIRED_VERSION, RecoveryAvailable};
-use crate::ota::Update;
+use crate::firmware::{FirmwareInfo, REQUIRED_VERSION, RecoveryAvailable};
+use crate::ota::{FirstgenBoot, Update};
 use crate::overlay::{JailbreakStatus, Overlay, WifiNetwork, overlay_marker};
 use crate::progress::{AdbStatus, Progress, ProgressFn};
 use anyhow::{Context, Result, bail};
@@ -23,6 +23,9 @@ use std::time::Duration;
 
 /// Stock firmware can briefly enumerate before the gadget disappears.
 pub const ADB_STABLE: Duration = Duration::from_secs(10);
+
+/// Shared by the CLI confirmation and the visible GUI warning.
+pub const MISC_REPAIR_NOTICE: &str = "Оба приоритета в misc равны нулю. После записи данных назначу слоту A приоритет 15, слоту B — 14. У каждого будет 7 попыток загрузки.";
 
 /// Run modifiers, straight from the CLI flags / the GUI settings.
 #[derive(Debug, Clone)]
@@ -202,10 +205,13 @@ impl WritePlan {
         );
         if let Some(update) = &self.update {
             line.push_str(&format!(" · OTA {REQUIRED_VERSION} · "));
-            if update.is_firstgen() {
-                line.push_str("оба слота");
+            if let Some(slot) = update.active_slot() {
+                line.push_str(&format!("слот {slot}"));
             } else {
-                line.push_str(&format!("слот {}", update.slot()));
+                line.push_str("оба слота");
+                if update.repairs_misc() {
+                    line.push_str(" · восстановить приоритеты в misc");
+                }
             }
         } else if self.kind == WriteKind::RestoreStock {
             line.push_str(&format!(" · {REQUIRED_VERSION} · оба слота"));
@@ -269,9 +275,14 @@ pub trait Platform {
         false
     }
 
-    /// Read the slot from misc without inspecting boot or system.
-    fn firstgen_slot(&mut self, _progress: ProgressFn) -> Result<BootSlot> {
-        bail!("не удалось определить активный слот Капсулы первого поколения")
+    /// Validate A/B without selecting a slot or inspecting boot or system.
+    fn firstgen_boot(&mut self, _progress: ProgressFn) -> Result<FirstgenBoot> {
+        bail!("проверка misc недоступна для этой модели")
+    }
+
+    /// Only after both firmware slots and userdata were successfully written.
+    fn repair_firstgen_boot(&mut self, _progress: ProgressFn) -> Result<()> {
+        bail!("восстановление приоритетов недоступно для этой модели")
     }
 
     /// The entire current partition, independent of previews and backup files.
@@ -401,8 +412,12 @@ pub(crate) fn flash(
     let update = check_firmware(platform, backup.as_ref())?;
     if let Some(update) = &update {
         anyhow::ensure!(
-            backup.is_some() || (platform.restricted_loader() && update.is_firstgen()),
-            "для обновления нужен бэкап"
+            if update.is_firstgen() {
+                platform.restricted_loader() && backup.is_none()
+            } else {
+                backup.is_some()
+            },
+            "режим обновления не соответствует доступу к колонке"
         );
     }
     let size = platform.data_size(backup.as_ref(), progress)?;
@@ -417,6 +432,11 @@ pub(crate) fn flash(
     }
     if platform.restricted_loader() {
         mode.push_str("\nЗагрузчик не позволяет полностью проверить запись чтением.");
+    }
+    let repair_misc = update.as_ref().is_some_and(Update::repairs_misc);
+    if repair_misc {
+        mode.push('\n');
+        mode.push_str(MISC_REPAIR_NOTICE);
     }
     if params.adbd {
         mode.push_str("\nADB по USB и Wi-Fi без пароля.");
@@ -497,6 +517,11 @@ pub(crate) fn flash(
     }
     platform.write_data_image(&image, progress)?;
     drop(image);
+    if repair_misc {
+        platform
+            .repair_firstgen_boot(progress)
+            .context("восстановление приоритетов в misc")?;
+    }
     platform.finish(progress)?;
     let check = params.adbd.then_some(AdbCheck {
         marker,
@@ -507,7 +532,11 @@ pub(crate) fn flash(
         plan.update,
         WriteOutcome {
             kind: plan.kind,
-            message: "Прошивка записана.".into(),
+            message: if repair_misc {
+                "Прошивка записана. Приоритеты загрузки восстановлены и проверены.".into()
+            } else {
+                "Прошивка записана.".into()
+            },
             adb,
         },
         check,

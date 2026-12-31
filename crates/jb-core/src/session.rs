@@ -504,7 +504,7 @@ fn run_flash(
             firmware.inspect_verified(entry, identity, reader)?;
         }
         if identity.restricted_firstgen() {
-            return Update::firstgen(platform.firstgen_slot(progress)?).map(Some);
+            return Update::firstgen(platform.firstgen_boot(progress)?).map(Some);
         }
         match firmware.current(platform, progress)? {
             Some(info) => planned_update(backup, info),

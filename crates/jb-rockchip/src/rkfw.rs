@@ -169,6 +169,7 @@ mod tests {
     use super::*;
     use jb_core::firmware::{BootSlot, FirmwareInfo};
     use jb_core::model::Model;
+    use jb_core::ota::FirstgenBoot::{Preserve, RestorePriorities};
 
     fn gpt() -> Gpt {
         Gpt::parse(&crate::common::synth_gpt(&[
@@ -282,10 +283,10 @@ mod tests {
             ("boot_b", 59600),
             ("vbmeta_b", 270752),
         ];
-        for (active, expected) in [(BootSlot::A, [b, a]), (BootSlot::B, [a, b])] {
-            let update = Update::firstgen(active).unwrap();
+        for boot in [Preserve, RestorePriorities] {
+            let update = Update::firstgen(boot).unwrap();
             let images = package.images(&update, &gpt()).unwrap();
-            let expected = expected.concat();
+            let expected = [b, a].concat();
             assert_eq!(
                 images
                     .iter()
@@ -314,12 +315,12 @@ mod tests {
             .receive(file, &|_| {})
             .unwrap();
         let package = parse(&data).unwrap();
-        for slot in [BootSlot::A, BootSlot::B] {
-            let update = Update::firstgen(slot).unwrap();
+        for boot in [Preserve, RestorePriorities] {
+            let update = Update::firstgen(boot).unwrap();
             let images = prepare(&data, &update, &gpt()).unwrap();
             assert_eq!(images.len(), 6);
-            assert_ne!(images[0].name, slot.system_partition());
-            assert_eq!(images[3].name, slot.system_partition());
+            assert_eq!(images[0].name, "system_b");
+            assert_eq!(images[3].name, "system_a");
             for [system, boot, vbmeta] in images.as_chunks::<3>().0 {
                 assert_eq!(system.bytes, package.system);
                 assert_eq!(boot.bytes, package.boot);

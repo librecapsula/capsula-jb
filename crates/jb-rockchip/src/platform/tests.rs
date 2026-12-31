@@ -173,8 +173,14 @@ fn flash_refuses_a_moved_partition_even_if_the_size_is_unchanged() {
     assert!(recheck_gpt(&mut session, &expected).is_err());
 }
 
+fn ab_sector(a: [u8; 3], b: [u8; 3]) -> Vec<u8> {
+    let mut sector = vec![0x5a; 512];
+    sector[..32].copy_from_slice(&crate::firmware::tests::misc(a, b)[2048..]);
+    sector
+}
+
 #[test]
-fn firstgen_planning_reads_only_gpt_and_misc() {
+fn firstgen_planning_reads_only_gpt_and_the_ab_sector() {
     let raw = synth_gpt(&[
         ("misc", 24576, 2048),
         ("boot_a", 26624, 32976),
@@ -182,16 +188,43 @@ fn firstgen_planning_reads_only_gpt_and_misc() {
         ("system_a", 92576, 88064),
         ("system_b", 180640, 88064),
     ]);
-    for (a, b, slot) in [(15, 14, BootSlot::A), (14, 15, BootSlot::B)] {
+    use FirstgenBoot::{Preserve, RestorePriorities};
+    for (a, b, expected) in [
+        (15, 14, Preserve),
+        (14, 15, Preserve),
+        (7, 7, Preserve),
+        (0, 0, RestorePriorities),
+    ] {
         let mut usb = Script::default();
         usb.read_lba(1, raw.clone());
-        let mut misc = crate::firmware::tests::misc([a, 0, 1], [b, 0, 1]);
-        misc.resize(5 * 512, 0);
-        usb.read_lba(24576, misc);
+        usb.read_lba(24580, ab_sector([a, 0, 0], [b, 0, 0]));
         // Any probe of a boot or system partition is an unexpected USB command.
-        let (_, selected) = read_firstgen_slot(&mut usb.session(), &|_| {}).unwrap();
-        assert_eq!(selected, slot);
+        let (_, boot) = read_firstgen_boot(&mut usb.session(), &|_| {}).unwrap();
+        assert_eq!(boot, expected);
     }
+}
+
+#[test]
+fn ordinary_update_still_refuses_a_changed_active_slot() {
+    let raw = synth_gpt(&[("misc", 24576, 2048)]);
+    let gpt = crate::gpt::Gpt::parse(&raw).unwrap();
+    let update = Update::new(
+        Model::Capsula,
+        FirmwareInfo {
+            active_slot: jb_core::firmware::BootSlot::A,
+            platform: "Capsule-14".into(),
+            fw_version: "41.4".into(),
+        },
+    )
+    .unwrap();
+    let mut usb = Script::default();
+    usb.ready_to_verify(false, false);
+    usb.read_lba(1, raw);
+    let mut misc = crate::firmware::tests::misc([14, 0, 1], [15, 0, 1]);
+    misc.resize(5 * 512, 0);
+    usb.read_lba(24576, misc);
+    let error = write_update(&mut usb.session(), &gpt, &update, &[], &|_| {}).unwrap_err();
+    assert!(error.to_string().contains("активный слот изменился"));
 }
 
 #[test]
@@ -206,36 +239,40 @@ fn restricted_update_rechecks_misc_and_verifies_readable_bytes_of_both_slots() {
         ("vbmeta_a", 65540, 1),
     ]);
     let gpt = crate::gpt::Gpt::parse(&raw).unwrap();
-    let update = jb_core::ota::Update::firstgen(BootSlot::B).unwrap();
     let images = [
-        ("system_a", 65539, vec![1; 512]),
-        ("boot_a", 512, vec![2; 1024]),
-        ("vbmeta_a", 65540, vec![3; 512]),
         ("system_b", 65537, vec![1; 512]),
         ("boot_b", 65535, vec![2; 1024]),
         ("vbmeta_b", 65538, vec![3; 512]),
+        ("system_a", 65539, vec![1; 512]),
+        ("boot_a", 512, vec![2; 1024]),
+        ("vbmeta_a", 65540, vec![3; 512]),
     ]
     .map(|(name, lba, bytes)| crate::rkfw::Image {
         name,
         lba,
         bytes: bytes.into(),
     });
-    for changed in [true, false] {
+    use FirstgenBoot::{Preserve, RestorePriorities};
+    for (boot, a, b, changed) in [
+        (Preserve, 0, 0, true),
+        (RestorePriorities, 0, 1, true),
+        (Preserve, 14, 14, false),
+        (Preserve, 0, 15, false),
+        (RestorePriorities, 0, 0, false),
+    ] {
+        let update = Update::firstgen(boot).unwrap();
         let mut usb = Script::default();
         usb.read_lba(1, raw.clone());
-        let a = if changed { 15 } else { 13 };
-        let mut misc = crate::firmware::tests::misc([a, 0, 1], [14, 0, 1]);
-        misc.resize(5 * 512, 0);
-        usb.read_lba(256, misc);
+        usb.read_lba(260, ab_sector([a, 0, 0], [b, 0, 0]));
         if !changed {
-            usb.transfer(opcode::WRITE_LBA, 65539, vec![1; 512]);
-            usb.transfer(opcode::WRITE_LBA, 512, vec![2; 1024]);
-            usb.read_lba(512, vec![2; 1024]);
-            usb.transfer(opcode::WRITE_LBA, 65540, vec![3; 512]);
             usb.transfer(opcode::WRITE_LBA, 65537, vec![1; 512]);
             usb.transfer(opcode::WRITE_LBA, 65535, vec![2; 1024]);
             usb.read_lba(65535, vec![2; 512]);
             usb.transfer(opcode::WRITE_LBA, 65538, vec![3; 512]);
+            usb.transfer(opcode::WRITE_LBA, 65539, vec![1; 512]);
+            usb.transfer(opcode::WRITE_LBA, 512, vec![2; 1024]);
+            usb.read_lba(512, vec![2; 1024]);
+            usb.transfer(opcode::WRITE_LBA, 65540, vec![3; 512]);
         }
         let verified = RefCell::new(Vec::new());
         let unchecked = RefCell::new(Vec::new());
@@ -246,15 +283,64 @@ fn restricted_update_rechecks_misc_and_verifies_readable_bytes_of_both_slots() {
             _ => {}
         });
         if changed {
-            assert!(result.unwrap_err().to_string().contains("слот изменился"));
+            assert!(result.unwrap_err().to_string().contains("изменился план"));
         } else {
             result.unwrap();
             assert_eq!(verified.into_inner(), ["boot_a"]);
             assert_eq!(
                 unchecked.into_inner(),
-                ["system_a", "vbmeta_a", "system_b", "boot_b", "vbmeta_b"]
+                ["system_b", "boot_b", "vbmeta_b", "system_a", "vbmeta_a"]
             );
         }
+    }
+}
+
+#[test]
+fn firstgen_repair_writes_and_verifies_exactly_one_misc_sector() {
+    let raw = synth_gpt(&[("misc", 24576, 2048)]);
+    let gpt = crate::gpt::Gpt::parse(&raw).unwrap();
+    for mismatch in [false, true] {
+        let mut usb = Script::default();
+        usb.read_lba(1, raw.clone());
+        usb.read_lba(24580, ab_sector([0; 3], [0; 3]));
+        let mut expected = ab_sector([15, 7, 0], [14, 7, 0]);
+        usb.transfer(opcode::WRITE_LBA, 24580, expected.clone());
+        if mismatch {
+            expected[511] ^= 1;
+        }
+        usb.read_lba(24580, expected);
+        let verified = std::cell::Cell::new(false);
+        let result = write_firstgen_priorities(&mut usb.session(), &gpt, &|ev| match ev {
+            Progress::Verified { name } => {
+                assert_eq!(name, "misc");
+                verified.set(true);
+            }
+            Progress::Unverified { .. } => panic!("misc must be fully readable"),
+            _ => {}
+        });
+        assert_eq!(result.is_ok(), !mismatch);
+        assert_eq!(verified.get(), !mismatch);
+    }
+}
+
+#[test]
+fn firstgen_repair_rechecks_gpt_and_raw_priorities_before_the_final_write() {
+    let raw = synth_gpt(&[("misc", 24576, 2048)]);
+    let gpt = crate::gpt::Gpt::parse(&raw).unwrap();
+    let mut invalid = ab_sector([0; 3], [0; 3]);
+    invalid[28] ^= 1;
+    for sector in [None, Some(invalid), Some(ab_sector([0; 3], [1, 0, 0]))] {
+        let mut usb = Script::default();
+        if let Some(bytes) = sector {
+            usb.read_lba(1, raw.clone());
+            usb.read_lba(24580, bytes);
+        } else {
+            usb.read_lba(1, synth_gpt(&[("misc", 24577, 2048)]));
+        }
+        let result = write_firstgen_priorities(&mut usb.session(), &gpt, &|ev| {
+            panic!("unexpected write {ev:?}")
+        });
+        assert!(result.is_err());
     }
 }
 

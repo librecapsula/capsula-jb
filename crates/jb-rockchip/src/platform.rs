@@ -18,9 +18,10 @@ use jb_core::backend::{Backend, ConnectError, DeviceDisconnected};
 use jb_core::backup::Format;
 use jb_core::backup_catalog::{self as catalog, BackupManifest};
 use jb_core::config::Config;
-use jb_core::firmware::{BootSlot, FirmwareInfo};
+use jb_core::firmware::FirmwareInfo;
 use jb_core::format::humansize;
 use jb_core::model::Model;
+use jb_core::ota::{FirstgenBoot, Update};
 use jb_core::overlay::{JailbreakStatus, Overlay};
 use jb_core::progress::{ProgressFn, UserCancelled, WaitTimeout};
 use jb_core::scenario::{Platform, RestoreSet};
@@ -72,28 +73,54 @@ fn recheck_gpt<T: rockusb::Transport>(
     Ok(())
 }
 
-/// In first-generation mode the board is known. Only GPT and misc are needed.
-fn read_firstgen_slot<T: rockusb::Transport>(
+/// The A/B record starts at byte 2048 in misc. Only its sector may be changed.
+fn firstgen_repair<T: rockusb::Transport>(
     session: &mut rockusb::LoaderSession<T>,
-    progress: ProgressFn,
-) -> Result<(crate::gpt::Gpt, BootSlot)> {
-    let (gpt, _) = crate::session::read_gpt(session, progress).map_err(device_error)?;
-    let misc = crate::firmware::partition(&gpt, "misc")?;
+    gpt: &crate::gpt::Gpt,
+) -> Result<Option<(u32, [u8; crate::gpt::LBA_SIZE])>> {
+    const AB_SECTOR: u32 = 2048 / crate::gpt::LBA_SIZE as u32;
+    let misc = crate::firmware::partition(gpt, "misc")?;
+    anyhow::ensure!(misc.sectors > u64::from(AB_SECTOR), "короткий раздел misc");
+    let lba = misc.first_lba as u32 + AB_SECTOR;
     anyhow::ensure!(
-        misc.last_lba < u64::from(crate::backup::GUARD_LBA),
-        "misc вне доступной области чтения"
+        lba < crate::backup::GUARD_LBA,
+        "запись A/B вне доступной области чтения"
     );
-    let slot = crate::firmware::read_slot(&gpt, |lba, buf| {
-        session.read_lba(lba, buf).map_err(device_error)
-    })?;
-    Ok((gpt, slot))
+    let mut sector = [0; crate::gpt::LBA_SIZE];
+    session.read_lba(lba, &mut sector).map_err(device_error)?;
+    Ok(crate::firmware::firstgen_ab_repair(&sector)?.map(|bytes| (lba, bytes)))
 }
 
-/// Confirm the live selection again after download and before the first write.
+fn read_firstgen_boot<T: rockusb::Transport>(
+    session: &mut rockusb::LoaderSession<T>,
+    progress: ProgressFn,
+) -> Result<(crate::gpt::Gpt, FirstgenBoot)> {
+    let (gpt, _) = crate::session::read_gpt(session, progress).map_err(device_error)?;
+    let boot = if firstgen_repair(session, &gpt)?.is_some() {
+        FirstgenBoot::RestorePriorities
+    } else {
+        FirstgenBoot::Preserve
+    };
+    Ok((gpt, boot))
+}
+
+/// Rebuild the patch from the current sector so no stale bytes are written back.
+fn write_firstgen_priorities<T: rockusb::Transport>(
+    session: &mut rockusb::LoaderSession<T>,
+    gpt: &crate::gpt::Gpt,
+    progress: ProgressFn,
+) -> Result<()> {
+    recheck_gpt(session, gpt)?;
+    let (lba, bytes) =
+        firstgen_repair(session, gpt)?.context("приоритеты изменились, запись misc отменена")?;
+    crate::flash::write_verified(session, lba, "misc", &bytes, true, progress).map_err(device_error)
+}
+
+/// Recheck the confirmed plan after download and before the first write.
 fn write_update<T: rockusb::Transport>(
     session: &mut rockusb::LoaderSession<T>,
     gpt: &crate::gpt::Gpt,
-    update: &jb_core::ota::Update,
+    update: &Update,
     images: &[crate::rkfw::Image<'_>],
     progress: ProgressFn,
 ) -> Result<()> {
@@ -102,13 +129,20 @@ fn write_update<T: rockusb::Transport>(
         prepare_full_read(session, progress)?;
     }
     recheck_gpt(session, gpt)?;
-    let active = crate::firmware::read_slot(gpt, |lba, buf| {
-        session.read_lba(lba, buf).map_err(device_error)
-    })?;
-    anyhow::ensure!(
-        active == update.slot(),
-        "активный слот изменился после подготовки плана, обновление остановлено"
-    );
+    if let Some(expected) = update.active_slot() {
+        let active = crate::firmware::read_slot(gpt, |lba, buf| {
+            session.read_lba(lba, buf).map_err(device_error)
+        })?;
+        anyhow::ensure!(
+            active == expected,
+            "активный слот изменился после подготовки плана, обновление остановлено"
+        );
+    } else {
+        anyhow::ensure!(
+            firstgen_repair(session, gpt)?.is_some() == update.repairs_misc(),
+            "изменился план восстановления приоритетов в misc, обновление остановлено"
+        );
+    }
     for image in images {
         crate::flash::write_verified(
             session,
@@ -285,15 +319,25 @@ impl Platform for Rockchip {
         self.device.as_ref().is_some_and(|dev| !dev.usbplug)
     }
 
-    fn firstgen_slot(&mut self, progress: ProgressFn) -> Result<BootSlot> {
+    fn firstgen_boot(&mut self, progress: ProgressFn) -> Result<FirstgenBoot> {
         let dev = self.device.as_mut().context(DeviceDisconnected)?;
         anyhow::ensure!(
             dev.firstgen && !dev.usbplug,
             "ожидалась Капсула первого поколения"
         );
-        let (gpt, slot) = read_firstgen_slot(&mut dev.session, progress)?;
+        let (gpt, boot) = read_firstgen_boot(&mut dev.session, progress)?;
         self.gpt = Some(gpt);
-        Ok(slot)
+        Ok(boot)
+    }
+
+    fn repair_firstgen_boot(&mut self, progress: ProgressFn) -> Result<()> {
+        let dev = self.device.as_mut().context(DeviceDisconnected)?;
+        anyhow::ensure!(
+            dev.firstgen && !dev.usbplug,
+            "ожидалась Капсула первого поколения"
+        );
+        let gpt = self.gpt.as_ref().context("GPT не прочитан")?;
+        write_firstgen_priorities(&mut dev.session, gpt, progress)
     }
 
     fn read_data(&mut self, progress: ProgressFn) -> Result<Vec<u8>> {
@@ -348,7 +392,7 @@ impl Platform for Rockchip {
         progress: ProgressFn,
     ) -> Result<u64> {
         let dev = self.device.as_mut().context(DeviceDisconnected)?;
-        // Reuse the GPT read with misc during first-generation slot selection.
+        // Reuse the GPT read with the first-generation A/B record.
         if !dev.firstgen {
             let (gpt, _) = crate::session::read_gpt(&mut dev.session, progress)
                 .map_err(device_error)
@@ -385,7 +429,7 @@ impl Platform for Rockchip {
 
     fn update_firmware(
         &mut self,
-        update: &jb_core::ota::Update,
+        update: &Update,
         backup: Option<&catalog::BackupEntry>,
         progress: ProgressFn,
     ) -> Result<()> {

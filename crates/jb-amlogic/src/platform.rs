@@ -495,7 +495,9 @@ impl Platform for Amlogic {
     ) -> Result<()> {
         let entry = entry.context("для обновления Мини нужен бэкап")?;
         let env = self.env_raw.as_deref().context(DeviceDisconnected)?;
-        let slot = update.slot();
+        let slot = update
+            .active_slot()
+            .context("для обновления Мини нужен активный слот")?;
         anyhow::ensure!(
             crate::firmware::active_slot(capture::environment_text(env)?)? == slot,
             "активный слот изменился после проверки прошивки, обновление остановлено"

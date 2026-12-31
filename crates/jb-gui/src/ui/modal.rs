@@ -9,7 +9,7 @@ use jb_core::firmware::REQUIRED_VERSION;
 use jb_core::format::humansize;
 use jb_core::model::Model;
 use jb_core::progress::AdbStatus;
-use jb_core::scenario::{DataAction, WriteKind, WritePlan};
+use jb_core::scenario::{DataAction, MISC_REPAIR_NOTICE, WriteKind, WritePlan};
 use std::net::Ipv4Addr;
 
 fn wifi_access(app: &App, ip: Ipv4Addr, copied: Option<Focus>) -> View<'static> {
@@ -71,6 +71,9 @@ fn write_body<'a>(app: &App, plan: &'a WritePlan) -> Column<'a, Message> {
                 ))
                 .font(BOLD),
             });
+            if update.repairs_misc() {
+                body = body.push(text(MISC_REPAIR_NOTICE).style(WARNING.text()));
+            }
         }
         let (effect, tone) = match (plan.data, app.settings.wifi.is_some()) {
             (DataAction::Format, _) => ("Все данные и сети Wi-Fi будут удалены", DANGER),

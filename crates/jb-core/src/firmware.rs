@@ -145,10 +145,19 @@ impl FirmwareInfo {
         }
     }
 
+    pub(crate) fn from_devinfo(active_slot: BootSlot, data: &[u8]) -> Result<Self> {
+        let (platform, fw_version) = Self::devinfo_fields(data)?;
+        Ok(Self {
+            active_slot,
+            platform: platform.into(),
+            fw_version: fw_version.into(),
+        })
+    }
+
     /// In the stock devinfo ELF, each string literal immediately precedes
     /// its printf format (with optional NUL padding). The order of the
     /// fields changed between releases. Match exact formats independently.
-    pub(crate) fn from_devinfo(active_slot: BootSlot, data: &[u8]) -> Result<Self> {
+    pub(crate) fn devinfo_fields(data: &[u8]) -> Result<(&str, &str)> {
         ensure!(
             data.starts_with(b"\x7fELF") && data.len() as u64 <= MAX_DEVINFO_SIZE,
             "неизвестный формат {DEVINFO}"
@@ -165,11 +174,7 @@ impl FirmwareInfo {
             valid_token(fw) && digits(major) && rest.starts_with(|c: char| c.is_ascii_digit()),
             "некорректная версия прошивки"
         );
-        Ok(Self {
-            active_slot,
-            platform: platform.into(),
-            fw_version: fw.into(),
-        })
+        Ok((platform, fw))
     }
 }
 

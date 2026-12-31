@@ -9,6 +9,7 @@ use jb_core::backend::{Backend, ConnectError};
 use jb_core::backup_catalog;
 use jb_core::firmware::{self, BootSlot, FirmwareInfo};
 use jb_core::model::Model;
+use jb_core::ota::FirstgenBoot;
 use jb_core::overlay::{JailbreakStatus, Overlay};
 use jb_core::progress::{Progress, ProgressFn};
 use jb_core::scenario::{BackupState, Platform, RecoverySource, RestoreSet};
@@ -23,7 +24,8 @@ enum Call {
     Backup,
     CheckFirmware,
     ReadFirmware,
-    FirstgenSlot,
+    InspectBoot,
+    RepairBoot,
     ReadJailbreak,
     ReadData,
     Measure,
@@ -73,7 +75,8 @@ struct Device {
     jailbreak: Option<JailbreakStatus>,
     restricted_loader: bool,
     firstgen: bool,
-    firstgen_slot: Option<BootSlot>,
+    firstgen_boot: Option<FirstgenBoot>,
+    fail_repair: bool,
     live_byte: u8,
     read_size: Option<usize>,
     fail_read: bool,
@@ -185,9 +188,21 @@ impl Platform for Device {
         self.restricted_loader
     }
 
-    fn firstgen_slot(&mut self, _: ProgressFn) -> Result<BootSlot> {
-        self.trace.push(Call::FirstgenSlot);
-        self.firstgen_slot.context("missing active slot")
+    fn firstgen_boot(&mut self, _: ProgressFn) -> Result<FirstgenBoot> {
+        self.trace.push(Call::InspectBoot);
+        self.firstgen_boot.context("invalid A/B record")
+    }
+
+    fn repair_firstgen_boot(&mut self, progress: ProgressFn) -> Result<()> {
+        self.trace.push(Call::RepairBoot);
+        progress(Progress::WriteStarted {
+            name: "misc".into(),
+        });
+        anyhow::ensure!(!self.fail_repair, "misc readback failed");
+        progress(Progress::Verified {
+            name: "misc".into(),
+        });
+        Ok(())
     }
 
     fn read_data(&mut self, _: ProgressFn) -> Result<Vec<u8>> {

@@ -21,8 +21,14 @@ pub struct Update {
 #[derive(Clone, Debug)]
 enum Source {
     Installed(FirmwareInfo),
-    // The stock loader can read the active slot, but not system.
-    FirstGeneration(BootSlot),
+    FirstGeneration(FirstgenBoot),
+}
+
+/// Both slots get the same firmware. Only the final misc write depends on A/B.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FirstgenBoot {
+    Preserve,
+    RestorePriorities,
 }
 
 impl Update {
@@ -36,9 +42,9 @@ impl Update {
     }
 
     /// All first-generation speakers use the Capsule-14 board.
-    pub fn firstgen(slot: BootSlot) -> Result<Self> {
+    pub fn firstgen(boot: FirstgenBoot) -> Result<Self> {
         Ok(Self {
-            source: Source::FirstGeneration(slot),
+            source: Source::FirstGeneration(boot),
             model: Model::Capsula,
             package: Package::new(Model::Capsula, "Capsule-14")?,
         })
@@ -49,27 +55,31 @@ impl Update {
     }
 
     pub fn verify_devinfo(&self, data: &[u8]) -> Result<()> {
-        self.package.verify_devinfo(self.slot(), data)
+        self.package.verify_devinfo(data)
     }
 
-    /// Active slot observed during planning, rechecked before writing.
-    pub fn slot(&self) -> BootSlot {
+    /// Only single-slot updates require a live selection.
+    pub fn active_slot(&self) -> Option<BootSlot> {
         match &self.source {
-            Source::Installed(info) => info.active_slot,
-            Source::FirstGeneration(slot) => *slot,
+            Source::Installed(info) => Some(info.active_slot),
+            Source::FirstGeneration(_) => None,
         }
     }
 
-    /// Write the inactive slot first when replacing both copies, so a
-    /// failure there leaves the currently selected firmware untouched.
     pub fn target_slots(&self) -> &'static [BootSlot] {
         use BootSlot::{A, B};
-        match (self.is_firstgen(), self.slot()) {
-            (true, A) => &[B, A],
-            (true, B) => &[A, B],
-            (false, A) => &[A],
-            (false, B) => &[B],
+        match self.active_slot() {
+            None => &[B, A],
+            Some(A) => &[A],
+            Some(B) => &[B],
         }
+    }
+
+    pub fn repairs_misc(&self) -> bool {
+        matches!(
+            self.source,
+            Source::FirstGeneration(FirstgenBoot::RestorePriorities)
+        )
     }
 
     pub fn source_version(&self) -> Option<&str> {
@@ -115,12 +125,12 @@ impl Update {
             Model::Capsula => self.platform(),
             Model::CapsulaMiniAmlogic => self.model.label(),
         };
-        let (version, target) = match self.source_version() {
-            Some(version) => (
-                format!("версия {version}"),
-                format!("активный слот {}", self.slot()),
+        let (version, target) = match &self.source {
+            Source::Installed(info) => (
+                format!("версия {}", info.fw_version),
+                format!("активный слот {}", info.active_slot),
             ),
-            None => ("текущая версия неизвестна".into(), "оба слота".into()),
+            Source::FirstGeneration(_) => ("текущая версия неизвестна".into(), "оба слота".into()),
         };
         format!(
             "{device} · {version}. Скачаю прошивку {REQUIRED_VERSION} с vcfw.vkcdn.ru ({}) и обновлю {target} ({parts}).",
@@ -253,13 +263,11 @@ impl Package {
         Ok(data)
     }
 
-    pub fn verify_devinfo(&self, slot: BootSlot, data: &[u8]) -> Result<()> {
-        let target = FirmwareInfo::from_devinfo(slot, data)?;
+    pub fn verify_devinfo(&self, data: &[u8]) -> Result<()> {
+        let (platform, version) = FirmwareInfo::devinfo_fields(data)?;
         ensure!(
-            target.platform == self.platform && target.fw_version == REQUIRED_VERSION,
-            "в пакете {} {}, ожидалась {} {REQUIRED_VERSION}",
-            target.platform,
-            target.fw_version,
+            platform == self.platform && version == REQUIRED_VERSION,
+            "в пакете {platform} {version}, ожидалась {} {REQUIRED_VERSION}",
             self.platform
         );
         Ok(())

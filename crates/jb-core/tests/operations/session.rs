@@ -336,7 +336,7 @@ fn update_consent_covers_the_slot_and_userdata_with_one_reboot() {
         );
         assert!(session.device_jailbreak().is_none());
         let update = plan.update.as_ref().unwrap();
-        assert_eq!(update.slot(), BootSlot::B);
+        assert_eq!(update.active_slot(), Some(BootSlot::B));
         assert_eq!(update.source_version(), Some("32.7-prod"));
         assert!(update.description().contains("Capsule-14"));
         assert!(update.description().contains("32.7-prod"));
@@ -489,16 +489,17 @@ fn firstgen_updates_both_slots_without_claiming_a_verified_version() {
         ..Params::default()
     };
     use BootSlot::{A, B};
-    for (slot, inactive, decision, fail_update) in [
-        (A, B, Decision::Abort, false),
-        (B, A, Decision::Proceed, true),
-        (A, B, Decision::Proceed, false),
-        (B, A, Decision::Proceed, false),
+    use jb_core::ota::FirstgenBoot::{Preserve, RestorePriorities};
+    for (boot, decision, fail_update) in [
+        (RestorePriorities, Decision::Abort, false),
+        (RestorePriorities, Decision::Proceed, true),
+        (Preserve, Decision::Proceed, false),
+        (RestorePriorities, Decision::Proceed, false),
     ] {
         let device = Device {
             restricted_loader: true,
             firstgen: true,
-            firstgen_slot: Some(slot),
+            firstgen_boot: Some(boot),
             fail_update,
             ..Default::default()
         };
@@ -515,13 +516,17 @@ fn firstgen_updates_both_slots_without_claiming_a_verified_version() {
         let Event::ConfirmRequested { plan, reply } = next(&session) else {
             panic!("missing first-generation OTA prompt")
         };
-        assert_eq!(trace.take(), [Call::FirstgenSlot, Call::Measure]);
+        assert_eq!(trace.take(), [Call::InspectBoot, Call::Measure]);
         assert!(plan.backup.is_none());
         assert_eq!(plan.data, DataAction::Format);
         assert!(plan.summary().contains("OTA 44.90 · оба слота"));
+        let repair = boot == RestorePriorities;
+        assert_eq!(plan.summary().contains("misc"), repair);
+        assert_eq!(plan.mode.contains("misc"), repair);
         let update = plan.update.unwrap();
-        assert_eq!(update.slot(), slot);
-        assert_eq!(update.target_slots(), [inactive, slot]);
+        assert_eq!(update.active_slot(), None);
+        assert_eq!(update.target_slots(), [B, A]);
+        assert_eq!(update.repairs_misc(), repair);
         assert_eq!(update.source_version(), None);
         assert_eq!(update.platform(), "Capsule-14");
         let description = update.description();
@@ -543,7 +548,7 @@ fn firstgen_updates_both_slots_without_claiming_a_verified_version() {
                 base: None,
                 adbd: false,
             },
-            Call::Update(inactive),
+            Call::Update(B),
         ];
         if fail_update {
             assert!(
@@ -554,14 +559,22 @@ fn firstgen_updates_both_slots_without_claiming_a_verified_version() {
         } else {
             let message = result.unwrap().unwrap().message;
             assert!(message.contains("system_a") && message.contains("system_b"));
-            expected.extend([Call::Update(slot), Call::Write, Call::Reboot]);
+            assert_eq!(
+                message.contains("Приоритеты загрузки восстановлены"),
+                repair
+            );
+            expected.extend([Call::Update(A), Call::Write]);
+            if repair {
+                expected.push(Call::RepairBoot);
+            }
+            expected.push(Call::Reboot);
         }
         assert_eq!(calls, expected);
     }
 }
 
 #[test]
-fn firstgen_requires_a_known_slot_before_confirmation() {
+fn firstgen_requires_valid_metadata_before_confirmation() {
     let device = Device {
         restricted_loader: true,
         firstgen: true,
@@ -576,7 +589,46 @@ fn firstgen_requires_a_known_slot_before_confirmation() {
         ..Default::default()
     }));
     finished(&session).unwrap_err();
-    assert_eq!(trace.take(), [Call::FirstgenSlot]);
+    assert_eq!(trace.take(), [Call::InspectBoot]);
+}
+
+#[test]
+fn firstgen_never_activates_a_partial_install_or_reboots_after_failed_repair() {
+    for fail_write in [true, false] {
+        let device = Device {
+            restricted_loader: true,
+            firstgen: true,
+            firstgen_boot: Some(jb_core::ota::FirstgenBoot::RestorePriorities),
+            fail_write,
+            fail_repair: !fail_write,
+            ..Default::default()
+        };
+        let trace = device.trace.clone();
+        let session = Session::spawn(Box::new(device), None);
+        connected(&session);
+        session.command(Command::Jailbreak(Params {
+            no_backup: true,
+            format_userdata: true,
+            adbd: false,
+            ..Params::default()
+        }));
+        let Event::ConfirmRequested { reply, .. } = next(&session) else {
+            panic!("missing first-generation OTA prompt")
+        };
+        reply.send(Decision::Proceed).unwrap();
+        if fail_write {
+            assert!(matches!(
+                next(&session),
+                Event::Progress(Progress::TransferProgress { .. })
+            ));
+        }
+        let error = completed(&session).1.unwrap_err();
+        assert!(error.is::<jb_core::session::WriteInterrupted>());
+        let calls = trace.take();
+        assert!(calls.contains(&Call::Write));
+        assert_eq!(calls.contains(&Call::RepairBoot), !fail_write);
+        assert!(!calls.contains(&Call::Reboot));
+    }
 }
 
 #[test]

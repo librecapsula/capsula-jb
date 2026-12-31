@@ -184,7 +184,10 @@ pub(crate) fn prepare(
     previous: &Rootfs,
     boot_size: usize,
 ) -> Result<Images> {
-    let images = build(data, update.slot(), previous, boot_size)?;
+    let slot = update
+        .active_slot()
+        .context("для обновления Мини нужен активный слот")?;
+    let images = build(data, slot, previous, boot_size)?;
     update.verify_devinfo(&crate::firmware::read_devinfo(&images.system)?)?;
     Ok(images)
 }
@@ -205,7 +208,7 @@ pub(crate) fn stock_slot(
         image_seq: 0,
     };
     let images = build(data, slot, &stock, boot_size)?;
-    package.verify_devinfo(slot, &crate::firmware::read_devinfo(&images.system)?)?;
+    package.verify_devinfo(&crate::firmware::read_devinfo(&images.system)?)?;
     Ok(images)
 }
 
