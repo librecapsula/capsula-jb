@@ -57,7 +57,7 @@ struct Cli {
     #[arg(long, global = true)]
     yes: bool,
 
-    /// Сохранить отчёт для GitHub в новый файл
+    /// Сохранить сводку и полный журнал сеанса для GitHub в новый файл
     #[arg(long, value_name = "FILE", global = true)]
     report: Option<PathBuf>,
 
@@ -147,7 +147,7 @@ fn main() -> anyhow::Result<()> {
     let pause = !cli.cli;
     // The logger comes first: all output, including the final error,
     // goes through it.
-    logging::init();
+    let log = logging::init(cli.report.is_some());
     if let Some(cwd) = win_drv::fix_cwd_if_system32() {
         log::info!("рабочий каталог: {}", cwd.display());
     }
@@ -159,13 +159,18 @@ fn main() -> anyhow::Result<()> {
     // The scenario lives in an inner function: neither `?` nor `bail!`
     // inside it lets an error slip past the interception below
     // (otherwise the runtime prints «Error: …» without a timestamp).
-    let result = run(cli, wait);
+    let mut export = None;
+    let result = run(cli, wait, &mut export);
     if let Err(e) = &result {
         if e.is::<UserCancelled>() {
             log::info!("{e:#}");
         } else {
             log::error!("{e:?}");
         }
+    }
+    // Include the final error or cancellation, but not the export's own path.
+    if let Some(export) = export {
+        export.finish(log.try_iter());
     }
     // Launched from a normal console, Windows elevates the tool into a
     // NEW console window (see the UAC manifest note in .cargo/config.toml);
@@ -236,7 +241,7 @@ impl Cli {
 /// the return value (intercepted in main and logged with a timestamp).
 /// The scenario runs on the session worker thread; this loop is the
 /// UI side: progress bars, confirmations, the final result.
-fn run(cli: Cli, wait: Option<Duration>) -> anyhow::Result<()> {
+fn run(cli: Cli, wait: Option<Duration>, export: &mut Option<ReportFile>) -> anyhow::Result<()> {
     cli.validate()?;
     let command = match cli.command {
         Some(Command::Monitor) => return monitor_bus(),
@@ -272,7 +277,7 @@ fn run(cli: Cli, wait: Option<Duration>) -> anyhow::Result<()> {
     };
     // Reserve a new file before USB work. An export error after a completed
     // write must not suggest repeating the operation.
-    let mut export = cli
+    *export = cli
         .report
         .as_deref()
         .map(|path| ReportFile::create(path, model, &command))
@@ -280,39 +285,37 @@ fn run(cli: Cli, wait: Option<Duration>) -> anyhow::Result<()> {
     let session = Session::spawn(backend::for_model(model), wait);
     let restricted_error = restricted_loader_error(&command);
     session.command(command);
-    let result = handle_events(session.events(), cli.yes, restricted_error, export.as_mut());
-    if let Some(export) = export {
-        export.finish();
-    }
-    result
+    handle_events(session.events(), cli.yes, restricted_error, export.as_mut())
 }
 
-struct ReportFile<'a> {
-    path: &'a Path,
+struct ReportFile {
+    path: PathBuf,
     file: std::fs::File,
     model: Model,
     report: jb_core::report::Report,
 }
 
-impl<'a> ReportFile<'a> {
-    fn create(path: &'a Path, model: Model, command: &SessionCommand) -> anyhow::Result<Self> {
+impl ReportFile {
+    fn create(path: &Path, model: Model, command: &SessionCommand) -> anyhow::Result<Self> {
         let file = std::fs::File::create_new(path)
             .with_context(|| format!("не удалось создать новый файл отчёта {}", path.display()))?;
         let mut report = jb_core::report::Report::default();
         report.begin(command);
         Ok(Self {
-            path,
+            path: path.to_owned(),
             file,
             model,
             report,
         })
     }
 
-    fn finish(mut self) {
+    fn finish(mut self, lines: impl Iterator<Item = String>) {
         use std::io::Write;
-        match writeln!(self.file, "{}", self.report.text(self.model, "CLI")) {
+        let log = lines.collect::<Vec<_>>().join("\n");
+        let text = self.report.text_with_log(self.model, "CLI", &log);
+        match writeln!(self.file, "{text}") {
             Ok(()) => {
-                log::info!(target: logging::PROMPT, "Отчёт для GitHub сохранён в {}", self.path.display())
+                log::info!(target: logging::PROMPT, "Отчёт для GitHub сохранён в {}. Перед публикацией проверьте журнал на наличие личных данных.", self.path.display())
             }
             Err(error) => {
                 log::error!(target: logging::PROMPT, "Не удалось сохранить отчёт. {error}")
@@ -325,7 +328,7 @@ fn handle_events(
     events: impl IntoIterator<Item = Event>,
     yes: bool,
     restricted_error: Option<&str>,
-    mut export: Option<&mut ReportFile<'_>>,
+    mut export: Option<&mut ReportFile>,
 ) -> anyhow::Result<()> {
     let p = progress::CliProgress::new();
     // Keep the actionable prompt error (e.g. non-interactive stdin) while
@@ -727,7 +730,7 @@ mod tests {
     }
 
     #[test]
-    fn yes_does_not_retry_and_the_report_excludes_the_local_error() -> anyhow::Result<()> {
+    fn yes_does_not_retry_and_the_report_keeps_the_masked_error() -> anyhow::Result<()> {
         let tmp = CaptureDirectory::create(&std::env::temp_dir(), "capsula-report")?;
         let path = tmp.path().join("issue.txt");
         let create = || ReportFile::create(&path, Model::Capsula, &SessionCommand::Restore);
@@ -736,7 +739,7 @@ mod tests {
         let events = [
             Event::Connecting,
             Event::ConnectFailed {
-                why: "PRIVATE USB info".into(),
+                why: "USB timeout, S/N 123456PRIVATE".into(),
                 reply,
             },
             Event::Finished(Err(UserCancelled.into())),
@@ -744,10 +747,20 @@ mod tests {
         let error = handle_events(events, true, None, Some(&mut export)).unwrap_err();
         assert_eq!(answer.try_recv()?, Decision::Abort);
         assert!(error.to_string().contains("PRIVATE"));
-        export.finish();
+        export.finish(
+            [
+                "01:02:03.456 INFO  Looking for USB".to_owned(),
+                format!("01:02:04.567 ERROR {error}"),
+            ]
+            .into_iter(),
+        );
         assert!(create().is_err());
         let report = fs::read_to_string(path)?;
         assert!(report.contains("CLI") && report.contains("Ошибка подключения"));
+        assert!(report.contains("01:02:03.456 INFO  Looking for USB"));
+        assert!(
+            report.contains("01:02:04.567 ERROR Подключение не удалось. USB timeout, S/N 123456…")
+        );
         assert!(!report.contains("PRIVATE"));
         fs::remove_dir_all(tmp.path())?;
         Ok(())

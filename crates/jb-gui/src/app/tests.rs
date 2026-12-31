@@ -141,16 +141,14 @@ fn waiting_after_consent_can_be_cancelled_before_the_first_write() {
     let (progress, events) = channel();
     let wait = DeviceWait::begin("read", &|ev| progress.send(Event::Progress(ev)).unwrap());
     app.on_session_event(events.try_recv().unwrap());
+    app.journal.extend(std::iter::once("USB timeout".into()));
     app.activate(Focus::BackToModels);
     assert_eq!(app.screen, Screen::ModelSelect);
     assert!(wait.check().unwrap_err().is::<UserCancelled>());
     assert!(app.journal.has_report());
-    assert!(
-        app.journal
-            .report
-            .text(app.selected_model, "GUI")
-            .contains("отмена")
-    );
+    app.activate(Focus::Report);
+    let preview = app.report_preview.as_deref().unwrap();
+    assert!(preview.contains("отмена") && preview.contains("USB timeout"));
 }
 
 #[test]
@@ -864,21 +862,35 @@ fn inspecting_a_device_cannot_lose_a_draft_or_focus_a_destructive_action() {
 }
 
 #[test]
-fn report_copies_the_visible_snapshot_and_never_the_local_journal() {
+fn report_copies_the_visible_log_snapshot_and_keeps_the_original_local() {
     let mut app = test_app();
     app.screen = Screen::Waiting;
-    app.journal.extend(std::iter::once("PRIVATE".into()));
+    let line = "12:34:56.789 ERROR USB timeout for SERIAL-PRIVATE\nfailed reading /mnt/private/SERIAL-PRIVATE/boot_a.img";
+    app.journal.extend(std::iter::once(line.into()));
+    app.on_session_event(Event::DeviceConnected {
+        identity: mini("SERIAL-PRIVATE"),
+    });
+    app.on_session_event(Event::BackupState(BackupState::Complete {
+        dir: "/mnt/private/SERIAL-PRIVATE".into(),
+    }));
     assert!(!app.can_read_journal());
     app.activate(Focus::Journal);
     assert!(app.can_read_journal());
     app.activate(Focus::Report);
     let shown = app.report_preview.clone().unwrap();
+    assert!(shown.contains("S/N SERIAL…"));
+    assert!(
+        shown.contains("12:34:56.789 ERROR USB timeout for SERIAL…")
+            && shown.contains("boot_a.img")
+    );
+    assert!(!shown.contains("/mnt/private"));
     app.on_session_event(Event::Connecting);
+    app.journal.extend(std::iter::once("later".into()));
     assert!(!app.enabled(Focus::CopyFull) && !shown.contains("PRIVATE"));
     app.activate(Focus::CopyReport);
     assert_eq!(app.clipboard.take().unwrap(), shown);
     app.on_key(Key::Named(Named::Escape), Modifiers::default());
     assert!(app.report_preview.is_none() && !app.quit);
     app.activate(Focus::CopyFull);
-    assert_eq!(app.clipboard.as_deref(), Some("PRIVATE"));
+    assert_eq!(app.clipboard.unwrap(), format!("{line}\nlater"));
 }

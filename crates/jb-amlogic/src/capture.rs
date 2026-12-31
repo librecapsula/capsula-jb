@@ -464,7 +464,7 @@ fn manifest_for(dir: &Path, serial: &str) -> anyhow::Result<Manifest> {
     let stored = serial_number(&raw)?;
     ensure!(
         dir.file_name().and_then(|n| n.to_str()) == Some(serial) && stored == serial,
-        "каталог {} принадлежит колонке {stored}, а на шине {serial}",
+        "каталог {} принадлежит колонке с S/N {stored}, а на шине S/N {serial}",
         dir.display()
     );
     ensure!(
@@ -1011,7 +1011,7 @@ fn drive(
         })?;
         if live_serial != stored_serial {
             return Err(DriveError::fatal(anyhow::anyhow!(
-                "после переподключения на шине другая колонка ({live_serial} вместо {stored_serial}) — \
+                "после переподключения на шине другая колонка (S/N {live_serial} вместо S/N {stored_serial}) — \
                  продолжать захват нельзя"
             )));
         }

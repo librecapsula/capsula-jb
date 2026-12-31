@@ -352,7 +352,7 @@ pub(super) fn settings<'a>(app: &App, draft: &'a AdvancedSettings) -> View<'a> {
         let password_hint = if draft.has_saved_key(&app.settings) {
             "Пусто — оставить прежний ключ"
         } else {
-            "От 8 до 63 байт"
+            "От 8 до 63 символов"
         };
         let ssid = column![
             text("Имя сети (SSID)").font(BOLD).size(14),
@@ -379,18 +379,15 @@ pub(super) fn settings<'a>(app: &App, draft: &'a AdvancedSettings) -> View<'a> {
         ]
         .width(Fill)
         .spacing(5);
-        let effect = if draft.format_userdata || app.restricted_loader() {
-            "После очистки останется только эта сеть."
-        } else {
-            "Эта сеть получит приоритет. Остальные сети сохранятся."
-        };
-        body = body.push(
-            column![
-                row![ssid, password].spacing(12),
-                text(effect).size(14).style(MUTED.text()),
-            ]
-            .spacing(5),
-        );
+        let mut wifi = column![row![ssid, password].spacing(12)].spacing(5);
+        if draft.format_userdata || app.restricted_loader() {
+            wifi = wifi.push(
+                text("После очистки останется только эта сеть.")
+                    .size(14)
+                    .style(MUTED.text()),
+            );
+        }
+        body = body.push(wifi);
     }
     let mut once = column![
         text("Только для этой прошивки").font(BOLD),
@@ -434,13 +431,12 @@ pub(super) fn settings<'a>(app: &App, draft: &'a AdvancedSettings) -> View<'a> {
     if let Some(error) = draft.error {
         footer = footer.push(text(error.to_string()).size(14).style(DANGER.text()));
     }
-    if draft.wifi || app.settings.wifi.is_some() {
-        let storage = if draft.wifi {
-            "Ключ Wi-Fi сохранится на этом компьютере."
-        } else {
-            "Ключ Wi-Fi будет удалён из настроек этой колонки на компьютере."
-        };
-        footer = footer.push(text(storage).size(14).style(MUTED.text()));
+    if !draft.wifi && app.settings.wifi.is_some() {
+        footer = footer.push(
+            text("Ключ Wi-Fi будет удалён из настроек этой колонки на компьютере.")
+                .size(14)
+                .style(MUTED.text()),
+        );
     }
     let actions = row![
         action(app, Focus::CancelSettings, "Отмена", MUTED),

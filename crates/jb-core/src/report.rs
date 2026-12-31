@@ -1,5 +1,6 @@
-//! Public issue summary. Never copy free-form log lines, USB responses,
-//! paths, network values, or nested error messages into this output.
+//! Issue reports contain a structured summary and the masked session log.
+mod mask;
+
 use crate::backend::DeviceDisconnected;
 use crate::backup::InvalidBackup;
 use crate::firmware::{FirmwareError, RecoveryAvailable};
@@ -13,6 +14,7 @@ use std::collections::VecDeque;
 #[derive(Default)]
 pub struct Report {
     serial_prefix: Option<String>,
+    mask: mask::LogMask,
     stage: Option<&'static str>,
     writing: bool,
     planned_write: bool,
@@ -52,14 +54,8 @@ impl Report {
                 "Подключение".into()
             }
             Event::DeviceConnected { identity } => {
-                // Keep only the public prefix, even after the connection event
-                // rolls out of the last 100 lines.
-                let serial = &identity.serial;
-                self.serial_prefix = (serial.len() > 6
-                    && serial
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')))
-                .then(|| serial[..6].to_owned());
+                self.serial_prefix = mask::serial_prefix(&identity.serial).map(str::to_owned);
+                self.mask.remember_serial(&identity.serial);
                 if identity.restricted_loader {
                     "Подключено с ограниченным загрузчиком".into()
                 } else {
@@ -69,6 +65,9 @@ impl Report {
             Event::AttentionRequested { .. } => "Обнаружен ограниченный загрузчик".into(),
             Event::ConnectFailed { .. } => "Ошибка подключения".into(),
             Event::BackupState(state) => {
+                if let BackupState::Complete { dir } | BackupState::Invalid { dir, .. } = state {
+                    self.mask.hide(&dir.to_string_lossy());
+                }
                 let kind = match state {
                     BackupState::None => "нет",
                     BackupState::Incomplete => "не завершён",
@@ -178,6 +177,15 @@ impl Report {
         if self.lines.len() > 100 {
             self.lines.pop_front();
         }
+    }
+
+    pub fn text_with_log(&self, model: Model, client: &'static str, log: &str) -> String {
+        let mut text = self.text(model, client);
+        if !log.is_empty() {
+            text.push_str("\n\nЖурнал сеанса\n");
+            text.push_str(&self.mask.apply(log));
+        }
+        text
     }
 
     pub fn text(&self, model: Model, client: &'static str) -> String {

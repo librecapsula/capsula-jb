@@ -164,13 +164,7 @@ impl App {
         }
         match focus {
             Focus::Details => {
-                self.details
-                    || self.backup_dir().is_some()
-                    || self
-                        .session
-                        .as_ref()
-                        .and_then(Session::device_firmware)
-                        .is_some()
+                self.details || self.backup_dir().is_some() || self.device_platform().is_some()
             }
             Focus::RetryBackup => {
                 self.session.is_some()
@@ -306,7 +300,7 @@ impl App {
         match focus {
             Focus::Model(i) => {
                 self.selected_model = Model::ALL[i];
-                self.journal.report = Default::default();
+                self.journal = Default::default();
                 self.wait_for_device();
             }
             Focus::BackToModels => {
@@ -327,21 +321,26 @@ impl App {
                     .iter()
                     .position(|&m| m == self.selected_model)
                     .unwrap();
-                let mut report = std::mem::take(&mut self.journal.report);
-                report.record(&jb_core::session::Event::Finished(Err(
-                    jb_core::progress::UserCancelled.into(),
-                )));
+                self.journal
+                    .report
+                    .record(&jb_core::session::Event::Finished(Err(
+                        jb_core::progress::UserCancelled.into(),
+                    )));
                 *self = Self {
                     selected_model: self.selected_model,
                     focus: Focus::Model(selected),
+                    journal: std::mem::take(&mut self.journal),
                     ..Self::new(self.for_model, self.settings_dir.clone())
                 };
-                self.journal.report = report;
             }
             Focus::Help => self.help_open = !self.help_open,
             Focus::Journal => self.log_open = !self.log_open,
             Focus::Report => {
-                self.report_preview = Some(self.journal.report.text(self.selected_model, "GUI"));
+                self.report_preview = Some(self.journal.report.text_with_log(
+                    self.selected_model,
+                    "GUI",
+                    self.journal.full_log(),
+                ));
                 self.focus = Focus::ModalCancel;
             }
             Focus::CopyReport => {
@@ -349,7 +348,7 @@ impl App {
                 self.journal.copied(super::LogCopy::Report);
             }
             Focus::CopyFull => {
-                self.clipboard = Some(self.journal.content().text());
+                self.clipboard = Some(self.journal.full_log().to_owned());
                 self.journal.copied(super::LogCopy::Full);
             }
             Focus::Details => {

@@ -186,11 +186,16 @@ fn settings_read_the_device_without_a_backup_and_keep_it_when_the_manifest_chang
         let saved = session.backup_firmware().unwrap();
         assert_eq!(saved.active_slot, BootSlot::A);
         assert_eq!(saved.fw_version, version);
+        let slots = session.backup_slots().unwrap();
+        assert_eq!(slots.active_slot, Some(BootSlot::A));
+        assert_eq!(slots.version(BootSlot::A), Some(version));
+        assert_eq!(slots.version(BootSlot::B), Some("28.7-prod"));
         drop(reply); // Losing the UI must never imply consent.
         finished(&session).unwrap_err();
     }
     session.forget_backup();
     assert!(session.backup_firmware().is_none());
+    assert!(session.backup_slots().is_none());
     assert!(session.verified_backup().is_none());
     assert_eq!(session.device_firmware(), Some(live));
     assert_eq!(session.device_jailbreak(), Some(installed));
@@ -472,6 +477,7 @@ fn inspecting_an_existing_backup_verifies_the_whole_capture_before_caching() {
         (BackupState::Invalid { .. }, Err(_))
     ));
     assert!(session.backup_firmware().is_none());
+    assert!(session.backup_slots().is_none());
     catalog::publish_system(dir.path(), REQUIRED_VERSION);
     session.command(Command::InspectBackup);
     assert!(matches!(

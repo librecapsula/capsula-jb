@@ -338,7 +338,7 @@ fn connect_error(error: anyhow::Error) -> ConnectError {
 
 impl Backend for Amlogic {
     fn firmware_reader(&self) -> jb_core::firmware::Reader {
-        crate::firmware::read
+        crate::firmware::READER
     }
 
     fn name(&self) -> &'static str {
@@ -840,7 +840,7 @@ fn verify_reconnect_identity_bbt_with<S: PreflightSession>(
         .map_err(|e| PreflightError::Fatal(e.context("серийный номер после переподключения")))?;
     if fresh_serial != expected_serial {
         return Err(PreflightError::Fatal(anyhow!(
-            "после переподключения на шине другая колонка ({fresh_serial} вместо {expected_serial}) — \
+            "после переподключения на шине другая колонка (S/N {fresh_serial} вместо S/N {expected_serial}) — \
              продолжать нельзя"
         )));
     }

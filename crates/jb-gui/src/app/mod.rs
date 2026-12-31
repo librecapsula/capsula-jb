@@ -264,6 +264,13 @@ impl App {
         self.backup.as_ref().and_then(BackupState::dir)
     }
 
+    pub fn device_platform(&self) -> Option<String> {
+        if self.identity.as_ref()?.model != Model::Capsula {
+            return None;
+        }
+        Some(self.session.as_ref()?.device_firmware()?.platform)
+    }
+
     pub fn verified_backup(&self) -> Option<BackupInfo> {
         self.backup_dir()?;
         let (utc, size) = self.session.as_ref()?.verified_backup()?;

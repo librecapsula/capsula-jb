@@ -48,7 +48,7 @@ dependencies = [
 
 [[package]]
 name = "amlogic"
-version = "0.1.5"
+version = "0.2.0"
 dependencies = [
  "env_logger",
  "hex",
@@ -1773,7 +1773,7 @@ checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 
 [[package]]
 name = "jb-adb"
-version = "0.1.5"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "nusb",
@@ -1783,7 +1783,7 @@ dependencies = [
 
 [[package]]
 name = "jb-amlogic"
-version = "0.1.5"
+version = "0.2.0"
 dependencies = [
  "amlogic",
  "anyhow",
@@ -1802,7 +1802,7 @@ dependencies = [
 
 [[package]]
 name = "jb-cli"
-version = "0.1.5"
+version = "0.2.0"
 dependencies = [
  "amlogic",
  "anyhow",
@@ -1821,11 +1821,12 @@ dependencies = [
 
 [[package]]
 name = "jb-core"
-version = "0.1.5"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "hex",
  "log",
+ "regex",
  "ring",
  "semver",
  "serde",
@@ -1839,7 +1840,7 @@ dependencies = [
 
 [[package]]
 name = "jb-gui"
-version = "0.1.5"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "iced",
@@ -1854,7 +1855,7 @@ dependencies = [
 
 [[package]]
 name = "jb-rockchip"
-version = "0.1.5"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "cc",
@@ -3145,7 +3146,7 @@ dependencies = [
 
 [[package]]
 name = "rockusb"
-version = "0.1.5"
+version = "0.2.0"
 dependencies = [
  "env_logger",
  "hex",
@@ -4463,7 +4464,7 @@ dependencies = [
 
 [[package]]
 name = "win-drv"
-version = "0.1.5"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "windows-sys 0.59.0",

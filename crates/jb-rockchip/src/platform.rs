@@ -228,7 +228,7 @@ impl Default for Rockchip {
 
 impl Backend for Rockchip {
     fn firmware_reader(&self) -> jb_core::firmware::Reader {
-        crate::firmware::read
+        crate::firmware::READER
     }
 
     fn name(&self) -> &'static str {
@@ -267,7 +267,7 @@ impl Backend for Rockchip {
         let dev = self.connect_device(wait, progress)?;
         if !dev.usbplug {
             log::info!(
-                "{} {} (стоковый лоадер): полный бэкап невозможен — \
+                "{} S/N {} (стоковый лоадер): полный бэкап невозможен — \
                  маска 0xCC выше 32 МиБ, чтение userdata недоступно",
                 if dev.firstgen {
                     "первое поколение"
@@ -616,7 +616,7 @@ impl Rockchip {
                         // stock loader (330d re-entry) is accepted.
                         let notice = degraded_notice(&serial);
                         log::warn!(
-                            "полный бэкап невозможен: колонка {serial} не запускает \
+                            "полный бэкап невозможен: колонка с S/N {serial} не запускает \
                          загрузчик Capsula JB (первое поколение или несовместимая партия)"
                         );
                         self.prep = Prep::StockOnly { serial };
@@ -631,7 +631,7 @@ impl Rockchip {
                 // the consent was for another one — run the fresh flow
                 // for this column from scratch
                 log::warn!(
-                    "на шине другая колонка ({}, ждал {}): начинаю полный флоу заново",
+                    "на шине другая колонка (S/N {}, ожидался S/N {}). Начинаю подключение заново",
                     up.serial,
                     serial
                 );

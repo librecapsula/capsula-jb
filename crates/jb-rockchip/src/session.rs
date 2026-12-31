@@ -39,7 +39,7 @@ pub enum BringUpError {
     Usb(#[from] rockusb::Error),
     #[error("usbplug не запустился: BootROM отклонил лоадер")]
     LoaderRejected,
-    #[error("первое поколение/несовместимый BootROM ({serial}): полный бэкап невозможен")]
+    #[error("первое поколение/несовместимый BootROM (S/N {serial}): полный бэкап невозможен")]
     FirstGeneration { serial: String },
     #[error("время ожидания истекло — не удалось прочитать серийный номер в режиме загрузчика")]
     UnknownIdentity,
@@ -340,7 +340,7 @@ pub fn reattach<B: Bus>(
                 let seen = normalize_serial(bus.loader_serial());
                 if seen != serial {
                     return Err(UsbError::WrongMode(format!(
-                        "на шине другая колонка ({seen}), жду {serial}"
+                        "на шине другая колонка (S/N {seen}), жду S/N {serial}"
                     ))
                     .into());
                 }

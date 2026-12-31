@@ -1,15 +1,21 @@
-//! Read only the active Buildroot rootfs from the Mini's NAND or a capture.
+//! Inspect the active rootfs on the Mini's NAND and both slots in a capture.
 
 use anyhow::{Context, Result, bail, ensure};
 use jb_core::backup_catalog::BackupEntry;
-use jb_core::firmware::{BootSlot, DEVINFO, FirmwareInfo, MAX_DEVINFO_SIZE};
+use jb_core::firmware::{BootSlot, DEVINFO, FirmwareInfo, MAX_DEVINFO_SIZE, Reader};
 use ubifs::reader::Ubifs;
 use ubifs::ubi::{Dump, UbiGeometry};
 
+pub const READER: Reader = Reader {
+    active_slot: |entry| {
+        let env = entry.read_extra("env-text", amlogic::ENV_SIZE as u64)?;
+        active_slot(std::str::from_utf8(&env)?)
+    },
+    read_devinfo,
+};
+
 pub fn read(entry: &BackupEntry) -> Result<FirmwareInfo> {
-    let env = entry.read_extra("env-text", amlogic::ENV_SIZE as u64)?;
-    let slot = active_slot(std::str::from_utf8(&env)?)?;
-    FirmwareInfo::from_backup(entry, slot, read_devinfo)
+    READER.read_active(entry)
 }
 
 /// Unlike DTB probing, falling back to the other slot would silently

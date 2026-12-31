@@ -6,7 +6,7 @@ use super::{
 use crate::app::{App, Busy, DataMode, Focus};
 use iced::widget::{column, container, row, space, text};
 use iced::{Center, Fill};
-use jb_core::firmware::{FirmwareInfo, REQUIRED_VERSION};
+use jb_core::firmware::{BootSlot, FirmwareInfo, REQUIRED_VERSION};
 use jb_core::format::humansize;
 use jb_core::model::Model;
 use jb_core::overlay::JailbreakStatus;
@@ -82,7 +82,7 @@ pub(super) fn view(app: &App, compact: bool) -> View<'_> {
     let content = if app.busy != Busy::None {
         working(app)
     } else if app.details {
-        details(app, firmware.as_ref())
+        details(app)
     } else if app.backup_error() {
         damaged(app)
     } else {
@@ -164,7 +164,7 @@ fn preparation<'a>(app: &'a App, firmware: Option<&FirmwareInfo>, compact: bool)
             sheet = sheet.push(firmware_update(&info.fw_version).size(20));
         }
     } else if let Some(status) = marker {
-        let label = match status {
+        let label = match &status {
             JailbreakStatus::Current => Some("Джейлбрейк уже установлен".into()),
             JailbreakStatus::Different(v) => Some(format!("Установлен джейлбрейк версии {v}")),
             JailbreakStatus::Legacy => Some("Установлен джейлбрейк неизвестной версии".into()),
@@ -174,7 +174,17 @@ fn preparation<'a>(app: &'a App, firmware: Option<&FirmwareInfo>, compact: bool)
             _ => None,
         };
         if let Some(label) = label {
-            sheet = sheet.push(text(label).font(BOLD).size(20));
+            let mut heading = column![text(label).font(BOLD).size(20)].spacing(5);
+            if let Some(target) = status.available_update()
+                && app.can_prepare_flash()
+            {
+                heading = heading.push(
+                    text(format!("Можно обновить до версии {target}."))
+                        .size(15)
+                        .style(MUTED.text()),
+                );
+            }
+            sheet = sheet.push(heading);
         }
     }
     let (backup, tone) = if app.restricted_loader() {
@@ -303,8 +313,7 @@ fn damaged(app: &App) -> View<'_> {
     .into()
 }
 
-fn details<'a>(app: &'a App, firmware: Option<&FirmwareInfo>) -> View<'a> {
-    let id = app.identity.as_ref().unwrap();
+fn details(app: &App) -> View<'_> {
     let mut info = column![
         row![
             text("Сведения о колонке").size(21).font(BOLD),
@@ -314,12 +323,8 @@ fn details<'a>(app: &'a App, firmware: Option<&FirmwareInfo>) -> View<'a> {
         .align_y(Center),
     ]
     .spacing(12);
-    if let Some(f) = firmware {
-        let slot = match id.model {
-            Model::Capsula => format!("{}  ·  активный слот {}", f.platform, f.active_slot),
-            Model::CapsulaMiniAmlogic => format!("Активный слот {}", f.active_slot),
-        };
-        info = info.push(text(slot).size(14).style(MUTED.text()));
+    if let Some(platform) = app.device_platform() {
+        info = info.push(text(platform).size(14).style(MUTED.text()));
     }
     match &app.backup {
         Some(BackupState::Complete { dir }) => {
@@ -330,11 +335,17 @@ fn details<'a>(app: &'a App, firmware: Option<&FirmwareInfo>) -> View<'a> {
                 info = info
                     .push(text(format!("{}  ·  {}", saved.date, humansize(saved.size))).size(15));
             }
-            if let Some(f) = app.session.as_ref().and_then(|s| s.backup_firmware()) {
+            if let Some(slots) = app.session.as_ref().and_then(|s| s.backup_slots()) {
+                let active = match slots.active_slot {
+                    Some(slot) => format!("Активный слот {slot}"),
+                    None => "Активный слот неизвестен".into(),
+                };
+                let version = |slot| slots.version(slot).unwrap_or("версия неизвестна");
                 info = info.push(
                     text(format!(
-                        "Прошивка {}  ·  слот {}",
-                        f.fw_version, f.active_slot
+                        "Слот A — {}  ·  Слот B — {}  ·  {active}",
+                        version(BootSlot::A),
+                        version(BootSlot::B)
                     ))
                     .size(14),
                 );

@@ -70,19 +70,106 @@ pub struct RecoveryAvailable {
     pub size: u64,
 }
 
-/// A pure disk reader, independent of the connected backend and USB.
-pub type Reader = fn(&BackupEntry) -> Result<FirmwareInfo>;
+/// The boot selection and both system images come from disk, never from USB.
+#[derive(Clone, Copy)]
+pub struct Reader {
+    pub active_slot: fn(&BackupEntry) -> Result<BootSlot>,
+    pub read_devinfo: fn(&[u8]) -> Result<Vec<u8>>,
+}
+
+impl Reader {
+    pub fn read_active(self, entry: &BackupEntry) -> Result<FirmwareInfo> {
+        FirmwareInfo::from_backup(entry, (self.active_slot)(entry)?, self.read_devinfo)
+    }
+
+    /// A damaged or unrecognised filesystem must not hide the other slot
+    /// or the boot selection recorded in the backup.
+    pub fn inspect_slots(self, entry: &BackupEntry) -> BackupFirmware {
+        let read = |slot| optional(|| SlotFirmware::read(entry, slot, self.read_devinfo));
+        BackupFirmware {
+            active_slot: optional(|| (self.active_slot)(entry)),
+            slot_a: read(BootSlot::A),
+            slot_b: read(BootSlot::B),
+        }
+    }
+}
 
 /// Optional metadata cannot invalidate a backup or interrupt a session,
 /// even if a filesystem decoder panics on a malformed image.
 pub fn inspect(entry: &BackupEntry, reader: Reader) -> Option<FirmwareInfo> {
-    let result = std::panic::catch_unwind(|| reader(entry))
+    optional(|| reader.read_active(entry))
+}
+
+fn optional<T>(read: impl FnOnce() -> Result<T> + std::panic::UnwindSafe) -> Option<T> {
+    let result = std::panic::catch_unwind(read)
         .unwrap_or_else(|_| Err(anyhow::anyhow!("ошибка разбора образа")));
     match result {
         Ok(info) => Some(info),
         Err(e) => {
             log::warn!("не удалось определить прошивку из бэкапа: {e:#}");
             None
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct BackupFirmware {
+    pub active_slot: Option<BootSlot>,
+    slot_a: Option<SlotFirmware>,
+    slot_b: Option<SlotFirmware>,
+}
+
+impl BackupFirmware {
+    fn slot(&self, slot: BootSlot) -> Option<&SlotFirmware> {
+        match slot {
+            BootSlot::A => self.slot_a.as_ref(),
+            BootSlot::B => self.slot_b.as_ref(),
+        }
+    }
+
+    pub fn version(&self, slot: BootSlot) -> Option<&str> {
+        Some(&self.slot(slot)?.fw_version)
+    }
+
+    pub fn active(&self) -> Option<FirmwareInfo> {
+        let slot = self.active_slot?;
+        Some(self.slot(slot)?.clone().into_active(slot))
+    }
+}
+
+#[derive(Clone, Debug)]
+struct SlotFirmware {
+    platform: String,
+    fw_version: String,
+}
+
+impl SlotFirmware {
+    fn read(
+        entry: &BackupEntry,
+        slot: BootSlot,
+        read_devinfo: fn(&[u8]) -> Result<Vec<u8>>,
+    ) -> Result<Self> {
+        let partition = slot.system_partition();
+        entry
+            .read_image(partition, MAX_SYSTEM_SIZE)
+            .and_then(|image| read_devinfo(&image))
+            .and_then(|data| Self::from_devinfo(&data))
+            .context(partition)
+    }
+
+    fn from_devinfo(data: &[u8]) -> Result<Self> {
+        let (platform, fw_version) = FirmwareInfo::devinfo_fields(data)?;
+        Ok(Self {
+            platform: platform.into(),
+            fw_version: fw_version.into(),
+        })
+    }
+
+    fn into_active(self, active_slot: BootSlot) -> FirmwareInfo {
+        FirmwareInfo {
+            active_slot,
+            platform: self.platform,
+            fw_version: self.fw_version,
         }
     }
 }
@@ -115,12 +202,9 @@ impl FirmwareInfo {
         active_slot: BootSlot,
         read_devinfo: fn(&[u8]) -> Result<Vec<u8>>,
     ) -> Result<Self> {
-        let partition = active_slot.system_partition();
-        entry
-            .read_image(partition, MAX_SYSTEM_SIZE)
-            .and_then(|image| read_devinfo(&image))
-            .and_then(|data| Self::from_devinfo(active_slot, &data))
-            .with_context(|| format!("ACTIVE_SLOT={active_slot} ({partition})"))
+        SlotFirmware::read(entry, active_slot, read_devinfo)
+            .map(|info| info.into_active(active_slot))
+            .with_context(|| format!("ACTIVE_SLOT={active_slot}"))
     }
 
     /// Decode only bytes read from the active partition on this device.
@@ -146,12 +230,7 @@ impl FirmwareInfo {
     }
 
     pub(crate) fn from_devinfo(active_slot: BootSlot, data: &[u8]) -> Result<Self> {
-        let (platform, fw_version) = Self::devinfo_fields(data)?;
-        Ok(Self {
-            active_slot,
-            platform: platform.into(),
-            fw_version: fw_version.into(),
-        })
+        Ok(SlotFirmware::from_devinfo(data)?.into_active(active_slot))
     }
 
     /// In the stock devinfo ELF, each string literal immediately precedes

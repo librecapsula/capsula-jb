@@ -28,8 +28,12 @@ pub fn run(for_model: fn(Model) -> Box<dyn Backend>) -> anyhow::Result<()> {
         move |app: &mut App, message| {
             // The logger outlives sessions. Discard pending records from a
             // cancelled wait before starting another model's worker.
-            if app.screen == Screen::ModelSelect {
+            let selecting = app.screen == Screen::ModelSelect;
+            if selecting {
                 rx.try_iter().for_each(drop);
+            } else if matches!(message, Message::Activate(_) | Message::Key(..)) {
+                // A preview or clipboard action may arrive between two ticks.
+                app.journal.extend(rx.try_iter());
             }
             let previous = app.focus;
             let saving = matches!(message, Message::Activate(Focus::SaveSettings));
@@ -54,6 +58,10 @@ pub fn run(for_model: fn(Model) -> Box<dyn Backend>) -> anyhow::Result<()> {
                 }
                 Message::Key(key, modifiers) => app.on_key(key, modifiers),
                 Message::Close => app.request_quit(),
+            }
+            if !selecting && app.screen == Screen::ModelSelect {
+                // Capture the cancellation record before discarding late messages.
+                app.journal.extend(rx.try_iter());
             }
             if app.quit {
                 return iced::exit();

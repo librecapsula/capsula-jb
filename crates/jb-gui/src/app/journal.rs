@@ -14,6 +14,8 @@ pub enum LogCopy {
 #[derive(Default)]
 pub struct Journal {
     content: Content,
+    /// Only the editor rolls over. Keep the session in memory until the next model choice.
+    history: String,
     /// One record may span several editor lines.
     record_lines: VecDeque<usize>,
     /// Iced's cursor alone doesn't distinguish double and triple clicks.
@@ -23,6 +25,10 @@ pub struct Journal {
 }
 
 impl Journal {
+    pub(super) fn full_log(&self) -> &str {
+        &self.history
+    }
+
     pub fn has_report(&self) -> bool {
         !self.report.is_empty()
     }
@@ -67,6 +73,7 @@ impl Journal {
         if batch.is_empty() {
             return;
         }
+        self.history.push_str(&batch);
 
         // Append once per tick, without replacing the user's selection.
         let mut cursor = self.content.cursor();
@@ -105,4 +112,11 @@ fn journal_trims_whole_records_even_when_a_message_spans_multiple_lines() {
     let text = log.content().text();
     assert!(text.starts_with("строка 1\n"));
     assert!(text.ends_with(&format!("строка {LOG_CAP}\nпродолжение")));
+    let report = log
+        .report
+        .text_with_log(jb_core::model::Model::Capsula, "GUI", log.full_log());
+    let (_, history) = report.split_once("\n\nЖурнал сеанса\n").unwrap();
+    assert!(history.starts_with("строка 0\nпродолжение\nстрока 1\n"));
+    assert_eq!(history.lines().count(), 2 * (LOG_CAP + 1));
+    assert_eq!(history, log.full_log());
 }

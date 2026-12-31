@@ -118,7 +118,10 @@ impl Backend for Device {
 
     fn firmware_reader(&self) -> firmware::Reader {
         // The entire synthetic system image is the devinfo payload.
-        |entry| FirmwareInfo::from_backup(entry, BootSlot::A, |data| Ok(data.to_vec()))
+        firmware::Reader {
+            active_slot: |_| Ok(BootSlot::A),
+            read_devinfo: |data| Ok(data.to_vec()),
+        }
     }
 }
 

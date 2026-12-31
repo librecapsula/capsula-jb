@@ -12,7 +12,7 @@
 use crate::backend::{Backend, ConnectError};
 use crate::backup::InvalidBackup;
 use crate::backup_catalog::{self, BackupEntry};
-use crate::firmware::{self, FirmwareInfo, RecoveryAvailable};
+use crate::firmware::{self, BackupFirmware, FirmwareInfo, RecoveryAvailable};
 use crate::model::Model;
 use crate::ota::Update;
 use crate::overlay::JailbreakStatus;
@@ -152,8 +152,7 @@ struct DeviceInfo {
 
 struct InspectedBackup {
     entry: BackupEntry,
-    // None here means a complete backup with an unrecognised devinfo.
-    info: Option<FirmwareInfo>,
+    info: BackupFirmware,
 }
 
 impl FirmwareCache {
@@ -256,7 +255,7 @@ impl FirmwareCache {
         entry: &BackupEntry,
         identity: &Identity,
         reader: firmware::Reader,
-    ) -> Result<Option<FirmwareInfo>> {
+    ) -> Result<BackupFirmware> {
         entry.ensure_identity(identity.model, &identity.serial)?;
         Ok(self.inspect(entry.clone(), reader))
     }
@@ -272,14 +271,16 @@ impl FirmwareCache {
         else {
             return Ok(None);
         };
-        let info = info.context("не удалось определить версию прошивки из бэкапа")?;
+        let info = info
+            .active()
+            .context("не удалось определить версию прошивки из бэкапа")?;
         backend
             .verify_recovery_backup(&entry, &info)
             .context("бэкап не подходит для восстановления разметки")?;
         Ok(Some((entry, info)))
     }
 
-    fn inspect(&self, entry: BackupEntry, reader: firmware::Reader) -> Option<FirmwareInfo> {
+    fn inspect(&self, entry: BackupEntry, reader: firmware::Reader) -> BackupFirmware {
         {
             let mut cached = self.backup.lock().unwrap();
             if let Some(backup) = cached.as_ref()
@@ -290,8 +291,8 @@ impl FirmwareCache {
             *cached = None;
         }
         // UBIFS replay can take a while. Never hold the UI lock during I/O.
-        let info = firmware::inspect(&entry, reader);
-        if let Some(info) = &info {
+        let info = reader.inspect_slots(&entry);
+        if let Some(info) = info.active() {
             log::info!("прошивка из бэкапа: {info}");
         }
         *self.backup.lock().unwrap() = Some(InspectedBackup {
@@ -350,12 +351,16 @@ impl Session {
     }
 
     pub fn backup_firmware(&self) -> Option<FirmwareInfo> {
+        self.firmware.backup.lock().unwrap().as_ref()?.info.active()
+    }
+
+    pub fn backup_slots(&self) -> Option<BackupFirmware> {
         self.firmware
             .backup
             .lock()
             .unwrap()
             .as_ref()
-            .and_then(|cached| cached.info.clone())
+            .map(|cached| cached.info.clone())
     }
 
     pub fn forget_backup(&self) {

@@ -1,7 +1,7 @@
 use super::SERIAL;
 use jb_core::backup_catalog::{self, BackupEntry, BackupManifest, FORMAT, ImageEntry, Status};
 use jb_core::backup_store::file_sha256;
-use jb_core::firmware::{BootSlot, FirmwareInfo};
+use jb_core::firmware::{BootSlot, FirmwareInfo, Reader};
 use jb_core::model::Model;
 use std::fs;
 use std::path::Path;
@@ -68,6 +68,45 @@ pub(super) fn publish_system(dir: &Path, version: &str) -> BackupEntry {
         });
     }
     backup_catalog::publish(dir, m).unwrap()
+}
+
+#[test]
+fn backup_versions_and_boot_selection_are_independent() {
+    let dir = tempdir().unwrap();
+    let entry = publish_system(dir.path(), "invalid");
+    let reader = Reader {
+        active_slot: |_| Ok(BootSlot::A),
+        read_devinfo: |data| Ok(data.to_vec()),
+    };
+    let slots = reader.inspect_slots(&entry);
+    assert_eq!(slots.active_slot, Some(BootSlot::A));
+    assert_eq!(slots.version(BootSlot::A), None);
+    assert_eq!(slots.version(BootSlot::B), Some("28.7-prod"));
+    assert!(slots.active().is_none());
+
+    let entry = publish_system(dir.path(), "44.90");
+    let slots = Reader {
+        active_slot: |_| anyhow::bail!("ambiguous selection"),
+        ..reader
+    }
+    .inspect_slots(&entry);
+    assert_eq!(slots.active_slot, None);
+    assert!(slots.active().is_none());
+    assert_eq!(slots.version(BootSlot::A), Some("44.90"));
+    assert_eq!(slots.version(BootSlot::B), Some("28.7-prod"));
+
+    let slots = Reader {
+        active_slot: |_| Ok(BootSlot::B),
+        read_devinfo: |data| {
+            if data.windows(5).any(|s| s == b"44.90") {
+                panic!("decoder failed in system_a");
+            }
+            Ok(data.to_vec())
+        },
+    }
+    .inspect_slots(&entry);
+    assert_eq!(slots.version(BootSlot::A), None);
+    assert_eq!(slots.active().unwrap().fw_version, "28.7-prod");
 }
 
 #[test]

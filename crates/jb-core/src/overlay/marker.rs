@@ -26,6 +26,19 @@ pub enum JailbreakStatus {
 }
 
 impl JailbreakStatus {
+    /// A different marker may belong to a newer release or another build.
+    pub fn available_update(&self) -> Option<&'static str> {
+        let Self::Different(version) = self else {
+            return None;
+        };
+        let installed = semver::Version::parse(version).ok()?;
+        let bundled = semver::Version::parse(VERSION).ok()?;
+        installed
+            .cmp_precedence(&bundled)
+            .is_lt()
+            .then_some(VERSION)
+    }
+
     /// Decode only the file reachable at MARKER_PATH. Stale blocks can
     /// contain an older marker even after a reset. Keep decoding failures
     /// separate from both a missing file and a failed USB transfer.
@@ -98,10 +111,13 @@ impl fmt::Display for JailbreakStatus {
                 f,
                 "Джейлбрейк v{VERSION} актуален. Повторная установка не требуется."
             ),
-            Self::Different(version) => write!(
-                f,
-                "Установлен джейлбрейк v{version}. Рекомендую повторить установку с помощью Capsula JB v{VERSION}."
-            ),
+            Self::Different(version) => {
+                write!(f, "Установлен джейлбрейк v{version}.")?;
+                if let Some(target) = self.available_update() {
+                    write!(f, " Можно обновить до v{target}.")?;
+                }
+                Ok(())
+            }
             Self::Unknown => f.write_str("Не удалось проверить наличие джейлбрейка."),
         }
     }
@@ -136,6 +152,22 @@ mod tests {
                 JailbreakStatus::inspect(|| Ok(Some(data.into_bytes()))),
                 status
             );
+        }
+    }
+
+    #[test]
+    fn only_older_jailbreaks_have_an_update() {
+        use JailbreakStatus::*;
+        for (status, target) in [
+            (Different("0.1.5".into()), Some(VERSION)),
+            (Different("99.0.0".into()), None),
+            (Different(format!("{VERSION}+local")), None),
+            (Current, None),
+            (Legacy, None),
+            (Unknown, None),
+            (NotFound, None),
+        ] {
+            assert_eq!(status.available_update(), target, "{status:?}");
         }
     }
 

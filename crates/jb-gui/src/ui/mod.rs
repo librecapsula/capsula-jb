@@ -297,7 +297,7 @@ fn report_dialog<'a>(app: &App, preview: &'a str) -> View<'a> {
     };
     let card = column![
         text("Отчёт для GitHub").size(23).font(BOLD),
-        text("В отчёте видны только первые 6 символов S/N. Отчёт никуда не отправляю.")
+        text("В отчёт входит весь журнал сеанса. Перед публикацией проверьте, не остались ли в нём личные данные. Программа ничего не отправляет.")
             .size(14)
             .style(MUTED.text()),
         container(scrollable(text(preview).font(Font::MONOSPACE).size(13)).spacing(8))

@@ -1,17 +1,23 @@
-//! Inspect the Buildroot system selected by the bootloader.
+//! Inspect the running slot on the speaker and both Buildroot systems in a backup.
 
 use crate::backup::CHUNK_SECTORS;
 use crate::gpt::{Gpt, GptEntry, LBA_SIZE};
 use anyhow::{Context, Result, bail, ensure};
 use jb_core::backup_catalog::BackupEntry;
-use jb_core::firmware::{BootSlot, DEVINFO, FirmwareInfo, MAX_DEVINFO_SIZE, MAX_SYSTEM_SIZE};
+use jb_core::firmware::{
+    BootSlot, DEVINFO, FirmwareInfo, MAX_DEVINFO_SIZE, MAX_SYSTEM_SIZE, Reader,
+};
 use jb_core::progress::{Progress, ProgressFn};
 use squinter::squashfs::SquashFS;
 use std::io::{Cursor, Read};
 
+pub const READER: Reader = Reader {
+    active_slot: |entry| active_slot(&entry.read_image("misc", 1024 * 1024)?),
+    read_devinfo,
+};
+
 pub fn read(entry: &BackupEntry) -> Result<FirmwareInfo> {
-    let misc = entry.read_image("misc", 1024 * 1024)?;
-    FirmwareInfo::from_backup(entry, active_slot(&misc)?, read_devinfo)
+    READER.read_active(entry)
 }
 
 pub(crate) fn partition<'a>(gpt: &'a Gpt, name: &str) -> Result<&'a GptEntry> {
