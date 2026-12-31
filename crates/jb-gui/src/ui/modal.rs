@@ -187,8 +187,6 @@ pub(super) fn view<'a>(app: &App, prompt: &'a Confirm) -> View<'a> {
             let body = column![
                 text(if app.needs_reconnect {
                     "Повторная проверка без записи. Не отключайте USB-кабель."
-                } else if app.selected_model == Model::CapsulaMiniAmlogic {
-                    "Мини перезагружается. Не отключайте USB-кабель."
                 } else {
                     "Колонка перезагружается. Не отключайте питание и USB-кабель."
                 }),

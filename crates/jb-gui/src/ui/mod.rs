@@ -155,8 +155,8 @@ fn session(app: &App, height: f32) -> View<'_> {
     if app.writing() && app.busy != Busy::WaitingForAdb && app.screen != Screen::Waiting {
         footer = footer.push(
             text(match app.selected_model {
-                Model::Capsula => "Не отключайте питание и USB-кабель.",
-                Model::CapsulaMiniAmlogic => "Не отключайте USB-кабель, пока не попрошу.",
+                Model::Capsula => "Не отключайте питание и USB-кабель",
+                Model::CapsulaMiniAmlogic => "Не отключайте USB-кабель",
             })
             .font(BOLD)
             .size(14)

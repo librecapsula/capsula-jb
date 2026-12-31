@@ -118,10 +118,9 @@ impl App {
         }
         match focus {
             Focus::Help => {
-                return self.screen == Screen::ModelSelect
-                    || (self.screen == Screen::Waiting
-                        && self.session.is_some()
-                        && self.reconnect.is_none());
+                return self.screen == Screen::Waiting
+                    && self.session.is_some()
+                    && self.reconnect.is_none();
             }
             Focus::Journal => return self.screen != Screen::ModelSelect,
             Focus::CopyFull => return self.can_read_journal(),
@@ -210,10 +209,7 @@ impl App {
             ]
         } else {
             let mut items = match self.screen {
-                Screen::ModelSelect => (0..jb_core::model::Model::ALL.len())
-                    .map(Model)
-                    .chain([Help])
-                    .collect(),
+                Screen::ModelSelect => (0..jb_core::model::Model::ALL.len()).map(Model).collect(),
                 Screen::Waiting => vec![BackToModels, Help],
                 Screen::Preparing => vec![],
                 Screen::Main if self.recovery.is_some() => vec![Restore, RetryBackup, RestoreStock],

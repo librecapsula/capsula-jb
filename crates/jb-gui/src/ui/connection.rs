@@ -33,31 +33,12 @@ pub(super) fn picker(app: &App) -> View<'static> {
         cards = cards.push(card);
     }
 
-    let mut tools = row![link(
-        app,
-        Focus::Help,
-        if app.help_open {
-            "Скрыть подсказку"
-        } else {
-            "Как узнать модель?"
-        },
-        BLUE,
-    )]
-    .align_y(Center)
-    .spacing(16);
-    if app.journal.has_report() {
-        tools = tools.push(copy_button(app, LogCopy::Report, "Отчёт для GitHub"));
-    }
-    let mut body = column![heading, cards, tools]
+    let mut body = column![heading, cards]
         .align_x(Center)
         .spacing(16)
         .max_width(708);
-    if app.help_open {
-        body = body.push(
-            text("У Большой под нижней накладкой — micro-USB, у Мини — USB-C.")
-                .size(14)
-                .style(MUTED.text()),
-        );
+    if app.journal.has_report() {
+        body = body.push(copy_button(app, LogCopy::Report, "Отчёт для GitHub"));
     }
     container(scrollable(container(body).center_x(Fill).padding([10, 26])))
         .center(Fill)
