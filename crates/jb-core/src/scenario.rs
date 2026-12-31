@@ -34,6 +34,7 @@ pub struct Params {
     pub no_backup: bool,
     /// Put adbd into the overlay and check it after reboot.
     pub adbd: bool,
+    /// Skip voice-agent startup and the stock post-OTA self-check.
     pub disable_voice_agent: bool,
     /// Leave the current network configuration untouched unless requested.
     pub wifi: Option<WifiNetwork>,
@@ -411,7 +412,7 @@ pub(crate) fn flash(
         mode.push_str("\nБез установки ADB.");
     }
     if params.disable_voice_agent {
-        mode.push_str("\nГолосовой помощник не будет запускаться автоматически.");
+        mode.push_str("\nОтключу автозапуск помощника и самопроверку после обновления.");
     }
     if params.wifi.is_some() {
         mode.push_str(if fresh {

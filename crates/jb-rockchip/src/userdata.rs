@@ -319,7 +319,7 @@ mod tests {
     }
 
     #[test]
-    fn reinstall_removes_disabled_adbd_and_keeps_a_modified_voice_script() {
+    fn reinstall_removes_adbd_and_self_check_override_but_keeps_a_modified_voice_script() {
         use jb_core::scenario::Params;
 
         let _guard = LWEXT4_LOCK.lock().unwrap();
@@ -332,19 +332,27 @@ mod tests {
             ..Params::default()
         };
         let marker = "capsula-jb userspace 2026-01-03T00:00:00Z version=1.2.3\n";
-        let mut original = Overlay::new(marker.into(), &Params::default());
+        let mut original = Overlay::new(
+            marker.into(),
+            &Params {
+                disable_voice_agent: true,
+                ..Params::default()
+            },
+        );
         let script = "/overlay/upper/etc/init.d/S97voice-agent.sh";
         let custom = b"#!/bin/sh\nexit 1\n"; // same length as the stub
-        original.files.push(OverlayFile {
-            path: script.into(),
-            data: custom.to_vec(),
-            mode: 0o755,
-        });
+        original
+            .files
+            .iter_mut()
+            .find(|f| f.path == script)
+            .unwrap()
+            .data = custom.to_vec();
         build_image(None, &base, size, &original, &|_| {}).unwrap();
         let updated = Overlay::new(marker.into(), &next);
         build_image(Some(&base), &out, size, &updated, &|_| {}).unwrap();
         let fs = Ext4Fs::mount(FileBlockDevice::open_read_only(&out).unwrap(), true).unwrap();
         assert!(!fs.exists("/overlay/upper/usr/bin/adbd"));
+        assert!(!fs.exists("/overlay/upper/etc/init.d/S98selfcheck.sh"));
         let mut bytes = Vec::new();
         fs.open(script, OpenFlags::READ)
             .unwrap()

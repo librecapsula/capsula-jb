@@ -236,7 +236,7 @@ fn settings_summary(settings: &jb_core::scenario::Params) -> String {
         "Без установки ADB"
     };
     let voice = if settings.disable_voice_agent {
-        "Помощник отключён"
+        "Помощник и самопроверка после обновления отключены"
     } else {
         "Помощник включён"
     };

@@ -634,7 +634,7 @@ mod tests {
     }
 
     #[test]
-    fn reinstall_removes_disabled_voice_stub_and_keeps_a_modified_adbd() {
+    fn reinstall_restores_voice_and_self_check_and_keeps_a_modified_adbd() {
         use jb_core::scenario::Params;
 
         let dir = tempfile::tempdir().unwrap();
@@ -660,11 +660,10 @@ mod tests {
         let updated = Overlay::new(marker.into(), &next);
         build_verified(Some(&base), &out, CAPACITY, &updated, &quiet).unwrap();
         let fs = open_image(&out);
-        assert_eq!(
-            fs.lookup("/overlay/upper/etc/init.d/S97voice-agent.sh")
-                .unwrap(),
-            None
-        );
+        for script in ["S97voice-agent.sh", "S98selfcheck.sh"] {
+            let path = format!("/overlay/upper/etc/init.d/{script}");
+            assert_eq!(fs.lookup(&path).unwrap(), None, "{path}");
+        }
         let inum = fs.lookup(adbd).unwrap().unwrap();
         assert_eq!(fs.read_file(inum, 6).unwrap(), b"custom");
     }

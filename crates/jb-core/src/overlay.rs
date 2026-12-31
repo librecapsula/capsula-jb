@@ -30,6 +30,26 @@ pub const OVERLAY_USB_CONFIG: &[u8] =
 const ADBD_PATH: &str = "/overlay/upper/usr/bin/adbd";
 const VOICE_PATH: &str = "/overlay/upper/etc/init.d/S97voice-agent.sh";
 const VOICE_STUB: &[u8] = b"#!/bin/sh\nexit 0\n";
+const SELF_CHECK_PATH: &str = "/overlay/upper/etc/init.d/S98selfcheck.sh";
+
+// Stock S98 can roll back and reboot after OTA, but it also marks the
+// running slot successful on every boot. Keep that part even without S97.
+const CONFIRM_SLOT: &[u8] = br#"#!/bin/sh
+[ "$1" = start ] || exit 0
+
+if [ -x /usr/bin/rkboot_control ]; then
+    /usr/bin/rkboot_control now || exit 1
+else
+    /usr/bin/boot-control set-bootable now || exit 1
+fi
+
+if [ -f /data/update_successful ]; then
+    rm -f /data/update_successful && sync
+fi
+"#;
+
+const VOICE_OVERRIDES: [(&str, &[u8]); 2] =
+    [(VOICE_PATH, VOICE_STUB), (SELF_CHECK_PATH, CONFIRM_SLOT)];
 
 /// One overlay file (the path is inside the data partition).
 pub struct OverlayFile {
@@ -47,7 +67,7 @@ pub struct Overlay {
 
 impl Overlay {
     pub fn new(marker: String, params: &Params) -> Self {
-        let mut files = Vec::with_capacity(4);
+        let mut files = Vec::with_capacity(3 + VOICE_OVERRIDES.len());
         if params.adbd {
             files.push(OverlayFile {
                 path: ADBD_PATH.into(),
@@ -66,12 +86,12 @@ impl Overlay {
             mode: 0o644,
         });
         if params.disable_voice_agent {
-            // rcS sources this script in a subshell on both stock systems.
-            files.push(OverlayFile {
-                path: VOICE_PATH.into(),
-                data: VOICE_STUB.to_vec(),
+            // rcS sources each script in a separate subshell on both platforms.
+            files.extend(VOICE_OVERRIDES.map(|(path, data)| OverlayFile {
+                path: path.into(),
+                data: data.to_vec(),
                 mode: 0o755,
-            });
+            }));
         }
         Self {
             files,
@@ -97,7 +117,10 @@ pub fn obsolete_overrides<E>(
     ) {
         return Ok(remove);
     }
-    for (path, expected) in [(ADBD_PATH, OVERLAY_ADBD), (VOICE_PATH, VOICE_STUB)] {
+    for (path, expected) in [(ADBD_PATH, OVERLAY_ADBD)]
+        .into_iter()
+        .chain(VOICE_OVERRIDES)
+    {
         if !files.iter().any(|f| f.path == path)
             && read(path, expected.len() as u64)?.as_deref() == Some(expected)
         {
@@ -150,6 +173,9 @@ mod tests {
         let init = get("/overlay/upper/etc/init.d/S97voice-agent.sh");
         assert_eq!(init.mode, 0o755);
         assert_eq!(init.data, b"#!/bin/sh\nexit 0\n");
+        let check = get("/overlay/upper/etc/init.d/S98selfcheck.sh");
+        assert_eq!(check.mode, 0o755);
+        assert_eq!(check.data, CONFIRM_SLOT);
         let wifi = overlay.wifi.unwrap().file(&[]).unwrap();
         assert_eq!(wifi.path, "/overlay/upper/etc/wpa_supplicant.conf");
         assert_eq!(wifi.mode, 0o600);
@@ -161,6 +187,62 @@ mod tests {
         assert!(!config.contains("password"));
         let debug = format!("{params:?}");
         assert!(!debug.contains("IEEE") && !debug.contains(key) && !debug.contains("password"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn self_check_clears_the_ota_marker_only_after_confirming_the_current_slot() {
+        use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+
+        // Run as sourced by rcS/rcK, with only the simulated board's tools available.
+        let script = std::str::from_utf8(CONFIRM_SLOT)
+            .unwrap()
+            .replace("/usr/bin/", "./")
+            .replace("/data/", "./");
+        for (tool, args) in [
+            ("rkboot_control", "now"),
+            ("boot-control", "set-bootable now"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            fs::write(root.join("init.sh"), &script).unwrap();
+            for name in [tool, "sync"] {
+                let path = root.join(name);
+                fs::write(
+                    &path,
+                    "#!/bin/sh\necho \"${0##*/}\" \"$@\"\nexit \"$RESULT\"\n",
+                )
+                .unwrap();
+                fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            std::os::unix::fs::symlink("/bin/rm", root.join("rm")).unwrap();
+            let marker = root.join("update_successful");
+            let run = |action, result| {
+                let out = Command::new("/bin/sh")
+                    .current_dir(root)
+                    .env_clear()
+                    .env("PATH", root)
+                    .env("RESULT", result)
+                    .args(["-c", ". ./init.sh", "rcS", action])
+                    .output()
+                    .unwrap();
+                assert!(
+                    out.stderr.is_empty(),
+                    "{}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                assert_eq!(out.status.success(), result == "0");
+                String::from_utf8(out.stdout).unwrap()
+            };
+            fs::write(&marker, "NEW_VERSION=44.90\n").unwrap();
+            assert_eq!(run("stop", "0"), "");
+            assert!(marker.exists());
+            assert_eq!(run("start", "1"), format!("{tool} {args}\n"));
+            assert!(marker.exists());
+            assert_eq!(run("start", "0"), format!("{tool} {args}\nsync\n"));
+            assert!(!marker.exists());
+            assert_eq!(run("start", "0"), format!("{tool} {args}\n"));
+        }
     }
 
     #[test]
