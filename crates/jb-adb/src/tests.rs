@@ -13,10 +13,39 @@ fn match_only_the_rebooted_speaker() {
     let rockchip = Target::Port {
         bus: "2",
         path: &[3, 1],
+        loader_serial: "RK123",
     };
     assert!(rockchip.matches(None, "2", &[3, 1]));
     assert!(!rockchip.matches(None, "1", &[3, 1]));
     assert!(!rockchip.matches(None, "2", &[3, 2]));
+}
+
+#[test]
+fn loader_serial_is_a_last_resort_for_one_port_matched_gadget() {
+    let rockchip = Target::Port {
+        bus: "2",
+        path: &[3, 1],
+        loader_serial: "RK123",
+    };
+    for (usb, only, expected) in [
+        (None, true, cfg!(windows).then_some("RK123")),
+        (None, false, None),
+        (Some("different"), true, Some("different")),
+        (Some("different"), false, Some("different")),
+        (Some(""), true, None),
+        (Some("0123456789abcdef"), true, None),
+    ] {
+        assert_eq!(rockchip.server_candidate(usb, only), expected);
+    }
+    assert_eq!(Target::Serial("MINI").server_candidate(None, true), None);
+    for loader_serial in ["", "000000000", "0123456789ABCDEF", "192.0.2.1:5555"] {
+        let target = Target::Port {
+            bus: "2",
+            path: &[3, 1],
+            loader_serial,
+        };
+        assert_eq!(target.server_candidate(None, true), None);
+    }
 }
 
 #[test]

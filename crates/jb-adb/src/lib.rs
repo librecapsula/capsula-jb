@@ -20,7 +20,11 @@ const POLL: Duration = Duration::from_millis(200);
 /// its serial. Rockchip can report a different serial from devinfo.
 pub enum Target<'a> {
     Serial(&'a str),
-    Port { bus: &'a str, path: &'a [u8] },
+    Port {
+        bus: &'a str,
+        path: &'a [u8],
+        loader_serial: &'a str,
+    },
 }
 
 impl Target<'_> {
@@ -29,8 +33,27 @@ impl Target<'_> {
             Self::Serial(expected) => {
                 serial.is_some_and(|s| !s.is_empty() && s.eq_ignore_ascii_case(expected))
             }
-            Self::Port { bus, path } => !path.is_empty() && *bus == bus_id && *path == port,
+            Self::Port { bus, path, .. } => {
+                !bus.is_empty() && !path.is_empty() && *bus == bus_id && *path == port
+            }
         }
+    }
+
+    // Called after the USB target has matched for the entire stability window.
+    // A Windows hub can fail to return iSerialNumber while adb owns WinUSB.
+    // Never override a readable gadget serial or guess between two speakers.
+    fn server_candidate<'a>(&'a self, usb: Option<&'a str>, only_gadget: bool) -> Option<&'a str> {
+        let serial = match (usb, self) {
+            (Some(serial), _) => serial,
+            (None, Self::Port { loader_serial, .. }) if cfg!(windows) && only_gadget => {
+                loader_serial
+            }
+            _ => return None,
+        };
+        (!serial.trim_matches('0').is_empty()
+            && !serial.contains(':')
+            && !serial.eq_ignore_ascii_case("0123456789ABCDEF"))
+        .then_some(serial)
     }
 }
 
@@ -46,8 +69,8 @@ pub fn check(
         .enable_all()
         .build()?;
     let result = runtime.block_on(async {
-        let info = wait_stable(stable, async || find(usb_id, &target).await).await?;
-        timeout(Duration::from_secs(15), probe(info, marker))
+        let gadget = wait_stable(stable, async || find(usb_id, &target).await).await?;
+        timeout(Duration::from_secs(15), probe(gadget, &target, marker))
             .await
             .context("Колонка не ответила вовремя.")?
     });
@@ -55,12 +78,19 @@ pub fn check(
     result
 }
 
-async fn find(usb_id: (u16, u16), target: &Target<'_>) -> Option<(nusb::DeviceId, DeviceInfo)> {
+struct Gadget {
+    info: DeviceInfo,
+    only_gadget: bool,
+}
+
+async fn find(usb_id: (u16, u16), target: &Target<'_>) -> Option<(nusb::DeviceId, Gadget)> {
     let mut found = None;
+    let mut count = 0;
     for info in nusb::list_devices().await.ok()? {
         if (info.vendor_id(), info.product_id()) != usb_id {
             continue;
         }
+        count += 1;
         let serial = match target {
             Target::Serial(_) => info.get_serial_number_string().await.ok().flatten(),
             Target::Port { .. } => None,
@@ -69,10 +99,17 @@ async fn find(usb_id: (u16, u16), target: &Target<'_>) -> Option<(nusb::DeviceId
             if found.is_some() {
                 return None; // Never pick the first of two ambiguous devices.
             }
-            found = Some((info.id(), info));
+            found = Some(info);
         }
     }
-    found
+    let info = found?;
+    Some((
+        info.id(),
+        Gadget {
+            info,
+            only_gadget: count == 1,
+        },
+    ))
 }
 
 // A stock boot can briefly enumerate without adbd. Restart the full interval
@@ -108,17 +145,15 @@ fn server_serial<'a>(devices: &'a [DeviceEntry], serial: &str) -> Option<&'a str
     (matching.next().is_none() && entry.state == "device").then_some(&entry.serial)
 }
 
-async fn probe(info: DeviceInfo, marker: &str) -> Result<Option<Ipv4Addr>> {
+async fn probe(gadget: Gadget, target: &Target<'_>, marker: &str) -> Result<Option<Ipv4Addr>> {
     // An existing adb server may already own the interface. Use only its
     // entry for the selected USB serial. Never start, stop or restart it.
-    if let Ok(Some(serial)) = info.get_serial_number_string().await
-        && !serial.is_empty()
-        && !serial.contains(':')
-        && !serial.eq_ignore_ascii_case("0123456789ABCDEF")
-    {
+    let info = gadget.info;
+    let usb = info.get_serial_number_string().await.ok().flatten();
+    if let Some(serial) = target.server_candidate(usb.as_deref(), gadget.only_gadget) {
         let host = HostClient::local();
         if let Ok(Ok(devices)) = timeout(Duration::from_millis(500), host.devices()).await
-            && let Some(s) = server_serial(&devices, &serial)
+            && let Some(s) = server_serial(&devices, serial)
         {
             return shell::check(&host.device(s), marker).await;
         }

@@ -497,7 +497,11 @@ impl Platform for Rockchip {
             // Some Windows controllers do not publish USB location paths.
             jb_adb::Target::Serial(&dev.serial)
         } else {
-            jb_adb::Target::Port { bus, path }
+            jb_adb::Target::Port {
+                bus,
+                path,
+                loader_serial: &dev.serial,
+            }
         };
         jb_adb::check(
             (rockusb::USB_VID_ROCKCHIP, rockusb::USB_PID_LINUX_GADGET),
