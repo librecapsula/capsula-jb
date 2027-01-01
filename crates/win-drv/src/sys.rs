@@ -472,10 +472,23 @@ mod tests {
     use crate::{PACKAGE_330D, PACKAGE_330E};
 
     #[test]
+    fn leave_post_boot_adb_devices_and_interfaces_alone() {
+        for target in [Target::Amlogic, Target::Rockchip] {
+            for id in [
+                r"USB\VID_2207&PID_0006\ADB",
+                r"USB\VID_2207&PID_0006&MI_00\child",
+                r"USB\VID_18D1&PID_4E26\ADB",
+                r"USB\VID_18D1&PID_4E26&MI_01\child",
+            ] {
+                assert!(package_for(target.packages(), id).is_none(), "{id}");
+            }
+        }
+    }
+
+    #[test]
     fn only_exact_download_device_ids_are_managed() {
         let rockchip = Target::Rockchip.packages();
         for id in [
-            r"USB\VID_2207&PID_0006\ADB",
             r"USB\VID_2207&PID_330D&MI_00\child",
             r"USB\VID_2207&PID_330E0\other",
             r"USB\VID_1B8E&PID_C003\mini",
