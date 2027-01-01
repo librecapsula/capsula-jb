@@ -12,8 +12,8 @@
 
 use crate::backup::{Format, InvalidBackup};
 use crate::backup_catalog::BackupEntry;
-use crate::firmware::{FirmwareInfo, REQUIRED_VERSION, RecoveryAvailable};
-use crate::ota::{FirstgenBoot, Update};
+use crate::firmware::{FirmwareInfo, RecoveryAvailable};
+use crate::ota::{FirstgenBoot, Package, Update};
 use crate::overlay::{JailbreakStatus, Overlay, WifiNetwork, overlay_marker};
 use crate::progress::{AdbStatus, Progress, ProgressFn};
 use anyhow::{Context, Result, bail};
@@ -204,7 +204,7 @@ impl WritePlan {
             self.size
         );
         if let Some(update) = &self.update {
-            line.push_str(&format!(" · OTA {REQUIRED_VERSION} · "));
+            line.push_str(&format!(" · OTA {} · ", update.target_version()));
             if let Some(slot) = update.active_slot() {
                 line.push_str(&format!("слот {slot}"));
             } else {
@@ -214,7 +214,7 @@ impl WritePlan {
                 }
             }
         } else if self.kind == WriteKind::RestoreStock {
-            line.push_str(&format!(" · {REQUIRED_VERSION} · оба слота"));
+            line.push_str(&format!(" · {} · оба слота", Package::MINI_6.version()));
         }
         line
     }
@@ -611,11 +611,12 @@ pub fn recover_layout(
     confirm: Confirm,
     progress: ProgressFn,
 ) -> Result<WriteOutcome> {
+    let stock_version = Package::MINI_6.version();
     let (kind, mode) = match source {
         RecoverySource::Ota => (
             WriteKind::RestoreStock,
             format!(
-                "{offer}\nСкачаю штатную прошивку {REQUIRED_VERSION} с vcfw.vkcdn.ru. \
+                "{offer}\nСкачаю штатную прошивку {stock_version} с vcfw.vkcdn.ru. \
                  Верну штатную разметку, оба слота и загрузку U-Boot.\n\
                  Все данные на колонке будут удалены. Копии на компьютере сохранятся."
             ),
@@ -651,7 +652,7 @@ pub fn recover_layout(
     platform.finish(progress)?;
     let message = match source {
         RecoverySource::Ota => {
-            format!("Оба слота восстановлены из OTA {REQUIRED_VERSION}. Данные очищены.")
+            format!("Оба слота восстановлены из OTA {stock_version}. Данные очищены.")
         }
         RecoverySource::Backup { entry, .. } => format!(
             "Разметка, оба слота и данные восстановлены из бэкапа от {}.",

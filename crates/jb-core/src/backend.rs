@@ -11,6 +11,15 @@ use crate::session::Identity;
 use anyhow::Result;
 use std::time::Duration;
 
+/// Stock Loader metadata can be visible even when the OS image is not.
+#[derive(Debug, Clone)]
+pub struct LoaderInfo {
+    pub partitions: usize,
+    pub data_bytes: u64,
+    pub active_slot: crate::firmware::BootSlot,
+    pub firmware: Option<crate::firmware::FirmwareInfo>,
+}
+
 /// An operation ended without a usable device. The GUI can start a new
 /// connection, but must not replay a command that might have written data.
 #[derive(Debug, thiserror::Error)]
@@ -46,6 +55,10 @@ pub enum ConnectError {
 /// One supported speaker platform. `Send` because the session worker
 /// owns the chosen backend on its own thread.
 pub trait Backend: Platform + Send {
+    fn inspect_loader(&mut self, _progress: ProgressFn) -> Result<LoaderInfo> {
+        anyhow::bail!("Диагностика штатного загрузчика недоступна для этой модели.")
+    }
+
     /// Short platform name (for the dispatch log line).
     fn name(&self) -> &'static str;
 

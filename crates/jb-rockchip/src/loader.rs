@@ -1,7 +1,6 @@
 //! The embedded loader: a signed BOOT container (DDR init 0x471 +
-//! usbplug 0x472) extracted from OTA Capsule-14 44.90. One loader for
-//! every supported board — all current rk3308 firmware ships the same
-//! build.
+//! usbplug 0x472) extracted from OTA Capsule-14 44.90. Sharing an
+//! RK3308 SoC does not establish loader compatibility with Prestigio.
 //!
 //! The loader is embedded in the binary; the tool needs no network.
 

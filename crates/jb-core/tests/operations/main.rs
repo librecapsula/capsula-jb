@@ -61,6 +61,8 @@ type AdbReply = Result<Option<std::net::Ipv4Addr>, &'static str>;
 #[derive(Default)]
 struct Device {
     trace: Trace,
+    diagnostics: bool,
+    live_platform: Option<&'static str>,
     prepare_error: Option<anyhow::Error>,
     absent: bool,
     fail_update: bool,
@@ -109,7 +111,9 @@ impl Backend for Device {
             return Err(error);
         }
         Ok(Identity {
-            model: if self.recovery {
+            model: if self.diagnostics {
+                Model::PrestigioSmartvoice
+            } else if self.recovery {
                 Model::CapsulaMiniAmlogic
             } else {
                 Model::Capsula
@@ -142,7 +146,8 @@ impl Platform for Device {
         let Some((slot, version)) = self.live else {
             return Ok(None);
         };
-        let data = format!("\x7fELF\0Capsule-14\0PLATFORM=%s\n\0{version}\0FW_VERSION=%s\n\0");
+        let platform = self.live_platform.unwrap_or("Capsule-14");
+        let data = format!("\x7fELF\0{platform}\0PLATFORM=%s\n\0{version}\0FW_VERSION=%s\n\0");
         FirmwareInfo::from_device(slot, data.as_bytes(), |data| Ok(data.to_vec())).map(Some)
     }
 

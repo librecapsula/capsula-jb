@@ -253,7 +253,7 @@ fn adb_result(status: &AdbStatus) -> &'static str {
 }
 
 fn transfer_label(label: &str) -> String {
-    if label == format!("Загрузка {}", crate::firmware::REQUIRED_VERSION) {
+    if label.starts_with("Загрузка ") {
         "загрузка OTA".into()
     } else {
         format!(

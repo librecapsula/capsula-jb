@@ -287,7 +287,9 @@ impl App {
     }
 
     pub fn primary_focus(&self) -> Focus {
-        if self.details || self.backup_error() {
+        if self.selected_model.diagnostics_only() {
+            Focus::BackToModels
+        } else if self.details || self.backup_error() {
             Focus::Details
         } else if self.enabled(Focus::Flash) {
             Focus::Flash
@@ -297,17 +299,16 @@ impl App {
     }
 
     pub fn can_prepare_flash(&self) -> bool {
-        if self.data_mode() == DataMode::OptionsRequired {
+        if self.selected_model.diagnostics_only() || self.data_mode() == DataMode::OptionsRequired {
             return false;
         }
-        if self.settings.no_backup {
-            return self
-                .session
-                .as_ref()
-                .and_then(Session::device_firmware)
-                .is_none_or(|f| f.check_version().is_ok());
+        if let Some(info) = self.session.as_ref().and_then(Session::device_firmware)
+            && let Err(reason) = info.check_version(self.selected_model)
+            && (self.settings.no_backup || matches!(reason, FirmwareError::UnsupportedPlatform(_)))
+        {
+            return false;
         }
-        !self.incompatible_layout && !self.backup_error()
+        self.settings.no_backup || (!self.incompatible_layout && !self.backup_error())
     }
 
     pub fn restricted_loader(&self) -> bool {
@@ -398,7 +399,7 @@ impl App {
                 }
                 // A planned reconnect keeps the exact choices made for the
                 // pending operation, even if the config changed on disk.
-                if self.pending.is_none() {
+                if self.pending.is_none() && !identity.model.diagnostics_only() {
                     self.load_settings(&identity);
                 }
                 self.recovery = None;
@@ -544,7 +545,9 @@ impl App {
                     }
                     Err(e) if finished == Busy::InspectDevice => {
                         // Backup and restore remain available. Flashing will retry the read.
-                        if pending.is_some() {
+                        if self.selected_model.diagnostics_only() {
+                            self.report_error(format!("{e:#}"));
+                        } else if pending.is_some() {
                             self.report_error(format!("Операция отменена. {e:#}"));
                         } else {
                             log::warn!(target: SESSION, "{e:#}");
@@ -567,7 +570,10 @@ impl App {
                         self.report_error(format!("{e:#}"));
                     }
                 }
-                if inspect_backup && self.backup_dir().is_some() {
+                if inspect_backup
+                    && !self.selected_model.diagnostics_only()
+                    && self.backup_dir().is_some()
+                {
                     return Next::Run(Command::InspectBackup);
                 }
                 // Restore keyboard focus only after the operation is over.

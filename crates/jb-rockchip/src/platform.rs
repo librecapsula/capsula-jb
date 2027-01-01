@@ -9,6 +9,7 @@
 //! Rockusb driver before our WinUSB package gets it; when that happens
 //! the session rebinds the node before we open that mode.
 
+mod prestigio;
 mod restore;
 
 use anyhow::{Context, Result, anyhow};
@@ -199,6 +200,9 @@ enum Prep {
 /// the whole scenario: the supervisor must rebind the board to WinUSB
 /// during the userdata write as well.
 pub struct Rockchip {
+    model: Model,
+    // Kept separate from Device: no write, reboot or RAM-loader path can use it.
+    stock_reader: Option<rockusb::LoaderSession<NusbTransport>>,
     config: &'static Config,
     drivers: Option<win_drv::Session>,
     device: Option<Device>,
@@ -209,11 +213,20 @@ pub struct Rockchip {
 impl Rockchip {
     pub fn new() -> Self {
         Rockchip {
+            model: Model::Capsula,
+            stock_reader: None,
             config: Config::embedded(),
             drivers: None,
             device: None,
             gpt: None,
             prep: Prep::Fresh,
+        }
+    }
+
+    pub fn prestigio() -> Self {
+        Self {
+            model: Model::PrestigioSmartvoice,
+            ..Self::new()
         }
     }
 }
@@ -244,10 +257,12 @@ impl Backend for Rockchip {
             // persona may proceed: after a refused loader the board
             // sits in MaskROM, and re-connecting to that would loop
             // the same failure forever.
-            Ok(m) => Ok(match (&self.prep, m) {
-                (Prep::StockOnly { .. }, mode) => mode == Some(rockusb::DeviceMode::Loader),
-                (_, mode) => mode.is_some(),
-            }),
+            Ok(mode)
+                if self.model.diagnostics_only() || matches!(self.prep, Prep::StockOnly { .. }) =>
+            {
+                Ok(mode == Some(rockusb::DeviceMode::Loader))
+            }
+            Ok(mode) => Ok(mode.is_some()),
             // a transient enumeration failure (a devnode mid-rebind on
             // Windows) must not abort the wait — report "not present"
             Err(e) => {
@@ -258,7 +273,12 @@ impl Backend for Rockchip {
     }
 
     fn wait_hint(&self) -> Option<&str> {
-        Some(self.config.connect_text(Model::Capsula))
+        Some(self.config.connect_text(self.model))
+    }
+
+    fn inspect_loader(&mut self, progress: ProgressFn) -> Result<jb_core::backend::LoaderInfo> {
+        let reader = self.stock_reader.as_mut().context(DeviceDisconnected)?;
+        prestigio::inspect(reader, progress)
     }
 
     fn connect(
@@ -267,6 +287,12 @@ impl Backend for Rockchip {
         progress: ProgressFn,
     ) -> Result<Identity, ConnectError> {
         self.gpt = None;
+        if self.model.diagnostics_only() {
+            self.stock_reader = None;
+            let (identity, reader) = prestigio::connect(&mut crate::session::UsbBus)?;
+            self.stock_reader = Some(reader);
+            return Ok(identity);
+        }
         let loader = crate::loader::embedded().context("не удалось разобрать вшитый лоадер")?;
         let dev = self.connect_once(&mut crate::session::UsbBus, &loader, wait, progress)?;
         if !dev.usbplug {
@@ -320,7 +346,7 @@ impl Platform for Rockchip {
     }
 
     fn restricted_loader(&self) -> bool {
-        self.device.as_ref().is_some_and(|dev| !dev.usbplug)
+        self.model.diagnostics_only() || self.device.as_ref().is_some_and(|dev| !dev.usbplug)
     }
 
     fn firstgen_boot(&mut self, progress: ProgressFn) -> Result<FirstgenBoot> {
@@ -365,7 +391,11 @@ impl Platform for Rockchip {
     }
 
     fn backup_format(&self) -> &'static Format {
-        &FORMAT
+        if self.model == Model::PrestigioSmartvoice {
+            &prestigio::FORMAT
+        } else {
+            &FORMAT
+        }
     }
 
     fn backup_serial(&self) -> Result<String> {

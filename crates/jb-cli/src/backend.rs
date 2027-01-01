@@ -12,6 +12,7 @@ use jb_core::model::Model;
 pub(crate) fn for_model(model: Model) -> Box<dyn Backend> {
     match model {
         Model::Capsula => Box::new(jb_rockchip::platform::Rockchip::new()),
+        Model::PrestigioSmartvoice => Box::new(jb_rockchip::platform::Rockchip::prestigio()),
         Model::CapsulaMiniAmlogic => Box::new(jb_amlogic::platform::Amlogic::new()),
     }
 }

@@ -1,8 +1,7 @@
 //! Tool configuration (resources/config.toml, embedded into the binary).
 //!
-//! One configuration for all supported boards: the bring-up loader comes
-//! from the Capsule-14 OTA and fits every board, and the RAM-patch
-//! constants belong to that loader build.
+//! The embedded loader settings apply to Capsula only. Prestigio uses
+//! the stock Loader already running on the speaker.
 
 use crate::model::Model;
 use serde::Deserialize;

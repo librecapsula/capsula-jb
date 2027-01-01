@@ -8,7 +8,7 @@ use anyhow::ensure;
 use jb_core::firmware::RecoveryAvailable;
 use jb_core::ota::Package;
 
-pub(super) const PLATFORM: &str = "Capsula-mini-6";
+pub(super) const PLATFORM: &str = Package::MINI_6.platform();
 
 pub(super) enum Inputs<'a> {
     Ota(&'a Package, &'a [u8]),

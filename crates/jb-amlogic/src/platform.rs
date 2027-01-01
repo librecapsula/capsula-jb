@@ -424,7 +424,7 @@ impl Platform for Amlogic {
             "неподдерживаемая платформа {}",
             info.platform
         );
-        if info.check_version().is_err() {
+        if info.check_version(Model::CapsulaMiniAmlogic).is_err() {
             // An unsupported volume layout prevents an update, but does
             // not invalidate the firmware version we just read.
             self.rootfs = crate::swupdate::Rootfs::read(&image)

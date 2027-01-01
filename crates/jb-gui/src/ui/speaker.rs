@@ -44,6 +44,16 @@ impl Widget<Message, Theme, Renderer> for Speaker {
 
 fn photo(model: Model, theme: &Theme) -> &'static Handle {
     static CAPSULA: LazyLock<CapsulaPhotos> = LazyLock::new(capsula);
+    static DARK_PRESTIGIO: LazyLock<Handle> = LazyLock::new(|| {
+        prestigio(include_bytes!(
+            "../../../../resources/speakers/prestigio-smartvoice/dark-gray.png"
+        ))
+    });
+    static LIGHT_PRESTIGIO: LazyLock<Handle> = LazyLock::new(|| {
+        prestigio(include_bytes!(
+            "../../../../resources/speakers/prestigio-smartvoice/light-gray.png"
+        ))
+    });
     static DARK_MINI: LazyLock<Handle> = LazyLock::new(|| {
         mini(include_bytes!(
             "../../../../resources/speakers/capsula-mini/clock/dark-gray.png"
@@ -60,7 +70,18 @@ fn photo(model: Model, theme: &Theme) -> &'static Handle {
         (Model::Capsula, true) => &CAPSULA.white,
         (Model::CapsulaMiniAmlogic, false) => &DARK_MINI,
         (Model::CapsulaMiniAmlogic, true) => &LIGHT_MINI,
+        (Model::PrestigioSmartvoice, false) => &DARK_PRESTIGIO,
+        (Model::PrestigioSmartvoice, true) => &LIGHT_PRESTIGIO,
     }
+}
+
+fn prestigio(bytes: &[u8]) -> Handle {
+    handle(
+        image::load_from_memory(bytes)
+            .expect("embedded Prestigio SmartVoice photo")
+            .thumbnail(400, 400)
+            .into_rgba8(),
+    )
 }
 
 fn handle(pixels: RgbaImage) -> Handle {

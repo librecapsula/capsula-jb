@@ -14,18 +14,29 @@ pub enum Model {
     Capsula,
     /// The late-revision Capsula Mini (A113X, amlogic).
     CapsulaMiniAmlogic,
+    /// Prestigio SmartVoice (RK3308), stock Loader diagnostics.
+    PrestigioSmartvoice,
 }
 
 impl Model {
     /// The registry and its order: menu rows top to bottom, backup
     /// catalog scans, error vocabularies.
-    pub const ALL: &'static [Model] = &[Model::Capsula, Model::CapsulaMiniAmlogic];
+    pub const ALL: &'static [Model] = &[
+        Model::Capsula,
+        Model::CapsulaMiniAmlogic,
+        Model::PrestigioSmartvoice,
+    ];
+
+    pub fn diagnostics_only(self) -> bool {
+        matches!(self, Self::PrestigioSmartvoice)
+    }
 
     /// The human label (the GUI menu, logs).
     pub fn label(&self) -> &'static str {
         match self {
             Model::Capsula => "Капсула (Большая)",
             Model::CapsulaMiniAmlogic => "Капсула Мини",
+            Model::PrestigioSmartvoice => "Prestigio SmartVoice",
         }
     }
 
@@ -38,6 +49,7 @@ impl Model {
         match self {
             Model::Capsula => "capsula",
             Model::CapsulaMiniAmlogic => "capsula-mini-amlogic",
+            Model::PrestigioSmartvoice => "prestigio-smartvoice",
         }
     }
 
@@ -47,7 +59,7 @@ impl Model {
         Model::ALL.iter().copied().find(|m| m.name() == name)
     }
 
-    /// The vocabulary for messages: "capsula | capsula-mini-amlogic".
+    /// The vocabulary for messages.
     pub fn names() -> String {
         Model::ALL
             .iter()

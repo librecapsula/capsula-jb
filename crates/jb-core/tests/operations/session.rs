@@ -1,7 +1,7 @@
 use super::{Call, Device, SERIAL, catalog};
 use anyhow::{Result, anyhow};
 use jb_core::backend::ConnectError;
-use jb_core::firmware::{BootSlot, FirmwareError, REQUIRED_VERSION};
+use jb_core::firmware::{BootSlot, FirmwareError};
 use jb_core::overlay::JailbreakStatus;
 use jb_core::progress::{AdbStatus, DeviceWait, Progress, UserCancelled};
 use jb_core::scenario::{BackupState, DataAction, Params};
@@ -10,6 +10,8 @@ use std::collections::VecDeque;
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::Duration;
 use tempfile::tempdir;
+
+const REQUIRED_VERSION: &str = "44.90";
 
 // Bound every wait. An unexpected prompt should fail the test, not hang CI.
 const TIMEOUT: Duration = Duration::from_secs(3);
@@ -67,6 +69,52 @@ fn stopped(session: &Session) {
         session.events().recv_timeout(TIMEOUT),
         Err(RecvTimeoutError::Disconnected)
     ));
+}
+
+#[test]
+fn diagnostics_only_model_rejects_all_writes_before_calling_the_platform() {
+    let device = Device {
+        diagnostics: true,
+        restricted_loader: true,
+        ..Device::default()
+    };
+    let trace = device.trace.clone();
+    let session = Session::spawn(Box::new(device), None);
+    connected(&session);
+    for cmd in [
+        Command::Jailbreak(Params {
+            no_backup: true,
+            format_userdata: true,
+            ..Params::default()
+        }),
+        Command::Restore,
+        Command::RestoreStock,
+        Command::Backup,
+    ] {
+        session.command(cmd);
+        assert!(format!("{:#}", finished(&session).unwrap_err()).contains("только диагностика"));
+        assert!(trace.take().is_empty());
+    }
+}
+
+#[test]
+fn other_rockchip_platform_is_rejected_before_backup_even_with_matching_version() {
+    let device = Device {
+        live_platform: Some("prestigio-smartvoice-1"),
+        live: Some((BootSlot::B, "44.90")),
+        ..Device::default()
+    };
+    let trace = device.trace.clone();
+    let session = Session::spawn(Box::new(device), None);
+    connected(&session);
+    session.command(Command::Jailbreak(Params::default()));
+    assert!(matches!(
+        finished(&session)
+            .unwrap_err()
+            .downcast_ref::<FirmwareError>(),
+        Some(FirmwareError::UnsupportedPlatform(_))
+    ));
+    assert_eq!(trace.take(), [Call::ReadFirmware]);
 }
 
 #[test]
@@ -466,7 +514,10 @@ fn skipping_backup_does_not_authorize_an_update_even_with_a_cached_backup() {
     let error = finished(&session).unwrap_err();
     assert_eq!(
         error.downcast_ref::<FirmwareError>(),
-        Some(&FirmwareError::Incompatible("41.4".into()))
+        Some(&FirmwareError::Incompatible {
+            found: "41.4".into(),
+            target: "44.90"
+        })
     );
     assert_eq!(trace.take(), [Call::Backup, Call::ReadFirmware]);
 }

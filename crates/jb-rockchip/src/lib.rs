@@ -8,6 +8,7 @@
 //! after explicit consent. Backup and restore require full read access.
 //! Restricted sessions require explicit formatting without a backup. On
 //! first-generation speakers the plan also includes the stock firmware.
+//! Prestigio SmartVoice has a separate, read-only stock Loader session.
 
 pub mod backup;
 pub mod firmware;
@@ -18,6 +19,7 @@ mod inventory;
 pub mod loader;
 pub mod platform;
 mod rkfw;
+pub use rkfw::verify_rkfw;
 pub mod session;
 pub mod userdata;
 

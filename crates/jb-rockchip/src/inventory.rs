@@ -101,7 +101,11 @@ fn check_file(entry: &BackupEntry, file: &str, size: u64, hash: &str) -> Result<
 
 /// Read only small metadata files. Full image hashing belongs to verify().
 pub(crate) fn inspect(entry: &BackupEntry, serial: &str) -> Result<()> {
-    entry.ensure_identity(Model::Capsula, serial)?;
+    inspect_for(Model::Capsula, entry, serial)
+}
+
+pub(crate) fn inspect_for(model: Model, entry: &BackupEntry, serial: &str) -> Result<()> {
+    entry.ensure_identity(model, serial)?;
     let m = &entry.manifest;
     ensure!(
         !serial.trim().is_empty()

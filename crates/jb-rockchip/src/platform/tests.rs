@@ -21,6 +21,41 @@ use bus::{FakeBus, signature_steps, stock_probe_steps, synth_loader};
 const BATCH_0100: &str = "01009EB3613ABD80";
 
 #[test]
+fn prestigio_uses_only_the_stock_loader_even_with_a_first_generation_serial() {
+    let mut bus = FakeBus::new(vec![], " ABCDEF1234567890 ").with_loader(vec![stock_probe_steps()]);
+    let (id, _) = prestigio::connect(&mut bus).unwrap();
+    assert_eq!(id.model, Model::PrestigioSmartvoice);
+    assert_eq!(id.serial, "ABCDEF1234567890");
+    assert!(!id.firstgen && id.restricted_loader);
+    assert_eq!(bus.opened, [DeviceMode::Loader]);
+    let mut missing = FakeBus::new(vec![], "000000000");
+    assert!(prestigio::connect(&mut missing).is_err());
+    assert!(missing.opened.is_empty());
+}
+
+#[test]
+fn masked_stock_system_has_no_inferred_platform_or_version() {
+    let mut script = Script::default();
+    script.read_lba(
+        1,
+        synth_gpt(&[
+            ("misc", 24576, 2048),
+            ("system_a", 92576, 88064),
+            ("system_b", 180640, 88064),
+            ("userdata", 280992, 166463),
+        ]),
+    );
+    let mut misc = crate::firmware::tests::misc([14, 0, 1], [15, 0, 1]);
+    misc.resize(5 * 512, 0);
+    script.read_lba(24576, misc);
+    script.read_lba(180640, vec![0xcc; 512]);
+    let info = prestigio::inspect(&mut script.session(), &|_| {}).unwrap();
+    assert_eq!(info.active_slot, jb_core::firmware::BootSlot::B);
+    assert_eq!(info.data_bytes, 166463 * 512);
+    assert!(info.firmware.is_none());
+}
+
+#[test]
 fn rejected_usbplug_requests_reentry_then_identifies_the_same_stock_loader() {
     let loader = synth_loader();
     // Fail either transfer, or complete both and time out waiting for UsbPlug.

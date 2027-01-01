@@ -5,19 +5,19 @@ use iced::widget::column;
 pub(super) fn picker(app: &App) -> View<'static> {
     let heading = text("Выберите колонку").font(BOLD).size(32);
 
-    let mut cards = row![].spacing(20);
+    let mut cards = row![].spacing(14);
     for (i, &model) in Model::ALL.iter().enumerate() {
         let focus = Focus::Model(i);
         let selected = app.focus == focus;
         let label = row![
-            text(model.label()).font(BOLD).size(19).width(Fill),
+            text(model.label()).font(BOLD).size(17).width(Fill),
             text("→").size(23).style(BLUE.text()),
         ]
         .align_y(Center)
         .spacing(8);
-        let card = button(column![speaker(model, 184), label].spacing(16))
+        let card = button(column![speaker(model, 164), label].spacing(16))
             .width(Fill)
-            .padding(20)
+            .padding([18, 12])
             .style(move |theme, status| {
                 let hover = matches!(status, button::Status::Hovered | button::Status::Pressed);
                 button::Style {
@@ -36,7 +36,7 @@ pub(super) fn picker(app: &App) -> View<'static> {
     let mut body = column![heading, cards]
         .align_x(Center)
         .spacing(16)
-        .max_width(708);
+        .max_width(900);
     if app.journal.has_report() {
         body = body.push(copy_button(app, LogCopy::Report, "Отчёт для GitHub"));
     }
@@ -73,6 +73,9 @@ fn troubleshooting(model: Model) -> View<'static> {
         }
         Model::CapsulaMiniAmlogic => {
             "Попробуйте другой кабель с передачей данных или USB-хаб без внешнего питания."
+        }
+        Model::PrestigioSmartvoice => {
+            "Зажмите «Плей/пауза» до подключения micro-USB. Если связь прерывается, подключите колонку напрямую кабелем с передачей данных."
         }
     };
     let os = if cfg!(windows) {
@@ -113,6 +116,13 @@ pub(super) fn connection(app: &App) -> View<'_> {
     } else if !waiting {
         instructions = instructions.push(text("Подготовка займёт до 30 секунд.").size(15));
     } else {
+        if app.selected_model.diagnostics_only() {
+            instructions = instructions.push(
+                text("Диагностика через штатный Loader без записи на колонку.")
+                    .size(15)
+                    .style(MUTED.text()),
+            );
+        }
         for line in app
             .hints
             .iter()

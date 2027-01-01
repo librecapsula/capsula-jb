@@ -163,7 +163,7 @@ impl Bus for UsbBus {
 /// Does this USB serial identify the column? Gadget fallbacks report
 /// empty or all-zero strings (the BootROM gadget: "000000000") — those
 /// must never become a backup cache key.
-fn is_identifying(serial: &str) -> bool {
+pub(crate) fn is_identifying(serial: &str) -> bool {
     !serial.is_empty() && serial.chars().any(|c| c != '0')
 }
 

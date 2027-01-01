@@ -9,7 +9,7 @@
 //! blocks the worker until the UI answers (or its end of the channel
 //! closes — that aborts).
 
-use crate::backend::{Backend, ConnectError};
+use crate::backend::{Backend, ConnectError, LoaderInfo};
 use crate::backup::InvalidBackup;
 use crate::backup_catalog::{self, BackupEntry};
 use crate::firmware::{self, BackupFirmware, FirmwareInfo, RecoveryAvailable};
@@ -148,6 +148,7 @@ struct FirmwareCache {
 struct DeviceInfo {
     firmware: Option<FirmwareInfo>,
     jailbreak: Option<JailbreakStatus>,
+    loader: Option<LoaderInfo>,
 }
 
 struct InspectedBackup {
@@ -206,6 +207,7 @@ impl FirmwareCache {
         *self.device.lock().unwrap() = DeviceInfo {
             firmware,
             jailbreak: Some(status),
+            loader: None,
         };
         Ok(())
     }
@@ -335,7 +337,14 @@ impl Session {
     }
 
     pub fn device_firmware(&self) -> Option<FirmwareInfo> {
-        self.firmware.device.lock().unwrap().firmware.clone()
+        let info = self.firmware.device.lock().unwrap();
+        info.firmware
+            .clone()
+            .or_else(|| info.loader.as_ref()?.firmware.clone())
+    }
+
+    pub fn loader_info(&self) -> Option<LoaderInfo> {
+        self.firmware.device.lock().unwrap().loader.clone()
     }
 
     pub fn device_jailbreak(&self) -> Option<JailbreakStatus> {
@@ -392,14 +401,18 @@ impl Drop for Session {
 }
 
 /// Ordinary OTA requires this operation's verified capture.
-fn planned_update(backup: Option<&BackupEntry>, current: FirmwareInfo) -> Result<Option<Update>> {
-    let Err(mismatch) = current.check_version() else {
+fn planned_update(
+    model: Model,
+    backup: Option<&BackupEntry>,
+    current: FirmwareInfo,
+) -> Result<Option<Update>> {
+    let Err(mismatch) = current.check_version(model) else {
         return Ok(None);
     };
     let Some(backup) = backup else {
         return Err(mismatch.into());
     };
-    let update = Update::new(backup.manifest.model, current)?;
+    let update = Update::new(model, current)?;
     for partition in update.partitions() {
         backup
             .require_rollback_image(partition)
@@ -501,8 +514,11 @@ fn run_flash(
     let reader = backend.firmware_reader();
     // A preview is optional. Verify the current system before taking
     // a new automatic snapshot, then re-read it after a reconnect.
-    if !identity.restricted_loader {
-        firmware.current(backend, progress)?;
+    if !identity.restricted_loader
+        && let Some(info) = firmware.current(backend, progress)?
+    {
+        // Even a matching version number cannot identify the board.
+        info.package(identity.model)?;
     }
     let check = |platform: &mut dyn Platform, backup: Option<&BackupEntry>| {
         if let Some(entry) = backup {
@@ -512,7 +528,7 @@ fn run_flash(
             return Update::firstgen(platform.firstgen_boot(progress)?).map(Some);
         }
         match firmware.current(platform, progress)? {
-            Some(info) => planned_update(backup, info),
+            Some(info) => planned_update(identity.model, backup, info),
             None => Ok(None), // restricted stock loader
         }
     };
@@ -661,6 +677,30 @@ fn worker(
                 })
         );
         let result = (|| -> Result<Option<WriteOutcome>> {
+            if identity.model.diagnostics_only() {
+                anyhow::ensure!(
+                    matches!(cmd, Command::InspectDevice),
+                    "Для {} доступна только диагностика.",
+                    identity.model.label()
+                );
+                firmware.clear_device();
+                let info = backend.inspect_loader(&progress)?;
+                log::info!(
+                    "GPT · разделов {} · активный слот {} · userdata {}",
+                    info.partitions,
+                    info.active_slot,
+                    crate::format::humansize(info.data_bytes)
+                );
+                if let Some(installed) = &info.firmware {
+                    log::info!("прошивка на колонке: {installed}");
+                } else {
+                    log::warn!(
+                        "Штатный Loader не даёт прочитать систему. Платформа и версия на колонке не подтверждены."
+                    );
+                }
+                firmware.device.lock().unwrap().loader = Some(info);
+                return Ok(None);
+            }
             match cmd {
                 Command::Jailbreak(params) => {
                     let (outcome, check) = run_flash(

@@ -6,29 +6,32 @@ use super::{
 use crate::app::{App, Busy, DataMode, Focus};
 use iced::widget::{column, container, row, space, text};
 use iced::{Center, Fill};
-use jb_core::firmware::{BootSlot, FirmwareInfo, REQUIRED_VERSION};
+use jb_core::firmware::{BootSlot, FirmwareError, FirmwareInfo};
 use jb_core::format::humansize;
 use jb_core::model::Model;
+use jb_core::ota::Package;
 use jb_core::overlay::JailbreakStatus;
 use jb_core::scenario::BackupState;
 
 pub(super) fn view(app: &App, compact: bool) -> View<'_> {
     let id = app.identity.as_ref().expect("connected speaker");
     let firmware = app.session.as_ref().and_then(|s| s.device_firmware());
-    let variant = match id.model {
-        Model::Capsula if id.firstgen => "· Большая, первое поколение",
-        Model::Capsula => "· Большая",
-        Model::CapsulaMiniAmlogic => "· Мини",
+    let (name, variant) = match id.model {
+        Model::Capsula if id.firstgen => ("Капсула", "· Большая, первое поколение"),
+        Model::Capsula => ("Капсула", "· Большая"),
+        Model::CapsulaMiniAmlogic => ("Капсула", "· Мини"),
+        Model::PrestigioSmartvoice => (id.model.label(), "· Loader"),
     };
     let version = match firmware.as_ref() {
         Some(info) => format!("Прошивка {}  ·  ", info.fw_version),
+        None if id.model.diagnostics_only() => String::new(),
         None if id.restricted_loader => "Ограниченный загрузчик  ·  ".into(),
         None if app.busy == Busy::None && !app.needs_reconnect => "Версия неизвестна  ·  ".into(),
         None => String::new(),
     };
     let device = column![
         row![
-            text("Капсула").font(BOLD).size(22),
+            text(name).font(BOLD).size(22),
             text(variant).style(MUTED.text()).size(22)
         ]
         .spacing(7),
@@ -79,7 +82,9 @@ pub(super) fn view(app: &App, compact: bool) -> View<'_> {
             .push(recovery(app))
             .into();
     }
-    let content = if app.busy != Busy::None {
+    let content = if id.model.diagnostics_only() {
+        diagnostics(app)
+    } else if app.busy != Busy::None {
         working(app)
     } else if app.details {
         details(app)
@@ -95,6 +100,39 @@ pub(super) fn view(app: &App, compact: bool) -> View<'_> {
             .style(panel),
     )
     .into()
+}
+
+fn diagnostics(app: &App) -> View<'_> {
+    let stock = Package::PRESTIGIO;
+    let mut body = column![
+        text("Диагностика без записи").font(BOLD).size(23),
+        text(format!(
+            "Пакет в каталоге  ·  {}  ·  {}",
+            stock.platform(),
+            stock.version()
+        ))
+        .style(MUTED.text())
+        .size(15),
+        divider(),
+    ]
+    .spacing(14);
+    if app.busy != Busy::None {
+        return body.push(text("Читаю разметку и активный слот…")).into();
+    }
+    if let Some(info) = app.session.as_ref().and_then(|s| s.loader_info()) {
+        body = body.push(text(format!(
+            "Активный слот {}  ·  Разделов GPT {}  ·  userdata {}",
+            info.active_slot,
+            info.partitions,
+            humansize(info.data_bytes)
+        )));
+        body = body.push(match info.firmware {
+            Some(fw) => text(format!("На колонке  ·  {}  ·  {}", fw.platform, fw.fw_version)),
+            None => text("Штатный Loader не даёт прочитать систему. Платформа и версия на колонке не подтверждены.").style(WARNING.text()),
+        });
+    }
+    body.push(action(app, Focus::BackToModels, "← К выбору модели", BLUE))
+        .into()
 }
 
 fn intro(title: &str, description: impl Into<String>, tone: Tone) -> View<'_> {
@@ -148,21 +186,24 @@ fn preparation<'a>(app: &'a App, firmware: Option<&FirmwareInfo>, compact: bool)
     {
         sheet = sheet.push(
             text(format!(
-                "Установлю версию {REQUIRED_VERSION} в оба слота. Нужен интернет."
+                "Установлю версию {} в оба слота. Нужен интернет.",
+                Package::CAPSULE_14.version()
             ))
             .font(BOLD),
         );
-    } else if let Some(info) = firmware.filter(|f| f.check_version().is_err()) {
-        if app.settings.no_backup {
-            sheet = sheet.push(
-                text(format!(
-                    "Для версии {REQUIRED_VERSION} снимите галочку «Пропустить копию»."
-                ))
-                .style(WARNING.text()),
-            );
-        } else {
-            sheet = sheet.push(firmware_update(&info.fw_version).size(20));
-        }
+    } else if let Some(info) = firmware
+        && let Err(reason) = info.check_version(app.selected_model)
+    {
+        sheet = sheet.push(match reason {
+            FirmwareError::Incompatible { target, .. } if app.settings.no_backup => text(format!(
+                "Для версии {target} снимите галочку «Пропустить копию»."
+            ))
+            .style(WARNING.text()),
+            FirmwareError::Incompatible { target, .. } => {
+                firmware_update(&info.fw_version, target).size(20)
+            }
+            _ => text(reason.to_string()).style(WARNING.text()),
+        });
     } else if let Some(status) = marker {
         let label = match &status {
             JailbreakStatus::Current => Some("Джейлбрейк уже установлен".into()),
@@ -427,7 +468,7 @@ fn recovery(app: &App) -> View<'_> {
             "Штатная прошивка",
             format!(
                 "Установлю версию {} и удалю все данные с колонки.",
-                jb_core::firmware::REQUIRED_VERSION
+                Package::MINI_6.version()
             ),
             Focus::RestoreStock,
             "Скачать и установить…",

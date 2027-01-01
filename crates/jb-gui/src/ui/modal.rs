@@ -5,9 +5,9 @@ use super::{
 use crate::app::{AdvancedSettings, App, Confirm, Focus, Message, backup_date};
 use iced::widget::{Column, column, container, row, scrollable, text, text_input};
 use iced::{Center, Fill, Font, Theme, border};
-use jb_core::firmware::REQUIRED_VERSION;
 use jb_core::format::humansize;
 use jb_core::model::Model;
+use jb_core::ota::Package;
 use jb_core::progress::AdbStatus;
 use jb_core::scenario::{DataAction, MISC_REPAIR_NOTICE, WriteKind, WritePlan};
 use std::net::Ipv4Addr;
@@ -64,9 +64,10 @@ fn write_body<'a>(app: &App, plan: &'a WritePlan) -> Column<'a, Message> {
     if plan.kind == WriteKind::Jailbreak {
         if let Some(update) = &plan.update {
             body = body.push(match update.source_version() {
-                Some(version) => firmware_update(version),
+                Some(version) => firmware_update(version, update.target_version()),
                 None => text(format!(
-                    "Установлю прошивку {REQUIRED_VERSION} для {} в оба слота. Текущая версия неизвестна.",
+                    "Установлю прошивку {} для {} в оба слота. Текущая версия неизвестна.",
+                    update.target_version(),
                     update.platform()
                 ))
                 .font(BOLD),
@@ -129,7 +130,8 @@ fn write_body<'a>(app: &App, plan: &'a WritePlan) -> Column<'a, Message> {
             body = body
                 .push(
                     text(format!(
-                        "Скачаю и установлю штатную прошивку {REQUIRED_VERSION}."
+                        "Скачаю и установлю штатную прошивку {}.",
+                        Package::MINI_6.version()
                     ))
                     .font(BOLD),
                 )
@@ -170,7 +172,12 @@ pub(super) fn view<'a>(app: &App, prompt: &'a Confirm) -> View<'a> {
     let (title, body, accept, accent) = match prompt {
         Confirm::Firmware(reason) => (
             match reason {
-                jb_core::firmware::FirmwareError::Incompatible(_) => "Для смены версии нужна копия",
+                jb_core::firmware::FirmwareError::Incompatible { .. } => {
+                    "Для смены версии нужна копия"
+                }
+                jb_core::firmware::FirmwareError::UnsupportedPlatform(_) => {
+                    "Проверьте модель колонки"
+                }
                 jb_core::firmware::FirmwareError::Unknown => "Версия прошивки неизвестна",
             },
             column![
@@ -303,6 +310,8 @@ pub(super) fn view<'a>(app: &App, prompt: &'a Confirm) -> View<'a> {
                 text(why).style(DANGER.text()),
                 text(match app.selected_model {
                     Model::Capsula => "Переподключите колонку и нажмите «Продолжить».",
+                    Model::PrestigioSmartvoice =>
+                        "Нажмите «Продолжить». Зажмите «Плей/пауза» и переподключите micro-USB.",
                     Model::CapsulaMiniAmlogic =>
                         "Нажмите «Продолжить», затем переподключите Мини по USB.",
                 }),

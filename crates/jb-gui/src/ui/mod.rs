@@ -156,7 +156,9 @@ fn session(app: &App, height: f32) -> View<'_> {
         footer = footer.push(
             text(match app.selected_model {
                 Model::Capsula => "Не отключайте питание и USB-кабель",
-                Model::CapsulaMiniAmlogic => "Не отключайте USB-кабель",
+                Model::CapsulaMiniAmlogic | Model::PrestigioSmartvoice => {
+                    "Не отключайте USB-кабель"
+                }
             })
             .font(BOLD)
             .size(14)
@@ -224,8 +226,7 @@ fn session(app: &App, height: f32) -> View<'_> {
         .into()
 }
 
-fn firmware_update<'a>(current: &str) -> iced::widget::Text<'a> {
-    let target = jb_core::firmware::REQUIRED_VERSION;
+fn firmware_update<'a>(current: &str, target: &str) -> iced::widget::Text<'a> {
     text(format!("Прошивка будет обновлена с {current} до {target}")).font(BOLD)
 }
 

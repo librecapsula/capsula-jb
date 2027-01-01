@@ -13,6 +13,7 @@ use clap::{CommandFactory, Parser, Subcommand};
 use jb_core::backup_catalog::{self, BackupEntry};
 use jb_core::format::humansize;
 use jb_core::model::Model;
+use jb_core::ota::Package;
 use jb_core::overlay::WifiNetwork;
 use jb_core::progress::UserCancelled;
 use jb_core::scenario::{BackupState, Params, WriteKind, WritePlan};
@@ -32,8 +33,8 @@ fn model_parser() -> impl TypedValueParser<Value = Model> {
 #[command(
     name = "capsula-jb",
     version,
-    about = "Джейлбрейк VK Capsula с сохранением текущих данных колонки",
-    after_help = "Обычная прошивка с бэкапом для отката\n  capsula-jb --cli --model capsula\n  capsula-jb --cli --model capsula-mini-amlogic\n\nОткат из бэкапа этой колонки\n  capsula-jb --cli --model capsula restore\n  capsula-jb --cli --model capsula-mini-amlogic restore\n\nЕсли снятие бэкапа прервалось, повторите команду. Новый бэкап будет снят с начала."
+    about = "Джейлбрейк VK Capsula и диагностика Prestigio SmartVoice",
+    after_help = "Диагностика Prestigio SmartVoice без записи\n  capsula-jb --cli --model prestigio-smartvoice inspect\n\nОбычная прошивка с бэкапом для отката\n  capsula-jb --cli --model capsula\n  capsula-jb --cli --model capsula-mini-amlogic\n\nОткат из бэкапа этой колонки\n  capsula-jb --cli --model capsula restore\n  capsula-jb --cli --model capsula-mini-amlogic restore\n\nЕсли снятие бэкапа прервалось, повторите команду. Новый бэкап будет снят с начала."
 )]
 struct Cli {
     /// Запустить без окна и паузы при выходе
@@ -87,6 +88,16 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Показать проверенные пакеты по платформам без подключения колонки
+    Firmwares,
+    /// Проверить локальный пакет Rockchip по размеру, SHA256, RKFW и devinfo без USB
+    VerifyRkfw {
+        /// Точный идентификатор из списка firmwares
+        platform: String,
+        file: PathBuf,
+    },
+    /// Прочитать сведения о Prestigio SmartVoice через штатный Loader без записи
+    Inspect,
     /// Создать полный бэкап или проверить существующий
     Backup,
     /// Восстановить колонку из её бэкапа. На Мини с неизвестной системой вернуть разметку и оба слота
@@ -210,12 +221,30 @@ impl Cli {
         if self.report.is_some()
             && matches!(
                 self.command,
-                Some(Command::Monitor | Command::Backups { .. } | Command::BackupDelete { .. })
+                Some(
+                    Command::Monitor
+                        | Command::Backups { .. }
+                        | Command::BackupDelete { .. }
+                        | Command::Firmwares
+                        | Command::VerifyRkfw { .. }
+                )
             )
         {
-            bail!("--report доступен при прошивке, снятии бэкапа и восстановлении");
+            bail!("--report доступен для операций с колонкой");
         }
-        if self.command.is_some() {
+        let diagnostics = self.model.is_some_and(Model::diagnostics_only);
+        if matches!(self.command, Some(Command::Inspect)) && !diagnostics {
+            bail!("inspect требует --model prestigio-smartvoice");
+        }
+        if diagnostics
+            && matches!(
+                self.command,
+                Some(Command::Backup | Command::Restore | Command::RestoreStock)
+            )
+        {
+            bail!("Для Prestigio SmartVoice доступна только диагностика (inspect).");
+        }
+        if self.command.is_some() || diagnostics {
             for (enabled, flag) in [
                 (self.format_userdata, "--format-userdata"),
                 (self.no_backup, "--no-backup"),
@@ -244,6 +273,32 @@ impl Cli {
 fn run(cli: Cli, wait: Option<Duration>, export: &mut Option<ReportFile>) -> anyhow::Result<()> {
     cli.validate()?;
     let command = match cli.command {
+        Some(Command::Firmwares) => {
+            for package in Package::ALL {
+                if cli.model.is_none_or(|model| model == package.model()) {
+                    println!("{}\t{}", package.platform(), package.version());
+                }
+            }
+            return Ok(());
+        }
+        Some(Command::VerifyRkfw { platform, file }) => {
+            let package = Package::ALL
+                .iter()
+                .find(|p| p.platform() == platform && cli.model.is_none_or(|m| m == p.model()))
+                .with_context(|| {
+                    format!("Нет проверенного пакета для платформы {platform} и выбранной модели")
+                })?;
+            let input = std::fs::File::open(&file).with_context(|| file.display().to_string())?;
+            let loader = jb_rockchip::verify_rkfw(*package, input, &|_| {})?;
+            log::info!(target: logging::PROMPT,
+                "Пакет проверен · {} · {}\nSHA-256 загрузчика в RKFW и RKAF  {loader}",
+                package.platform(),
+                package.version()
+            );
+            return Ok(());
+        }
+        Some(Command::Inspect) => SessionCommand::InspectDevice,
+        None if cli.model.is_some_and(Model::diagnostics_only) => SessionCommand::InspectDevice,
         Some(Command::Monitor) => return monitor_bus(),
         Some(Command::Backups { verify }) => return list_backups(Path::new("backup"), verify),
         Some(Command::BackupDelete { model, serial }) => {
@@ -668,6 +723,10 @@ mod tests {
             "--no-adbd backup",
             "--model capsula backup-delete capsula-mini-amlogic TEST --yes",
             "backups --report issue.txt",
+            "--model prestigio-smartvoice --yes --format-userdata --no-backup",
+            "--model prestigio-smartvoice restore",
+            "--model prestigio-smartvoice backup",
+            "--model capsula inspect",
         ] {
             if let Ok(cli) =
                 Cli::try_parse_from(std::iter::once("capsula-jb").chain(args.split_whitespace()))

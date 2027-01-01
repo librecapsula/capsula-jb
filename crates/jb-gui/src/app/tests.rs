@@ -51,6 +51,29 @@ fn pending_write(update: Option<Update>) -> (App, Receiver<Decision>) {
 }
 
 #[test]
+fn prestigio_dashboard_only_offers_diagnostics_and_a_return_to_the_picker() {
+    let mut app = test_app();
+    app.selected_model = Model::PrestigioSmartvoice;
+    app.on_session_event(Event::DeviceConnected {
+        identity: Identity {
+            model: Model::PrestigioSmartvoice,
+            serial: "TEST".into(),
+            firstgen: false,
+            restricted_loader: true,
+        },
+    });
+    app.on_session_event(Event::Finished(Ok(None)));
+    app.settings.format_userdata = true;
+    app.settings.no_backup = true;
+    assert!(!app.can_prepare_flash());
+    assert!(!app.enabled(Focus::Advanced));
+    assert_eq!(app.primary_focus(), Focus::BackToModels);
+    app.on_key(Key::Named(Named::Escape), Modifiers::default());
+    assert_eq!(app.screen, Screen::ModelSelect);
+    assert_eq!(app.selected_model, Model::PrestigioSmartvoice);
+}
+
+#[test]
 fn shortcuts_and_repeated_enter_cannot_approve_a_write() {
     let update = Update::new(
         Model::Capsula,

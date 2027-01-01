@@ -2,11 +2,11 @@
 //! Pin the complete packages, including the partition table/manifest and
 //! signatures, before either backend gets to parse any network input.
 
-use crate::firmware::{BootSlot, FirmwareInfo, REQUIRED_VERSION};
+use crate::firmware::{BootSlot, FirmwareInfo};
 use crate::format::humansize;
 use crate::model::Model;
 use crate::progress::{Progress, ProgressFn};
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::time::Duration;
@@ -14,7 +14,6 @@ use std::time::Duration;
 #[derive(Clone, Debug)]
 pub struct Update {
     source: Source,
-    model: Model,
     package: Package,
 }
 
@@ -33,10 +32,14 @@ pub enum FirstgenBoot {
 
 impl Update {
     pub fn new(model: Model, source: FirmwareInfo) -> Result<Self> {
+        ensure!(
+            !model.diagnostics_only(),
+            "для {} доступна только диагностика",
+            model.label()
+        );
         let package = Package::new(model, &source.platform)?;
         Ok(Self {
             source: Source::Installed(source),
-            model,
             package,
         })
     }
@@ -45,8 +48,7 @@ impl Update {
     pub fn firstgen(boot: FirstgenBoot) -> Result<Self> {
         Ok(Self {
             source: Source::FirstGeneration(boot),
-            model: Model::Capsula,
-            package: Package::new(Model::Capsula, "Capsule-14")?,
+            package: Package::CAPSULE_14,
         })
     }
 
@@ -94,13 +96,17 @@ impl Update {
     }
 
     pub fn platform(&self) -> &str {
-        &self.package.platform
+        self.package.platform()
+    }
+
+    pub fn target_version(&self) -> &'static str {
+        self.package.version()
     }
 
     pub(crate) fn installed(self) -> Option<FirmwareInfo> {
         match self.source {
             Source::Installed(info) => Some(FirmwareInfo {
-                fw_version: REQUIRED_VERSION.into(),
+                fw_version: self.package.version().into(),
                 ..info
             }),
             // Restricted writes lack full read-back, even after a successful reboot.
@@ -112,7 +118,7 @@ impl Update {
         let mut parts = Vec::new();
         for slot in self.target_slots() {
             parts.extend([slot.system_partition(), slot.boot_partition()]);
-            if self.model == Model::Capsula {
+            if self.package.model == Model::Capsula {
                 parts.push(slot.vbmeta_partition());
             }
         }
@@ -121,9 +127,9 @@ impl Update {
 
     pub fn description(&self) -> String {
         let parts = self.partitions().join(", ");
-        let device = match self.model {
+        let device = match self.package.model {
             Model::Capsula => self.platform(),
-            Model::CapsulaMiniAmlogic => self.model.label(),
+            model => model.label(),
         };
         let (version, target) = match &self.source {
             Source::Installed(info) => (
@@ -133,67 +139,106 @@ impl Update {
             Source::FirstGeneration(_) => ("текущая версия неизвестна".into(), "оба слота".into()),
         };
         format!(
-            "{device} · {version}. Скачаю прошивку {REQUIRED_VERSION} с vcfw.vkcdn.ru ({}) и обновлю {target} ({parts}).",
+            "{device} · {version}. Скачаю прошивку {} с vcfw.vkcdn.ru ({}) и обновлю {target} ({parts}).",
+            self.target_version(),
             humansize(self.package.size as u64),
         )
     }
 }
 
-/// A pinned release, independent of the installed version and slot.
-/// Recovery has no usable source system from which to construct an Update.
-#[derive(Clone, Debug)]
+/// A complete stock package. A known release does not imply write support.
+#[derive(Clone, Copy, Debug)]
 pub struct Package {
-    platform: String,
+    model: Model,
+    platform: &'static str,
+    version: &'static str,
     size: usize,
     sha256: &'static str,
 }
 
 impl Package {
+    pub const CAPSULE_14: Self = Self {
+        model: Model::Capsula,
+        platform: "Capsule-14",
+        version: "44.90",
+        size: 49_494_545,
+        sha256: "b13af88714cfc114f2c6909c6e56a2ecbefc77d4fb857df0e78bacff0a44ad26",
+    };
+    pub const MINI_6: Self = Self {
+        model: Model::CapsulaMiniAmlogic,
+        platform: "Capsula-mini-6",
+        version: "44.90",
+        size: 63_473_152,
+        sha256: "7aa9055240b33f4115524b7d7b149653ae867309870baa2ce6e64382d050641c",
+    };
+    pub const PRESTIGIO: Self = Self {
+        model: Model::PrestigioSmartvoice,
+        platform: "prestigio-smartvoice-1",
+        version: "29.13.4-prod",
+        size: 52_595_217,
+        sha256: "af8f019a14c9ed84f0713a1d8d489b099761c1547cf163ffef3bd73bbcf25159",
+    };
+
+    /// Targets pinned by this build, not a live feed of release versions.
+    pub const ALL: &'static [Self] = &[
+        Self::CAPSULE_14,
+        Self {
+            model: Model::Capsula,
+            platform: "Capsule-15",
+            version: "44.90",
+            size: 50_924_049,
+            sha256: "aa219c810cfe5c0ac9d761832962ff33236e484a377b5076ee3cb1e56347fde4",
+        },
+        Self {
+            model: Model::Capsula,
+            platform: "Capsula-mini-2",
+            version: "44.90",
+            size: 50_952_721,
+            sha256: "eedeffe4585a24a199a89f11f6d06e94c62a1ef9ee3e148c578c390fd36e9286",
+        },
+        Self {
+            model: Model::Capsula,
+            platform: "Capsula-mini-4",
+            version: "44.90",
+            size: 50_919_953,
+            sha256: "ea941360e203353d39f417ba5be6562a1004422240ea2aabede28ee67082c152",
+        },
+        Self {
+            model: Model::Capsula,
+            platform: "Capsula-mini-5",
+            version: "44.90",
+            size: 50_924_049,
+            sha256: "3f62aafa96ca3db2ef072afde919cc2d5d3663d493ec3fd55663db41420100f0",
+        },
+        Self::MINI_6,
+        Self::PRESTIGIO,
+    ];
+
     pub fn new(model: Model, platform: &str) -> Result<Self> {
-        // Original 44.90 files from vcfw.vkcdn.ru. Never substitute another
-        // board revision, even when the file size or loader is identical.
-        let (size, sha256) = match (model, platform) {
-            (Model::Capsula, "Capsule-14") => (
-                49_494_545,
-                "b13af88714cfc114f2c6909c6e56a2ecbefc77d4fb857df0e78bacff0a44ad26",
-            ),
-            (Model::Capsula, "Capsule-15") => (
-                50_924_049,
-                "aa219c810cfe5c0ac9d761832962ff33236e484a377b5076ee3cb1e56347fde4",
-            ),
-            (Model::Capsula, "Capsula-mini-2") => (
-                50_952_721,
-                "eedeffe4585a24a199a89f11f6d06e94c62a1ef9ee3e148c578c390fd36e9286",
-            ),
-            (Model::Capsula, "Capsula-mini-4") => (
-                50_919_953,
-                "ea941360e203353d39f417ba5be6562a1004422240ea2aabede28ee67082c152",
-            ),
-            (Model::Capsula, "Capsula-mini-5") => (
-                50_924_049,
-                "3f62aafa96ca3db2ef072afde919cc2d5d3663d493ec3fd55663db41420100f0",
-            ),
-            (Model::CapsulaMiniAmlogic, "Capsula-mini-6") => (
-                63_473_152,
-                "7aa9055240b33f4115524b7d7b149653ae867309870baa2ce6e64382d050641c",
-            ),
-            _ => bail!(
-                "для {} ({}) нет проверенного обновления до {REQUIRED_VERSION}",
-                platform,
-                model.label()
-            ),
-        };
-        Ok(Self {
-            platform: platform.into(),
-            size,
-            sha256,
-        })
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|p| p.model == model && p.platform == platform)
+            .with_context(|| format!("для {platform} ({}) нет проверенного пакета", model.label()))
+    }
+
+    pub fn model(self) -> Model {
+        self.model
+    }
+
+    pub const fn platform(self) -> &'static str {
+        self.platform
+    }
+
+    pub const fn version(self) -> &'static str {
+        self.version
     }
 
     fn url(&self) -> String {
         format!(
-            "https://vcfw.vkcdn.ru/{}/{REQUIRED_VERSION}?capsula_jb={}",
+            "https://vcfw.vkcdn.ru/{}/{}?capsula_jb={}",
             self.platform,
+            self.version,
             env!("CARGO_PKG_VERSION")
         )
     }
@@ -230,7 +275,7 @@ impl Package {
 
     /// Read and authenticate a complete package, including its manifest.
     pub fn receive(&self, mut reader: impl Read, progress: ProgressFn) -> Result<Vec<u8>> {
-        let name = format!("Загрузка {REQUIRED_VERSION}");
+        let name = format!("Загрузка {}", self.version);
         let total = self.size as u64;
         progress(Progress::TransferStart {
             name: name.clone(),
@@ -266,9 +311,10 @@ impl Package {
     pub fn verify_devinfo(&self, data: &[u8]) -> Result<()> {
         let (platform, version) = FirmwareInfo::devinfo_fields(data)?;
         ensure!(
-            platform == self.platform && version == REQUIRED_VERSION,
-            "в пакете {platform} {version}, ожидалась {} {REQUIRED_VERSION}",
-            self.platform
+            platform == self.platform && version == self.version,
+            "в пакете {platform} {version}, ожидалась {} {}",
+            self.platform,
+            self.version
         );
         Ok(())
     }
@@ -303,6 +349,35 @@ mod tests {
         for (board, version) in [("Capsule-14", "44.90"), ("Capsula-mini-6", "44.91")] {
             let other = format!("\x7fELF\0{board}\0PLATFORM=%s\n\0{version}\0FW_VERSION=%s\n\0");
             assert!(update.verify_devinfo(other.as_bytes()).is_err());
+        }
+    }
+
+    #[test]
+    fn platform_and_version_are_both_required_even_on_the_same_soc() {
+        let model = Model::PrestigioSmartvoice;
+        let package = Package::new(model, "prestigio-smartvoice-1").unwrap();
+        assert_eq!(package.version(), "29.13.4-prod");
+        assert!(
+            package
+                .url()
+                .contains("/prestigio-smartvoice-1/29.13.4-prod?")
+        );
+        assert!(Package::new(model, "Capsule-14").is_err());
+        assert!(Package::new(model, "RK3308").is_err());
+        assert!(Package::new(Model::Capsula, "prestigio-smartvoice-1").is_err());
+        let mut installed = source("prestigio-smartvoice-1");
+        installed.fw_version = "29.13.4-prod".into();
+        installed.check_version(model).unwrap();
+        assert!(installed.check_version(Model::Capsula).is_err());
+        assert!(Update::new(model, installed).is_err());
+        for (platform, version, ok) in [
+            ("prestigio-smartvoice-1", "29.13.4-prod", true),
+            ("prestigio-smartvoice-1", "29.13.4", false),
+            ("prestigio-smartvoice-1", "44.90", false),
+            ("Capsule-14", "29.13.4-prod", false),
+        ] {
+            let data = format!("\x7fELF\0{version}\0FW_VERSION=%s\n\0{platform}\0PLATFORM=%s\n\0");
+            assert_eq!(package.verify_devinfo(data.as_bytes()).is_ok(), ok);
         }
     }
 
