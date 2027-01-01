@@ -5,8 +5,10 @@
 # (STATUS_STACK_OVERFLOW in __rust_probestack) at "querying latest
 # firmware", while the Linux build on the same code path was fine.
 # Reserve the same 8 MiB on Windows so all platforms are equal.
+# Link the MSVC runtime into the executable. A clean Windows install
+# may lack VCRUNTIME140.dll, preventing even WinUSB setup from starting.
 [target.x86_64-pc-windows-msvc]
-rustflags = ["-C", "link-arg=/STACK:8388608"]
+rustflags = ["-C", "link-arg=/STACK:8388608", "-C", "target-feature=+crt-static"]
 
 # Kept for completeness in case a GNU-target build is ever produced.
 # The GNU toolchain embeds manifests differently (windres resource), so

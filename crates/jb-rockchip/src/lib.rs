@@ -4,16 +4,23 @@
 //! and [`jb_core::scenario::Platform`] implementations that drive the
 //! shared scenario skeleton over this hardware.
 //!
-//! First-generation columns (their locked BootROM rejects our loader)
-//! and `--no-backup` runs work over the stock loader; on first
-//! generation the dump is NOT intact (0xCC above the 32 MiB read mask)
-//! and userdata is always built from scratch.
+//! Speakers that cannot launch our RAM loader use the stock loader
+//! after explicit consent. Backup and restore require full read access.
+//! Restricted sessions require explicit formatting without a backup. On
+//! first-generation speakers the plan also includes the stock firmware.
 
 pub mod backup;
+pub mod firmware;
 pub mod firstgen;
 pub mod flash;
 pub mod gpt;
+mod inventory;
 pub mod loader;
 pub mod platform;
+mod rkfw;
 pub mod session;
 pub mod userdata;
+
+#[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod common;

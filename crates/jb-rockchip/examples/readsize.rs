@@ -12,19 +12,29 @@
 //! the device streams into a pipe nobody drains), so the run stops
 //! there on purpose — power-cycle the board afterwards to recover.
 //!
-//!   cargo run -p jb-core --example readsize --release
+//!   cargo run -p jb-rockchip --example readsize --release
 
-use jb_rockchip::backup::patch_read_limit;
 use jb_core::config::Config;
-use jb_rockchip::session::{bring_up, BringUpError, UsbBus};
+use jb_rockchip::backup::patch_read_limit;
+use jb_rockchip::session::{BringUpError, UsbBus, bring_up};
 
 fn main() -> anyhow::Result<()> {
     let config = Config::embedded();
     let loader = jb_rockchip::loader::embedded()?;
     let mut bus = UsbBus;
-    let up = match bring_up(&mut bus, &config, &loader, None, false, &|_| {}) {
+    let up = match bring_up(
+        &mut bus,
+        config,
+        &loader,
+        None,
+        jb_rockchip::session::Goal::UsbPlug,
+        &|_| {},
+    ) {
         Ok(v) => v,
         Err(BringUpError::LoaderRejected) => anyhow::bail!("BootROM rejected the loader"),
+        Err(BringUpError::FirstGeneration { serial }) => anyhow::bail!(
+            "the BootROM refuses our loader ({serial}) — this probe needs our usbplug"
+        ),
         Err(e) => return Err(e.into()),
     };
     if up.firstgen {
@@ -38,7 +48,7 @@ fn main() -> anyhow::Result<()> {
         info.sector_total / 2 / 1024,
         info.block_size
     );
-    patch_read_limit(&mut s, &config, &|_| {})?;
+    patch_read_limit(&mut s, config, &|_| {})?;
 
     let lba = 0x2000u32; // inside the first partitions, below the stock limit
     for sectors in [1u32, 64, 512, 1024, 2048, 3072, 4096, 6144, 8192, 16384] {

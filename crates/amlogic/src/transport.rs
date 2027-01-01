@@ -9,12 +9,12 @@
 //! nusb rides the OS USB stack directly on Linux/macOS and the built-in
 //! WinUSB driver on Windows, so no libusb and no kernel patches are
 //! needed; on Windows the device only needs a WinUSB-class driver
-//! assignment (the vendor update tool's driver or Zadig).
+//! assignment (prepared by capsula-jb before discovery).
 
 use crate::error::{Error, Result};
+use nusb::MaybeFuture;
 use nusb::descriptors::TransferType;
 use nusb::transfer::{ControlIn, ControlOut, ControlType, Direction, Recipient};
-use nusb::MaybeFuture;
 use std::io::{Read as _, Write as _};
 use std::time::Duration;
 
@@ -103,6 +103,7 @@ pub trait Transport {
 /// Transport over nusb (blocking IO via the MaybeFuture/EndpointRead/
 /// EndpointWrite adapters).
 pub struct NusbTransport {
+    info: nusb::DeviceInfo,
     device: nusb::Device,
     interface: nusb::Interface,
     /// bulk-IN endpoint (usually 0x81).
@@ -112,6 +113,11 @@ pub struct NusbTransport {
 }
 
 impl NusbTransport {
+    /// Location of the actual download session, including after a reconnect.
+    pub fn usb_port(&self) -> (&str, &[u8]) {
+        (self.info.bus_id(), self.info.port_chain())
+    }
+
     /// Open a device only when exactly one matching instance is present.
     pub fn open_unique(vid: u16, pid: u16) -> Result<Self> {
         let info = unique_device(
@@ -163,6 +169,7 @@ impl NusbTransport {
             .ok_or_else(|| Error::Usb("device has no bulk endpoints".into()))?;
 
         Ok(NusbTransport {
+            info: info.clone(),
             device,
             interface,
             ep_in,

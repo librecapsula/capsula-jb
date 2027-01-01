@@ -2,9 +2,9 @@
 //! device-mode enumeration.
 
 use crate::error::{Error, Result};
+use nusb::MaybeFuture;
 use nusb::descriptors::TransferType;
 use nusb::transfer::{Buffer, ControlOut, ControlType, Direction, Recipient, TransferError};
-use nusb::MaybeFuture;
 
 /// Snapshot of a Rockchip device present on the bus.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -117,6 +117,8 @@ const BULK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// Transport over nusb (blocking IO via the MaybeFuture/EndpointRead/
 /// EndpointWrite adapters).
 pub struct NusbTransport {
+    // Keep the physical port across the transition from loader to adbd.
+    pub(crate) info: nusb::DeviceInfo,
     #[allow(dead_code)] // kept for the interface lifetime
     device: nusb::Device,
     interface: nusb::Interface,
@@ -169,6 +171,7 @@ impl NusbTransport {
         };
 
         Ok(NusbTransport {
+            info: info.clone(),
             device,
             interface,
             ep_in,
@@ -287,10 +290,10 @@ pub fn device_serial(mode: &DeviceMode) -> Option<String> {
 pub fn list_modes() -> Result<Vec<DeviceMode>> {
     let mut modes: Vec<DeviceMode> = Vec::new();
     for d in nusb::list_devices().wait()? {
-        if let Some(m) = DeviceMode::from_bus(d.vendor_id(), d.product_id(), d.product_string()) {
-            if !modes.contains(&m) {
-                modes.push(m);
-            }
+        if let Some(m) = DeviceMode::from_bus(d.vendor_id(), d.product_id(), d.product_string())
+            && !modes.contains(&m)
+        {
+            modes.push(m);
         }
     }
     Ok(modes)

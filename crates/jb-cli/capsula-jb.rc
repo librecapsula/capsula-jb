@@ -1,3 +1,4 @@
 // RT_MANIFEST resource (id 1, the executable's manifest).
 #include <winuser.h>
 1 RT_MANIFEST "capsula-jb.manifest"
+1 ICON "../../resources/icon/capsula-jb.ico"

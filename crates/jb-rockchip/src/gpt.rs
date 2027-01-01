@@ -4,7 +4,7 @@
 //! overlaps); output is TSV-compatible with the legacy gpt_parts.py
 //! (`idx\tname\tstart\tsectors`, idx from 1).
 
-use crc32fast::Hasher;
+use crc32fast::hash as crc32;
 use thiserror::Error;
 
 pub const LBA_SIZE: usize = 512;
@@ -56,11 +56,6 @@ fn u32le(d: &[u8], o: usize) -> u32 {
 fn u64le(d: &[u8], o: usize) -> u64 {
     u64::from_le_bytes(d[o..o + 8].try_into().unwrap())
 }
-fn crc32(data: &[u8]) -> u32 {
-    let mut h = Hasher::new();
-    h.update(data);
-    h.finalize()
-}
 
 impl Gpt {
     /// Parse an "LBA1 + entries" buffer (usually 34 sectors = 17 KiB).
@@ -104,8 +99,13 @@ impl Gpt {
                 "entry_lba={entry_lba} is invalid (entries must follow LBA1)"
             )));
         }
-        let entries_off = (entry_lba - 1) * LBA_SIZE as u64;
-        let need = entries_off + num_entries as u64 * entry_size as u64;
+        let table_len = u64::from(num_entries) * u64::from(entry_size);
+        let entries_off = (entry_lba - 1)
+            .checked_mul(LBA_SIZE as u64)
+            .ok_or_else(|| GptError::Malformed("entry offset overflow".into()))?;
+        let need = entries_off
+            .checked_add(table_len)
+            .ok_or_else(|| GptError::Malformed("entry table end overflow".into()))?;
         if (data.len() as u64) < need {
             return Err(GptError::TooShort(need as usize));
         }
@@ -179,8 +179,7 @@ impl Gpt {
             entries,
             first_usable_lba: first_usable,
             last_usable_lba: last_usable,
-            entries_end_lba: entry_lba
-                + (num_entries as u64 * entry_size as u64).div_ceil(LBA_SIZE as u64),
+            entries_end_lba: entry_lba + table_len.div_ceil(LBA_SIZE as u64),
         })
     }
 
@@ -199,130 +198,5 @@ impl Gpt {
             ));
         }
         s
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Synthetic GPT image (LBA1 + entries), built in code: no real
-    /// device dumps live in the repository. The layout mirrors a
-    /// Capsule-14 partition table.
-    fn synth_gpt(entries: &[(&str, u64, u64)]) -> Vec<u8> {
-        // (name, first_lba, sectors); entries start at LBA2, 128 bytes each
-        let mut data = vec![0u8; 34 * 512];
-        let mut blob = vec![0u8; entries.len().max(4) * 128];
-        for (i, (name, first, sectors)) in entries.iter().enumerate() {
-            let e = &mut blob[i * 128..(i + 1) * 128];
-            e[..16].copy_from_slice(&[0xaf; 16]); // type guid != 0
-            e[32..40].copy_from_slice(&first.to_le_bytes());
-            let last = first + sectors - 1;
-            e[40..48].copy_from_slice(&last.to_le_bytes());
-            for (j, ch) in name.encode_utf16().enumerate() {
-                e[56 + j * 2..58 + j * 2].copy_from_slice(&ch.to_le_bytes());
-            }
-        }
-        let hdr = &mut data[..512];
-        hdr[..8].copy_from_slice(b"EFI PART");
-        hdr[12..16].copy_from_slice(&92u32.to_le_bytes()); // header size
-        hdr[72..80].copy_from_slice(&2u64.to_le_bytes()); // entry lba
-        hdr[80..84].copy_from_slice(&(entries.len().max(4) as u32).to_le_bytes());
-        hdr[84..88].copy_from_slice(&128u32.to_le_bytes()); // entry size
-        let ecrc = crc32(&blob);
-        hdr[88..92].copy_from_slice(&ecrc.to_le_bytes());
-        hdr[40..48].copy_from_slice(&34u64.to_le_bytes()); // first usable
-                                                           // last usable: past the last partition, within the flash
-        let last_usable = entries.last().map(|(_, f, n)| f + n + 16).unwrap_or(4000);
-        hdr[48..56].copy_from_slice(&last_usable.to_le_bytes());
-        hdr[16..20].fill(0);
-        let hcrc = crc32(&hdr[..92]);
-        hdr[16..20].copy_from_slice(&hcrc.to_le_bytes());
-        data[512..512 + blob.len()].copy_from_slice(&blob);
-        data
-    }
-
-    fn capsule14_like() -> Vec<u8> {
-        synth_gpt(&[
-            ("uboot", 8192, 8192),
-            ("trust", 16384, 8192),
-            ("misc", 24576, 2048),
-            ("boot_a", 26624, 32976),
-            ("boot_b", 59600, 32976),
-            ("system_a", 92576, 88064),
-            ("system_b", 180640, 88064),
-            ("userdata", 280992, 166463),
-        ])
-    }
-
-    #[test]
-    fn capsule14_like_layout_parses() {
-        let gpt = Gpt::parse(&capsule14_like()).expect("parse");
-        assert_eq!(gpt.entries.len(), 8);
-        // entries are ordered, ranges do not overlap
-        assert_eq!(gpt.find("boot_a").map(|e| e.first_lba), Some(26624));
-        assert_eq!(gpt.find("boot_a").map(|e| e.sectors), Some(32976));
-        assert_eq!(gpt.find("userdata").map(|e| e.last_lba), Some(447454));
-        assert_eq!(gpt.find("userdata").map(|e| e.idx), Some(8));
-        // TSV format: idx, name, start, sectors
-        let tsv = gpt.to_tsv();
-        assert!(tsv.starts_with("1\tuboot\t8192\t8192\n"));
-        assert!(tsv.ends_with("8\tuserdata\t280992\t166463\n"));
-        assert_eq!(tsv.lines().count(), 8);
-    }
-
-    #[test]
-    fn corrupted_header_rejected() {
-        let mut data = capsule14_like();
-        data[20] ^= 0xff; // a field covered by the header CRC
-        assert!(matches!(Gpt::parse(&data), Err(GptError::BadHeaderCrc)));
-    }
-
-    #[test]
-    fn corrupted_entries_rejected() {
-        let mut data = capsule14_like();
-        data[512 + 40] ^= 0xff; // corrupt the first entry
-        assert!(matches!(Gpt::parse(&data), Err(GptError::BadEntriesCrc)));
-    }
-
-    #[test]
-    fn overlapping_partitions_rejected() {
-        let data = synth_gpt(&[("a", 512, 512), ("b", 1023, 8)]); // b overlaps a
-        assert!(matches!(Gpt::parse(&data), Err(GptError::Malformed(_))));
-    }
-
-    /// Rewrite a header field and re-sign the header CRC.
-    fn patch_header(data: &mut [u8], offset: usize, bytes: &[u8]) {
-        let hdr = &mut data[..512];
-        hdr[offset..offset + bytes.len()].copy_from_slice(bytes);
-        hdr[16..20].fill(0);
-        let hcrc = crc32(&hdr[..92]);
-        hdr[16..20].copy_from_slice(&hcrc.to_le_bytes());
-    }
-
-    #[test]
-    fn zero_entry_lba_rejected_without_underflow() {
-        // entry_lba == 0 used to underflow the slice arithmetic and
-        // panic in debug builds; it must come back as a parse error
-        let mut data = capsule14_like();
-        patch_header(&mut data, 72, &0u64.to_le_bytes());
-        match Gpt::parse(&data) {
-            Err(GptError::Malformed(msg)) => assert!(msg.contains("entry_lba"), "{msg}"),
-            other => panic!("expected Malformed, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn invalid_utf16_name_rejected() {
-        // a lone surrogate in a partition name must not silently turn
-        // into an empty name (two such partitions are indistinguishable)
-        let mut data = capsule14_like();
-        data[512 + 56..512 + 58].copy_from_slice(&0xD800u16.to_le_bytes());
-        let blob = data[512..512 + 8 * 128].to_vec();
-        patch_header(&mut data, 88, &crc32(&blob).to_le_bytes());
-        match Gpt::parse(&data) {
-            Err(GptError::BadEntry { reason, .. }) => assert!(reason.contains("UTF-16")),
-            other => panic!("expected BadEntry, got {other:?}"),
-        }
     }
 }

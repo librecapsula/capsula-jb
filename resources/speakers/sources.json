@@ -1,0 +1,187 @@
+{
+  "capsula": {
+    "black.jpg": {
+      "color": "Чёрный",
+      "sku": "MRC01BL",
+      "size": [640, 640],
+      "url": "https://marusia.vk.com/_nuxt/img/capsula-black-min.d59e0b0.jpg"
+    },
+    "white.jpg": {
+      "color": "Белый",
+      "sku": "MRC01WH",
+      "size": [640, 640],
+      "url": "https://marusia.vk.com/_nuxt/img/capsula-grey-min.1d46039.jpg"
+    },
+    "blue.jpg": {
+      "color": "Синий",
+      "sku": "MRC01LB",
+      "size": [640, 640],
+      "url": "https://marusia.vk.com/_nuxt/img/capsula-blue-min.e83f4c5.jpg"
+    },
+    "green.jpg": {
+      "color": "Зелёный",
+      "sku": "MRC01GR",
+      "size": [640, 640],
+      "url": "https://marusia.vk.com/_nuxt/img/capsula-green-min.1b5ed1a.jpg"
+    },
+    "blue-transparent.png": {
+      "color": "Синий",
+      "sku": "MRC01LB",
+      "size": [398, 400],
+      "url": "https://marusia.vk.com/_nuxt/img/capsula.abea641.png"
+    }
+  },
+  "capsula-mini": {
+    "dark-gray.jpg": {
+      "color": "Тёмно-серый",
+      "sku": "MRC02BK",
+      "size": [640, 640],
+      "url": "https://marusia.vk.com/_nuxt/img/mini-black-min.708f6c0.jpg"
+    },
+    "clock/dark-gray.png": {
+      "color": "Тёмно-серый",
+      "sku": "MRC02BK",
+      "size": [1426, 1426],
+      "url": "https://marusia.vk.com/_nuxt/img/black-min.bd94797.png"
+    },
+    "light-gray.jpg": {
+      "color": "Светло-серый",
+      "sku": "MRC02GY",
+      "size": [640, 640],
+      "url": "https://marusia.vk.com/_nuxt/img/mini-grey-min.3e61179.jpg"
+    },
+    "clock/light-gray.png": {
+      "color": "Светло-серый",
+      "sku": "MRC02GY",
+      "size": [1426, 1426],
+      "url": "https://marusia.vk.com/_nuxt/img/white-min.564d078.png"
+    },
+    "sea-blue.jpg": {
+      "color": "Морской синий",
+      "sku": "MRC02BL",
+      "size": [640, 640],
+      "url": "https://marusia.vk.com/_nuxt/img/mini-blue-min.ec601c2.jpg"
+    },
+    "clock/sea-blue.png": {
+      "color": "Морской синий",
+      "sku": "MRC02BL",
+      "size": [1426, 1426],
+      "url": "https://marusia.vk.com/_nuxt/img/blue-min.89e3d5f.png"
+    },
+    "pine-green.jpg": {
+      "color": "Хвойный зелёный",
+      "sku": "MRC02SG",
+      "size": [640, 640],
+      "url": "https://marusia.vk.com/_nuxt/img/mini-green-min.ee7b350.jpg"
+    },
+    "clock/pine-green.png": {
+      "color": "Хвойный зелёный",
+      "sku": "MRC02SG",
+      "size": [1426, 1426],
+      "url": "https://marusia.vk.com/_nuxt/img/green-min.96bd33d.png"
+    },
+    "terracotta.jpg": {
+      "color": "Терракотовый",
+      "sku": "MRC02PK",
+      "size": [640, 640],
+      "url": "https://marusia.vk.com/_nuxt/img/mini-terra-min.2e46704.jpg"
+    },
+    "clock/terracotta.png": {
+      "color": "Терракотовый",
+      "sku": "MRC02PK",
+      "size": [1426, 1426],
+      "url": "https://marusia.vk.com/_nuxt/img/terra-min.950f9e7.png"
+    },
+    "pink.jpg": {
+      "color": "Розовый",
+      "sku": "MRC02PI",
+      "size": [640, 640],
+      "url": "https://marusia.vk.com/_nuxt/img/mini-pink-min.fc70484.jpg"
+    },
+    "clock/pink.png": {
+      "color": "Розовый",
+      "sku": "MRC02PI",
+      "size": [1426, 1426],
+      "url": "https://marusia.vk.com/_nuxt/img/pink-min.36a818d.png"
+    }
+  },
+  "capsula-pro": {
+    "onyx.png": {
+      "color": "Оникс",
+      "size": [760, 1460],
+      "url": "https://marusia.vk.com/capsula_pro/static/media/sliderSm3.e8302a3d5f939859abe5.png"
+    },
+    "cobalt.png": {
+      "color": "Кобальт",
+      "size": [760, 1460],
+      "url": "https://marusia.vk.com/capsula_pro/static/media/sliderSm1.1e62ccee00066aa8cd3b.png"
+    },
+    "burgundy.png": {
+      "color": "Бургунди",
+      "size": [760, 1460],
+      "url": "https://marusia.vk.com/capsula_pro/static/media/sliderSm4.31112c019a655865349b.png"
+    },
+    "fuchsia.png": {
+      "color": "Фуксия",
+      "size": [760, 1440],
+      "url": "https://marusia.vk.com/capsula_pro/static/media/mainBlockSm.847fdb5439b07c1ebc6a.png"
+    },
+    "cobalt-transparent.png": {
+      "color": "Кобальт",
+      "size": [2250, 2250],
+      "url": "https://marusia.vk.com/capsula_pro/images/speakerSlide2.png"
+    }
+  },
+  "prestigio-smartvoice": {
+    "dark-gray.png": {
+      "color": "Тёмно-серый",
+      "sku": "PSS105M_DG",
+      "source": "Navy Blue Distribution",
+      "size": [900, 900],
+      "url": "https://www.navybluedistribution.com/media/catalog/product/a/c/ac34418f3a89d627db78d484902a3b6c9f2d8b32e406a810c6accc0f0a000122.jpeg"
+    },
+    "light-gray.png": {
+      "color": "Светло-серый",
+      "sku": "PSS105M_LG",
+      "source": "Navy Blue Distribution",
+      "size": [900, 900],
+      "url": "https://www.navybluedistribution.com/media/catalog/product/4/7/47843529bc607553b649a78919a750be056cab5e4b09e4bece0ea1c5c8954fd8.jpeg"
+    },
+    "blue.png": {
+      "color": "Синий",
+      "sku": "PSS105M_BL",
+      "source": "Navy Blue Distribution",
+      "size": [900, 900],
+      "url": "https://www.navybluedistribution.com/media/catalog/product/5/d/5dd791c013d6768eec9f6225b455b9a9c631adc404587e11f4ba30918d253b85.jpeg"
+    },
+    "red.png": {
+      "color": "Красный",
+      "sku": "PSS105M_RD",
+      "source": "Navy Blue Distribution",
+      "size": [900, 900],
+      "url": "https://www.navybluedistribution.com/media/catalog/product/7/e/7eaddae9778d658f807c882df4446db99063c44d87edd9e843c2fb83342eae70.jpeg"
+    },
+    "colors.png": {
+      "color": "Все четыре цвета",
+      "source": "https://help.mail.ru/marusia/faq/chose/",
+      "size": [680, 260],
+      "url": "https://hmr-assets.cdn-vk.ru/marusia/faq/cdn/fe0fb97c0cb7ce063a03ea2830ab61b7.png"
+    }
+  },
+  "xiaomi-mi-smart-speaker": {
+    "white.png": {
+      "color": "Белый",
+      "assistant": "Маруся",
+      "source": "https://www.mi.com/ru/product/mi-smart-speaker-ru/",
+      "size": [1600, 1600],
+      "url": "https://i02.appmifile.com/596_operator_in/15/10/2021/fd8c0b09ca5b076d931a4f73873525ff.png"
+    },
+    "black-in.png": {
+      "color": "Чёрный",
+      "assistant": "Google Assistant",
+      "source": "https://web.archive.org/web/20210417113844/https://store.mi.com/in/item/3203900005",
+      "size": [800, 800],
+      "url": "https://i01.appmifile.com/v1/MI_18455B3E4DA706226CF7535A58E875F0267/pms_1601033563.20592318.png"
+    }
+  }
+}

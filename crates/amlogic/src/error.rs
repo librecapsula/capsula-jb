@@ -17,6 +17,8 @@ pub enum Error {
     /// failed (a partial bulk read: keep the prefix, propagate the error).
     #[error("bulk read failed after {transferred} bytes: {reason}")]
     PartialRead { transferred: usize, reason: String },
+    #[error("в образе {0} нет штатного DTB")]
+    MissingDtb(String),
     #[error("invalid protocol response: {0}")]
     InvalidResponse(String),
     #[error("invalid argument: {0}")]
@@ -40,6 +42,17 @@ pub enum Error {
     /// I/O error.
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
+}
+
+impl Error {
+    /// Only lost transport permits a new USB window. A device rejection
+    /// or an invalid reply must not cause another erase.
+    pub fn is_transport_loss(&self) -> bool {
+        matches!(
+            self,
+            Self::Usb(_) | Self::DeviceNotFound | Self::PartialRead { .. }
+        )
+    }
 }
 
 impl From<nusb::Error> for Error {

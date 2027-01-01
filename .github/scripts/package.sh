@@ -15,7 +15,28 @@ bin="target/${TARGET}/release/capsula-jb"
 if [[ "$TARGET" == *-windows-* ]]; then
     bin="${bin}.exe"
 fi
-cp "$bin" "${stage}/"
+if [[ "$TARGET" == *-apple-darwin ]]; then
+    # Finder opens the bundle. Keep the existing command at the archive
+    # root without shipping a second copy of the binary.
+    app="${stage}/Capsula JB.app"
+    mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+    cp "$bin" "$app/Contents/MacOS/"
+    cp resources/icon/capsula-jb.icns "$app/Contents/Resources/"
+    plist="$app/Contents/Info.plist"
+    plutil -create xml1 "$plist"
+    plutil -insert CFBundleName -string "Capsula JB" "$plist"
+    plutil -insert CFBundleIdentifier -string "io.github.librecapsula.capsula-jb" "$plist"
+    plutil -insert CFBundleExecutable -string "capsula-jb" "$plist"
+    plutil -insert CFBundleIconFile -string "capsula-jb.icns" "$plist"
+    plutil -insert CFBundlePackageType -string "APPL" "$plist"
+    plutil -insert CFBundleShortVersionString -string "$tag" "$plist"
+    plutil -insert CFBundleVersion -string "$tag" "$plist"
+    plutil -insert NSHighResolutionCapable -bool YES "$plist"
+    codesign --force --sign - "$app"
+    ln -s "Capsula JB.app/Contents/MacOS/capsula-jb" "${stage}/capsula-jb"
+else
+    cp "$bin" "${stage}/"
+fi
 cp README.md LICENSE "${stage}/"
 cp resources/packaging/QUICKSTART.txt "${stage}/"
 # Agent manual for flashing (the root AGENTS.md is the dev guide and

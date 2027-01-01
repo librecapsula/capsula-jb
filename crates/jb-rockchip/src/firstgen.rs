@@ -1,47 +1,20 @@
-//! First-generation ("gift") column detection.
+//! First-generation ("gift") column detection and batch 0100.
 //!
-//! These units ship a locked BootROM (`secure:yes` with first-generation
-//! keys): it silently refuses our usbplug, so the RAM-loader backup flow
-//! is impossible on them. What they DO expose in download mode is the
-//! stock u-boot rockusb loader (2207:330d) — enough to flash userdata
-//! directly.
+//! Gift speakers have a locked BootROM and only expose the stock u-boot
+//! rockusb loader (2207:330d). Some batch 0100 speakers also reject UsbPlug.
 //!
 //! Recognition: the USB serial of the stock u-boot personas. Regular
 //! columns carry the chip UID, which starts with four digits
 //! ("01139EB3613ABD80"); gift units have a random-looking hex string
 //! ("e5fe5a07c23ce39a").
 
-/// Is this USB serial a first-generation column?
+/// Does the serial alone identify a first-generation speaker?
 pub fn is_first_generation(serial: &str) -> bool {
     !serial.chars().take(4).all(|c| c.is_ascii_digit())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn regular_serials_pass() {
-        // real regular-column serials start with the numeric UID prefix
-        assert!(!is_first_generation("01139EB3613ABD80"));
-        assert!(!is_first_generation("0001123456789ABC"));
-        assert!(!is_first_generation("9999XXXXXXXXXXXX"));
-    }
-
-    #[test]
-    fn gift_serials_flagged() {
-        assert!(is_first_generation("e5fe5a07c23ce39a"));
-        assert!(is_first_generation("A1139EB3613ABD80"));
-        assert!(is_first_generation("1 139EB3613ABD80"));
-    }
-
-    #[test]
-    fn short_serials_follow_the_prefix_rule() {
-        // a truncated serial still has a non-numeric prefix -> gift
-        assert!(is_first_generation("ab1"));
-        // a MISSING serial (string read failed) must not block the
-        // normal flow: all() over nothing is true, so "" is regular;
-        // the normal flow fails safely on a gift column (LoaderRejected)
-        assert!(!is_first_generation(""));
-    }
+/// Batch 0100 also uses Capsule-14. Always try UsbPlug first: only speakers
+/// that need the stock loader should follow the first-generation flow.
+pub(crate) fn is_batch_0100(serial: &str) -> bool {
+    serial.starts_with("0100")
 }

@@ -38,10 +38,12 @@
 //! promptly; the window's lifetime depends on the bootloader. Secure
 //! boot does not gate this window on A113X.
 
+pub mod bbt;
 pub mod checksum;
 pub mod error;
 pub mod fdt;
 pub mod mock;
+pub mod monitor;
 pub mod nand;
 pub mod session;
 pub mod soc;
@@ -54,9 +56,9 @@ pub use checksum::add_sum;
 pub use error::{Error, Result};
 pub use mock::{MockTransport, Step};
 pub use session::{
-    AmlogicSession, BULKCMD_MAX, BULK_REPLY_LEN, MEDIA_ACK_LEN, MEDIA_CHUNK, UPLOAD_SLOT,
+    AmlogicSession, BULK_REPLY_LEN, BULKCMD_MAX, MEDIA_ACK_LEN, MEDIA_CHUNK, UPLOAD_SLOT,
 };
-pub use soc::{SocId, Stage, STAGE_MINOR_IPL, STAGE_MINOR_SPL, STAGE_MINOR_TPL};
+pub use soc::{STAGE_MINOR_IPL, STAGE_MINOR_SPL, STAGE_MINOR_TPL, SocId, Stage};
 pub use transport::{NusbTransport, Transport};
 
 /// USB VID of all Amlogic download modes.
@@ -79,7 +81,7 @@ pub const ENV_SIZE: usize = 0x1_0000;
 /// keys, dtb, ddr at 0x280000..0x5c0000) are deliberately not listed:
 /// they are device-unique and must not be reflashed from a dump.
 pub const PARTITIONS: &[(&str, u32, u32)] = &[
-    ("bootloader", 0x0000_0000, 0x0020_0000),
+    ("bootloader", 0x0000_0000, nand::BOOTLOADER_SIZE),
     ("tpl", 0x0080_0000, 0x0080_0000),
     ("misc", 0x0100_0000, 0x0020_0000),
     ("boot_a", 0x0120_0000, 0x0100_0000),

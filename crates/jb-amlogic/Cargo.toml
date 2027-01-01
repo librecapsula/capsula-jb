@@ -8,7 +8,9 @@ repository.workspace = true
 
 [dependencies]
 jb-core = { workspace = true }
+jb-adb = { workspace = true }
 amlogic = { workspace = true }
+win-drv = { workspace = true }
 anyhow = { workspace = true }
 thiserror = { workspace = true }
 log = { workspace = true }
@@ -17,6 +19,7 @@ serde_json = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }
 ubifs = { workspace = true }
+tempfile = { workspace = true }
 
 [dev-dependencies]
 env_logger = { workspace = true }

@@ -4,7 +4,7 @@
 use crate::error::Result;
 use crate::loader_container::LoaderContainer;
 use crate::transport::Transport;
-use crate::util::{crc16_xrock, Rc4};
+use crate::util::{Rc4, crc16_xrock};
 
 const CHUNK: usize = 4096;
 
@@ -74,5 +74,55 @@ impl<T: Transport> MaskRomSession<T> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mock::{MockTransport, Step};
+
+    fn check_upload(code: u16, data: &[u8], rc4: bool, packets: Vec<Vec<u8>>) {
+        let steps = packets
+            .into_iter()
+            .map(|p| Step::ControlOut(0x0c, 0, code, p))
+            .collect();
+        let mut session = MaskRomSession::new(MockTransport::new(steps));
+        session.upload_memory(code, data, rc4).unwrap();
+        // Missing the final control transfer must fail the test too.
+        assert_eq!(session.transport.pos, session.transport.steps.len());
+    }
+
+    fn with_crc(mut data: Vec<u8>) -> Vec<u8> {
+        data.extend_from_slice(&crc16_xrock(0xffff, &data).to_be_bytes());
+        data
+    }
+
+    #[test]
+    fn crc_covers_the_transmitted_bytes_including_optional_encryption() {
+        let data = b"0123456789abcdef";
+        check_upload(CODE_472, data, false, vec![with_crc(data.to_vec())]);
+        let encrypted = Rc4::encrypt_copy(&Rc4::ROCKCHIP_KEY, data);
+        check_upload(CODE_471, data, true, vec![with_crc(encrypted)]);
+    }
+
+    #[test]
+    fn payload_ending_at_4094_requires_a_separate_pend_byte() {
+        let data = vec![0x55; 4094];
+        check_upload(
+            CODE_471,
+            &data,
+            false,
+            vec![with_crc(data.clone()), vec![0]],
+        );
+    }
+
+    #[test]
+    fn payload_ending_at_4095_is_padded_before_crc() {
+        let data = vec![0x77; 4095];
+        let mut padded = data.clone();
+        padded.push(0);
+        let crc = crc16_xrock(0xffff, &padded).to_be_bytes();
+        check_upload(CODE_472, &data, false, vec![padded, crc.to_vec()]);
     }
 }

@@ -10,13 +10,18 @@
 //! the session caught inside lives while the work goes on (an identify
 //! keepalive between chunks resets the idle timer) and dies on idle.
 //! Every session death is a checkpoint: the capture resumes from the
-//! manifest + `.partial` files, the write resumes after re-erasing the
-//! unfinished tail. A warm cycle does not re-raise the gadget (measured
+//! manifest + `.partial` files, an interrupted write restarts after a full
+//! partition erase. Interrupted verification resumes read-only. A warm cycle does not re-raise the gadget (measured
 //! on a live board) — reconnecting means a power cycle.
 
 pub mod capture;
 pub mod data_image;
 pub mod diag;
 pub mod env;
+pub mod firmware;
 pub mod platform;
+mod swupdate;
 pub mod write;
+
+#[cfg(test)]
+mod test_support;

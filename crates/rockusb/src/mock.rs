@@ -26,11 +26,11 @@ impl MockTransport {
         MockTransport { steps, pos: 0 }
     }
 
-    fn next(&mut self, what: &str) -> Result<Step> {
+    fn next(&mut self, what: &str) -> Result<&Step> {
         if self.pos >= self.steps.len() {
             return Err(Error::Usb(format!("mock: scenario exhausted ({what})")));
         }
-        let s = self.steps[self.pos].clone();
+        let s = &self.steps[self.pos];
         self.pos += 1;
         Ok(s)
     }
@@ -40,10 +40,10 @@ impl Transport for MockTransport {
     fn control_out(&mut self, request: u8, value: u16, index: u16, data: &[u8]) -> Result<()> {
         match self.next("control_out")? {
             Step::ControlOut(r, v, i, expect) => {
-                if r != request || v != value || i != index || expect != data {
+                if *r != request || *v != value || *i != index || expect != data {
                     return Err(Error::Usb(format!(
                         "mock: control_out mismatch\n  expected: {}",
-                        hex::encode(&expect),
+                        hex::encode(expect),
                     )));
                 }
                 Ok(())
@@ -79,7 +79,7 @@ impl Transport for MockTransport {
                     if filled + data.len() > buf.len() {
                         return Err(Error::Usb("mock: bulk_read would overflow".into()));
                     }
-                    buf[filled..filled + data.len()].copy_from_slice(&data);
+                    buf[filled..filled + data.len()].copy_from_slice(data);
                     filled += data.len();
                 }
                 other => return Err(Error::Usb(format!("mock: expected data, got {other:?}"))),
@@ -87,4 +87,42 @@ impl Transport for MockTransport {
         }
         Ok(())
     }
+}
+
+/// Device CSW reply: USBS + tag + residue=0 + status=0.
+pub fn csw(tag: u32) -> Vec<u8> {
+    let mut v = Vec::with_capacity(13);
+    v.extend_from_slice(b"USBS");
+    v.extend_from_slice(&tag.to_be_bytes());
+    v.extend_from_slice(&[0, 0, 0, 0]);
+    v.push(0);
+    v
+}
+
+/// Expected CBW (31 bytes) with the fields as in rock.c.
+#[allow(clippy::too_many_arguments)]
+pub fn cbw(
+    tag: u32,
+    length: u32,
+    flag_in: bool,
+    cmdlen: u8,
+    opcode: u8,
+    subcode: u8,
+    address: u32,
+    size: u16,
+) -> Vec<u8> {
+    let mut v = Vec::with_capacity(31);
+    v.extend_from_slice(b"USBC");
+    v.extend_from_slice(&tag.to_be_bytes());
+    v.extend_from_slice(&length.to_le_bytes());
+    v.push(if flag_in { 0x80 } else { 0x00 });
+    v.push(0); // lun
+    v.push(cmdlen);
+    v.push(opcode);
+    v.push(subcode);
+    v.extend_from_slice(&address.to_be_bytes());
+    v.push(0); // reserved6
+    v.extend_from_slice(&size.to_be_bytes());
+    v.extend_from_slice(&[0; 7]); // reserved9..12: the CB is exactly 16 bytes, CBW = 31
+    v
 }

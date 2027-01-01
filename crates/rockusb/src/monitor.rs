@@ -2,7 +2,7 @@
 //! Port of wait_download_mode / rock_id from legacy/common.sh.
 
 use crate::error::Result;
-use crate::transport::{list_modes, DeviceMode};
+use crate::transport::{DeviceMode, list_modes};
 use std::time::{Duration, Instant};
 
 /// Bus poll interval (the mini loader window is < 1 s).
@@ -85,29 +85,29 @@ pub fn wait_download_mode(timeout: Option<Duration>, hint: &str) -> Result<Devic
     let mut hint_shown = false;
     loop {
         monitor.poll()?;
-        if let Some(mode) = DeviceMode::best(monitor.modes()) {
-            if matches!(
+        if let Some(mode) = DeviceMode::best(monitor.modes())
+            && matches!(
                 mode,
                 DeviceMode::Loader | DeviceMode::UsbPlug | DeviceMode::MaskRom
+            )
+        {
+            // the window can be short: make sure it persists
+            std::thread::sleep(DEBOUNCE);
+            let now = DeviceMode::best(&bus_modes());
+            if matches!(
+                now,
+                Some(DeviceMode::Loader | DeviceMode::UsbPlug | DeviceMode::MaskRom)
             ) {
-                // the window can be short: make sure it persists
-                std::thread::sleep(DEBOUNCE);
-                let now = DeviceMode::best(&bus_modes());
-                if matches!(
-                    now,
-                    Some(DeviceMode::Loader | DeviceMode::UsbPlug | DeviceMode::MaskRom)
-                ) {
-                    let label = now.as_ref().map(|m| m.label()).unwrap_or_default();
-                    log::info!("download mode stable: {label}");
-                    return Ok(now.unwrap());
-                }
-                log::warn!("download mode window closed within {DEBOUNCE:?} — try again");
+                let label = now.as_ref().map(|m| m.label()).unwrap_or_default();
+                log::info!("download mode stable: {label}");
+                return Ok(now.unwrap());
             }
+            log::warn!("download mode window closed within {DEBOUNCE:?} — try again");
         }
-        if let Some(t) = timeout {
-            if start.elapsed() >= t {
-                return Err(crate::error::Error::DeviceNotFound);
-            }
+        if let Some(t) = timeout
+            && start.elapsed() >= t
+        {
+            return Err(crate::error::Error::DeviceNotFound);
         }
         if !hint_shown {
             if !hint.is_empty() {
@@ -128,45 +128,6 @@ pub fn wait_mode(mode: DeviceMode, timeout: Duration) -> Result<()> {
         }
         if start.elapsed() >= timeout {
             return Err(crate::error::Error::DeviceNotFound);
-        }
-        std::thread::sleep(POLL_INTERVAL);
-    }
-}
-
-/// Wait for the Linux gadget (2207:0006) to come up AND stay on the bus
-/// for `stable` continuously. The stock boot shows a brief 0006 blink
-/// (the gadget dies without adbd) — a blink does not count; the window
-/// restarts. Success = the gadget is alive for `stable`, which means
-/// adbd is serving.
-pub fn wait_gadget_stable(stable: Duration, timeout: Option<Duration>) -> Result<()> {
-    let start = Instant::now();
-    let mut seen_since: Option<Instant> = None;
-    loop {
-        let present = bus_modes().contains(&DeviceMode::LinuxGadget);
-        match (present, seen_since) {
-            (true, Some(t0)) if t0.elapsed() >= stable => {
-                log::info!("gadget 0006 stable for {:?}", t0.elapsed());
-                return Ok(());
-            }
-            (true, Some(_)) => {} // still inside the stability window
-            (true, None) => {
-                log::info!("usb: appeared 2207:0006 (Linux gadget)");
-                seen_since = Some(Instant::now());
-            }
-            (false, Some(t0)) => {
-                // a blink: the stock gadget without adbd dies in ~1 s
-                log::warn!(
-                    "usb: 2207:0006 gone after {:?} (stock blink?) — waiting again",
-                    t0.elapsed()
-                );
-                seen_since = None;
-            }
-            (false, None) => {}
-        }
-        if let Some(t) = timeout {
-            if start.elapsed() >= t {
-                return Err(crate::error::Error::DeviceNotFound);
-            }
         }
         std::thread::sleep(POLL_INTERVAL);
     }

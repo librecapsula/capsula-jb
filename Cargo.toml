@@ -1,18 +1,20 @@
 [workspace]
-resolver = "2"
+resolver = "3"
 members = [
     "crates/rockusb",
     "crates/amlogic",
     "crates/jb-core",
+    "crates/jb-adb",
     "crates/jb-rockchip",
     "crates/jb-amlogic",
     "crates/jb-cli",
+    "crates/jb-gui",
     "crates/win-drv",
 ]
 
 [workspace.package]
-version = "0.1.5"
-edition = "2021"
+version = "0.2.0"
+edition = "2024"
 license = "MIT"
 repository = "https://github.com/LibreCapsula/capsula-jb"
 
@@ -21,12 +23,16 @@ repository = "https://github.com/LibreCapsula/capsula-jb"
 rockusb = { path = "crates/rockusb" }
 amlogic = { path = "crates/amlogic" }
 jb-core = { path = "crates/jb-core" }
+jb-adb = { path = "crates/jb-adb" }
 jb-rockchip = { path = "crates/jb-rockchip" }
 jb-amlogic = { path = "crates/jb-amlogic" }
+jb-gui = { path = "crates/jb-gui" }
 win-drv = { path = "crates/win-drv" }
 
 # usb / protocol
 nusb = "0.2"
+rsadb = { version = "0.1.1", default-features = false, features = ["usb", "host-client"] }
+tokio = { version = "1", features = ["rt", "net", "time"] }
 
 # errors / misc
 anyhow = "1"
@@ -35,24 +41,38 @@ log = "0.4"
 env_logger = "0.11"
 
 # formats / data
+semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "1"
 sha2 = "0.11"
+ring = "0.17"
 crc32fast = "1"
 hex = "0.4"
+ureq = { version = "3.6", default-features = false, features = ["rustls"] }
 
 # userdata overlay: ext2/3/4 via lwext4 (compiled with cc, no runtime deps)
 ext4-lwext4 = "0.1"
 cc = "1"
+# Read /usr/bin/devinfo from Rockchip system images without mounting them.
+squinter = { version = "0.3.1", default-features = false, features = ["xz"] }
 
 # the amlogic data partition is UBI/UBIFS: read the capture, inject the
 # overlay, repack (mkfs.ubifs/ubinize-compatible, pure Rust)
-ubifs = "0.1"
+ubifs = "0.2.0"
+tempfile = "3"
 
 # cli / progress / gui
 clap = { version = "4", features = ["derive"] }
 indicatif = "0.18"
+# Software rendering also works without a discrete GPU. Keep both
+# Linux window systems available in the same release binary.
+iced = { version = "0.14", default-features = false, features = [
+    "tiny-skia", "crisp", "x11", "wayland", "linux-theme-detection",
+    "tokio", "image-without-codecs", "advanced", "advanced-shaping", "fira-sans",
+] }
+# Enable only the formats used by the embedded photos and app icon.
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 
 [profile.release]
 lto = "thin"
