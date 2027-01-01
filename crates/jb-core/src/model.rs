@@ -4,10 +4,11 @@
 //! derived from the registry (the GUI menu, the backup layout scan,
 //! the CLI `--model` vocabulary, the config hints) follows by itself.
 
+use crate::config::Config;
 use serde::{Deserialize, Serialize};
 
 /// The supported speaker models.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Model {
     /// The big Capsula (RK3308, rockchip).
@@ -26,6 +27,16 @@ impl Model {
         Model::CapsulaMiniAmlogic,
         Model::PrestigioSmartvoice,
     ];
+
+    /// Target release for the model, independent of the installed version.
+    pub fn firmware_version(self) -> &'static str {
+        &Config::embedded().firmware_version[&self]
+    }
+
+    /// A known stock firmware does not by itself enable backup or flashing.
+    pub fn connection_only(self) -> bool {
+        matches!(self, Self::PrestigioSmartvoice)
+    }
 
     /// The human label (the GUI menu, logs).
     pub fn label(&self) -> &'static str {

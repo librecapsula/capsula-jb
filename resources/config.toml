@@ -14,6 +14,12 @@ signature1_hex = "29c54eb91f01096b02030054"
 signature2_addr = 0x03012390
 signature2_hex = "29c54eb91f01096bc2000054"
 
+# Версия штатной прошивки по модели колонки.
+[firmware_version]
+capsula = "44.90"
+capsula-mini-amlogic = "44.90"
+prestigio-smartvoice = "29.13.4-prod"
+
 # Инструкции режима лоадера — по каноническому имени модели
 # (jb_core::model::Model::name): то, что инструмент печатает/показывает,
 # пока ждёт колонку.

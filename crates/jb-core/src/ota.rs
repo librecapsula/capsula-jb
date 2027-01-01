@@ -11,9 +11,6 @@ use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::time::Duration;
 
-/// Stock release shared by the supported Capsula revisions.
-pub const CAPSULA_VERSION: &str = "44.90";
-
 #[derive(Clone, Debug)]
 pub struct Update {
     source: Source,
@@ -37,7 +34,7 @@ pub enum FirstgenBoot {
 impl Update {
     pub fn new(model: Model, source: FirmwareInfo) -> Result<Self> {
         ensure!(
-            model != Model::PrestigioSmartvoice,
+            !model.connection_only(),
             "для {} обновление пока недоступно",
             model.label()
         );
@@ -166,39 +163,32 @@ impl Package {
     pub fn new(model: Model, platform: &str) -> Result<Self, FirmwareError> {
         // Original files from vcfw.vkcdn.ru. Never substitute another
         // board revision, even when the file size or loader is identical.
-        let (version, size, sha256) = match (model, platform) {
+        let (size, sha256) = match (model, platform) {
             (Model::Capsula, "Capsule-14") => (
-                CAPSULA_VERSION,
                 49_494_545,
                 "b13af88714cfc114f2c6909c6e56a2ecbefc77d4fb857df0e78bacff0a44ad26",
             ),
             (Model::Capsula, "Capsule-15") => (
-                CAPSULA_VERSION,
                 50_924_049,
                 "aa219c810cfe5c0ac9d761832962ff33236e484a377b5076ee3cb1e56347fde4",
             ),
             (Model::Capsula, "Capsula-mini-2") => (
-                CAPSULA_VERSION,
                 50_952_721,
                 "eedeffe4585a24a199a89f11f6d06e94c62a1ef9ee3e148c578c390fd36e9286",
             ),
             (Model::Capsula, "Capsula-mini-4") => (
-                CAPSULA_VERSION,
                 50_919_953,
                 "ea941360e203353d39f417ba5be6562a1004422240ea2aabede28ee67082c152",
             ),
             (Model::Capsula, "Capsula-mini-5") => (
-                CAPSULA_VERSION,
                 50_924_049,
                 "3f62aafa96ca3db2ef072afde919cc2d5d3663d493ec3fd55663db41420100f0",
             ),
             (Model::CapsulaMiniAmlogic, "Capsula-mini-6") => (
-                CAPSULA_VERSION,
                 63_473_152,
                 "7aa9055240b33f4115524b7d7b149653ae867309870baa2ce6e64382d050641c",
             ),
             (Model::PrestigioSmartvoice, "prestigio-smartvoice-1") => (
-                "29.13.4-prod",
                 52_595_217,
                 "af8f019a14c9ed84f0713a1d8d489b099761c1547cf163ffef3bd73bbcf25159",
             ),
@@ -206,7 +196,7 @@ impl Package {
         };
         Ok(Self {
             platform: platform.into(),
-            version,
+            version: model.firmware_version(),
             size,
             sha256,
         })

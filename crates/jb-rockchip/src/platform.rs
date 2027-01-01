@@ -219,6 +219,10 @@ impl Rockchip {
             prep: Prep::Fresh,
         }
     }
+
+    fn stock_loader_only(&self) -> bool {
+        self.model.connection_only() || matches!(self.prep, Prep::StockOnly { .. })
+    }
 }
 
 impl Default for Rockchip {
@@ -243,16 +247,7 @@ impl Backend for Rockchip {
 
     fn present(&self) -> Result<bool> {
         match rockusb::current_mode() {
-            // In the accepted degraded flow only the stock loader
-            // persona may proceed: after a refused loader the board
-            // sits in MaskROM, and re-connecting to that would loop
-            // the same failure forever.
-            Ok(mode)
-                if self.model == Model::PrestigioSmartvoice
-                    || matches!(self.prep, Prep::StockOnly { .. }) =>
-            {
-                Ok(mode == Some(rockusb::DeviceMode::Loader))
-            }
+            Ok(mode) if self.stock_loader_only() => Ok(mode == Some(rockusb::DeviceMode::Loader)),
             Ok(mode) => Ok(mode.is_some()),
             // a transient enumeration failure (a devnode mid-rebind on
             // Windows) must not abort the wait — report "not present"
@@ -573,9 +568,8 @@ impl Rockchip {
         progress: ProgressFn,
     ) -> Result<Device<B::T>, ConnectError> {
         loop {
-            let degraded = self.model == Model::PrestigioSmartvoice
-                || matches!(self.prep, Prep::StockOnly { .. });
-            let goal = if degraded {
+            let stock_only = self.stock_loader_only();
+            let goal = if stock_only {
                 crate::session::Goal::StockLoader(self.model)
             } else {
                 crate::session::Goal::UsbPlug
@@ -624,7 +618,7 @@ impl Rockchip {
                 session: up.session,
                 serial: up.serial,
                 firstgen: up.firstgen,
-                usbplug: !degraded,
+                usbplug: !stock_only,
             });
         }
     }

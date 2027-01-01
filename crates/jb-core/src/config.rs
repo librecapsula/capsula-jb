@@ -4,6 +4,7 @@
 //! the stock Loader already running on the speaker.
 
 use crate::model::Model;
+use anyhow::{Result, ensure};
 use serde::Deserialize;
 use std::collections::HashMap;
 
@@ -11,6 +12,8 @@ use std::collections::HashMap;
 pub struct Config {
     /// usbplug RAM-patch constants, bound to the embedded loader build.
     pub usbplug: UsbplugPatch,
+    /// One target release per speaker model. Package hashes are board-specific.
+    pub(crate) firmware_version: HashMap<Model, String>,
     /// Loader-mode instructions, shown while the tool waits for the device.
     pub hint: Hint,
 }
@@ -28,40 +31,58 @@ pub struct UsbplugPatch {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Hint {
-    /// Loader-mode instructions keyed by the canonical model name
-    /// (`Model::name`); `Config::embedded` refuses to start without an
-    /// entry for every model in the registry.
-    pub connect_text: HashMap<String, String>,
+    /// Loader-mode instructions keyed by the same model names as firmware versions.
+    pub connect_text: HashMap<Model, String>,
 }
 
 const EMBEDDED: &str = include_str!("../../../resources/config.toml");
 
 impl Config {
     /// Parsed once per process (the CLI asks several times per run).
-    /// A hint entry missing for a registry model is a broken embedded
-    /// config — refuse at startup, naming the model.
+    /// Reject incomplete model entries before attempting a connection.
     pub fn embedded() -> &'static Config {
         static PARSED: std::sync::LazyLock<Config> = std::sync::LazyLock::new(|| {
             let config: Config =
                 toml::from_str(EMBEDDED).expect("resources/config.toml must parse");
-            for &model in Model::ALL {
-                assert!(
-                    !config.connect_text(model).trim().is_empty(),
-                    "resources/config.toml: пустой hint.connect_text для {}",
-                    model.name()
-                );
-            }
+            config.validate().expect("resources/config.toml");
             config
         });
         &PARSED
     }
 
-    /// The loader-mode instructions of the model — the text both UIs
-    /// show while waiting for the device.
+    fn validate(&self) -> Result<()> {
+        for (key, values) in [
+            ("firmware_version", &self.firmware_version),
+            ("hint.connect_text", &self.hint.connect_text),
+        ] {
+            for &model in Model::ALL {
+                ensure!(
+                    values.get(&model).is_some_and(|v| !v.trim().is_empty()),
+                    "не заполнено {key}.{}",
+                    model.name()
+                );
+            }
+        }
+        Ok(())
+    }
+
     pub fn connect_text(&self, model: Model) -> &str {
-        self.hint
-            .connect_text
-            .get(model.name())
-            .unwrap_or_else(|| panic!("hint.connect_text.{} отсутствует", model.name()))
+        &self.hint.connect_text[&model]
+    }
+}
+
+#[test]
+fn missing_and_blank_firmware_versions_name_the_model() {
+    let mut config = Config::embedded().clone();
+    let model = Model::PrestigioSmartvoice;
+    config.firmware_version.remove(&model);
+    for value in [None, Some(""), Some("  ")] {
+        if let Some(value) = value {
+            config.firmware_version.insert(model, value.into());
+        }
+        assert_eq!(
+            config.validate().unwrap_err().to_string(),
+            "не заполнено firmware_version.prestigio-smartvoice"
+        );
     }
 }

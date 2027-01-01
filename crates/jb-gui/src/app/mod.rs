@@ -287,7 +287,7 @@ impl App {
     }
 
     pub fn primary_focus(&self) -> Focus {
-        if self.selected_model == Model::PrestigioSmartvoice {
+        if self.selected_model.connection_only() {
             Focus::BackToModels
         } else if self.details || self.backup_error() {
             Focus::Details
@@ -299,18 +299,20 @@ impl App {
     }
 
     pub fn can_prepare_flash(&self) -> bool {
-        if self.selected_model == Model::PrestigioSmartvoice
-            || self.data_mode() == DataMode::OptionsRequired
-        {
+        if self.selected_model.connection_only() || self.data_mode() == DataMode::OptionsRequired {
             return false;
         }
-        if let Some(info) = self.session.as_ref().and_then(Session::device_firmware)
-            && let Err(reason) = info.check_version(self.selected_model)
-            && (self.settings.no_backup || matches!(reason, FirmwareError::UnsupportedPlatform(_)))
-        {
+        if !self.settings.no_backup && (self.incompatible_layout || self.backup_error()) {
             return false;
         }
-        self.settings.no_backup || (!self.incompatible_layout && !self.backup_error())
+        let Some(info) = self.session.as_ref().and_then(Session::device_firmware) else {
+            return true;
+        };
+        match info.check_version(self.selected_model) {
+            Ok(()) => true,
+            Err(FirmwareError::Incompatible { .. }) => !self.settings.no_backup,
+            Err(_) => false,
+        }
     }
 
     pub fn restricted_loader(&self) -> bool {

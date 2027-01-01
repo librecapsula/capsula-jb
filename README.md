@@ -771,14 +771,19 @@ crates/
   jb-cli/     Точка входа capsula-jb, выбор GUI или CLI, фабрика
               платформ, консольные команды и монитор шины.
 resources/
-  config.toml Общая конфигурация: константы RAM-патча usbplug,
-              подсказки по входу в download-режим.
+  config.toml Версии прошивок по моделям, подсказки подключения
+              и константы RAM-патча usbplug.
   loader/     Подписанный usbplug-лоадер из OTA Capsule-14 44.90 —
               вшивается в бинарник крейта jb-rockchip.
   drivers/    Встроенные пакеты WinUSB (INF+CAT+CER) для Rockchip
               330D и 330E и Amlogic C003.
   overlay/    adbd + флаг USB-гаджета (вшиваются в образ data).
 ```
+
+Версии заданы в секции `[firmware_version]` файла [config.toml](resources/config.toml).
+Ключи совпадают с именами моделей в `--model`. Конфигурация встраивается при
+сборке. При смене версии обновите размер и SHA-256 пакета каждой ревизии
+платы в [ota.rs](crates/jb-core/src/ota.rs).
 
 Единственный бинарник прошивки в репозитории — подписанный лоадер
 (`resources/loader/loader.bin`, на хранение получено разрешение).

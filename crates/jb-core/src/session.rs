@@ -669,9 +669,9 @@ fn worker(
         );
         let result = (|| -> Result<Option<WriteOutcome>> {
             anyhow::ensure!(
-                identity.model != Model::PrestigioSmartvoice
-                    || matches!(cmd, Command::InspectDevice),
-                "Для Prestigio SmartVoice пока доступно только подключение через штатный загрузчик."
+                !identity.model.connection_only() || matches!(cmd, Command::InspectDevice),
+                "Для {} пока доступно только подключение через штатный загрузчик.",
+                identity.model.label()
             );
             match cmd {
                 Command::Jailbreak(params) => {

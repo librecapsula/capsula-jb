@@ -7,7 +7,6 @@ use iced::widget::{Column, column, container, row, scrollable, text, text_input}
 use iced::{Center, Fill, Font, Theme, border};
 use jb_core::format::humansize;
 use jb_core::model::Model;
-use jb_core::ota::CAPSULA_VERSION;
 use jb_core::progress::AdbStatus;
 use jb_core::scenario::{DataAction, MISC_REPAIR_NOTICE, WriteKind, WritePlan};
 use std::net::Ipv4Addr;
@@ -127,13 +126,9 @@ fn write_body<'a>(app: &App, plan: &'a WritePlan) -> Column<'a, Message> {
             }
             body = body.push(text("Копия заменит систему, данные и сети Wi-Fi. Все изменения после этой даты будут потеряны.").style(DANGER.text()));
         } else {
+            let version = app.selected_model.firmware_version();
             body = body
-                .push(
-                    text(format!(
-                        "Скачаю и установлю штатную прошивку {CAPSULA_VERSION}."
-                    ))
-                    .font(BOLD),
-                )
+                .push(text(format!("Скачаю и установлю штатную прошивку {version}.")).font(BOLD))
                 .push(
                     text("Все данные и сети Wi-Fi будут удалены. Новую копию не создам.")
                         .style(DANGER.text()),

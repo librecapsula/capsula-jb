@@ -132,15 +132,15 @@ impl App {
         if let Focus::Model(i) = focus {
             return self.screen == Screen::ModelSelect && i < Model::ALL.len();
         }
+        if self.screen == Screen::Main && self.selected_model.connection_only() {
+            return focus == Focus::BackToModels && self.busy == Busy::None;
+        }
         if focus == Focus::BackToModels {
-            return (self.screen == Screen::Waiting
-                || (self.screen == Screen::Main
-                    && self.selected_model == Model::PrestigioSmartvoice))
+            return self.screen == Screen::Waiting
                 && !self.writing()
                 && (self.busy == Busy::None || self.reconnect.is_some());
         }
         if self.screen != Screen::Main
-            || self.selected_model == Model::PrestigioSmartvoice
             || (self.session.is_none() && !self.needs_reconnect)
             || self.pending.is_some()
         {

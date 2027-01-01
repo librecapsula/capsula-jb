@@ -9,7 +9,6 @@ use iced::{Center, Fill};
 use jb_core::firmware::{BootSlot, FirmwareError, FirmwareInfo};
 use jb_core::format::humansize;
 use jb_core::model::Model;
-use jb_core::ota::CAPSULA_VERSION;
 use jb_core::overlay::JailbreakStatus;
 use jb_core::scenario::BackupState;
 
@@ -138,7 +137,7 @@ fn working(app: &App) -> View<'_> {
 }
 
 fn preparation<'a>(app: &'a App, firmware: Option<&FirmwareInfo>, compact: bool) -> View<'a> {
-    if app.selected_model == Model::PrestigioSmartvoice {
+    if app.selected_model.connection_only() {
         return column![
             text("Штатный загрузчик не позволяет проверить версию системы. Прошивка и резервное копирование пока недоступны.").style(WARNING.text()),
             action(app, Focus::BackToModels, "← К выбору модели", BLUE),
@@ -154,9 +153,10 @@ fn preparation<'a>(app: &'a App, firmware: Option<&FirmwareInfo>, compact: bool)
         .as_ref()
         .is_some_and(|id| id.restricted_firstgen())
     {
+        let version = app.selected_model.firmware_version();
         sheet = sheet.push(
             text(format!(
-                "Установлю версию {CAPSULA_VERSION} в оба слота. Нужен интернет."
+                "Установлю версию {version} в оба слота. Нужен интернет."
             ))
             .font(BOLD),
         );
@@ -400,6 +400,7 @@ fn details(app: &App) -> View<'_> {
 }
 
 fn recovery(app: &App) -> View<'_> {
+    let stock_version = app.selected_model.firmware_version();
     let details = match (&app.backup, &app.recovery_backup_version) {
         _ if app.busy == Busy::InspectBackup => "Проверяю, подходит ли копия…".into(),
         (Some(BackupState::Complete { .. }), Some(version)) => {
@@ -435,7 +436,7 @@ fn recovery(app: &App) -> View<'_> {
         choice("Резервная копия", details, focus, label, BLUE),
         choice(
             "Штатная прошивка",
-            format!("Установлю версию {CAPSULA_VERSION} и удалю все данные с колонки."),
+            format!("Установлю версию {stock_version} и удалю все данные с колонки."),
             Focus::RestoreStock,
             "Скачать и установить…",
             DANGER
