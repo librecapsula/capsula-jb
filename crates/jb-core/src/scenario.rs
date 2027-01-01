@@ -13,7 +13,7 @@
 use crate::backup::{Format, InvalidBackup};
 use crate::backup_catalog::BackupEntry;
 use crate::firmware::{FirmwareInfo, RecoveryAvailable};
-use crate::ota::{FirstgenBoot, Package, Update};
+use crate::ota::{CAPSULA_VERSION, FirstgenBoot, Update};
 use crate::overlay::{JailbreakStatus, Overlay, WifiNetwork, overlay_marker};
 use crate::progress::{AdbStatus, Progress, ProgressFn};
 use anyhow::{Context, Result, bail};
@@ -214,7 +214,7 @@ impl WritePlan {
                 }
             }
         } else if self.kind == WriteKind::RestoreStock {
-            line.push_str(&format!(" · {} · оба слота", Package::MINI_6.version()));
+            line.push_str(&format!(" · {CAPSULA_VERSION} · оба слота"));
         }
         line
     }
@@ -611,12 +611,11 @@ pub fn recover_layout(
     confirm: Confirm,
     progress: ProgressFn,
 ) -> Result<WriteOutcome> {
-    let stock_version = Package::MINI_6.version();
     let (kind, mode) = match source {
         RecoverySource::Ota => (
             WriteKind::RestoreStock,
             format!(
-                "{offer}\nСкачаю штатную прошивку {stock_version} с vcfw.vkcdn.ru. \
+                "{offer}\nСкачаю штатную прошивку {CAPSULA_VERSION} с vcfw.vkcdn.ru. \
                  Верну штатную разметку, оба слота и загрузку U-Boot.\n\
                  Все данные на колонке будут удалены. Копии на компьютере сохранятся."
             ),
@@ -652,7 +651,7 @@ pub fn recover_layout(
     platform.finish(progress)?;
     let message = match source {
         RecoverySource::Ota => {
-            format!("Оба слота восстановлены из OTA {stock_version}. Данные очищены.")
+            format!("Оба слота восстановлены из OTA {CAPSULA_VERSION}. Данные очищены.")
         }
         RecoverySource::Backup { entry, .. } => format!(
             "Разметка, оба слота и данные восстановлены из бэкапа от {}.",

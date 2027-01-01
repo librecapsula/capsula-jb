@@ -116,13 +116,6 @@ pub(super) fn connection(app: &App) -> View<'_> {
     } else if !waiting {
         instructions = instructions.push(text("Подготовка займёт до 30 секунд.").size(15));
     } else {
-        if app.selected_model.diagnostics_only() {
-            instructions = instructions.push(
-                text("Диагностика через штатный Loader без записи на колонку.")
-                    .size(15)
-                    .style(MUTED.text()),
-            );
-        }
         for line in app
             .hints
             .iter()

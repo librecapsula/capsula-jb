@@ -14,7 +14,7 @@ pub enum Model {
     Capsula,
     /// The late-revision Capsula Mini (A113X, amlogic).
     CapsulaMiniAmlogic,
-    /// Prestigio SmartVoice (RK3308), stock Loader diagnostics.
+    /// Prestigio SmartVoice (RK3308, Rockchip).
     PrestigioSmartvoice,
 }
 
@@ -26,10 +26,6 @@ impl Model {
         Model::CapsulaMiniAmlogic,
         Model::PrestigioSmartvoice,
     ];
-
-    pub fn diagnostics_only(self) -> bool {
-        matches!(self, Self::PrestigioSmartvoice)
-    }
 
     /// The human label (the GUI menu, logs).
     pub fn label(&self) -> &'static str {

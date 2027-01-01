@@ -287,7 +287,7 @@ impl App {
     }
 
     pub fn primary_focus(&self) -> Focus {
-        if self.selected_model.diagnostics_only() {
+        if self.selected_model == Model::PrestigioSmartvoice {
             Focus::BackToModels
         } else if self.details || self.backup_error() {
             Focus::Details
@@ -299,7 +299,9 @@ impl App {
     }
 
     pub fn can_prepare_flash(&self) -> bool {
-        if self.selected_model.diagnostics_only() || self.data_mode() == DataMode::OptionsRequired {
+        if self.selected_model == Model::PrestigioSmartvoice
+            || self.data_mode() == DataMode::OptionsRequired
+        {
             return false;
         }
         if let Some(info) = self.session.as_ref().and_then(Session::device_firmware)
@@ -399,7 +401,7 @@ impl App {
                 }
                 // A planned reconnect keeps the exact choices made for the
                 // pending operation, even if the config changed on disk.
-                if self.pending.is_none() && !identity.model.diagnostics_only() {
+                if self.pending.is_none() {
                     self.load_settings(&identity);
                 }
                 self.recovery = None;
@@ -545,9 +547,7 @@ impl App {
                     }
                     Err(e) if finished == Busy::InspectDevice => {
                         // Backup and restore remain available. Flashing will retry the read.
-                        if self.selected_model.diagnostics_only() {
-                            self.report_error(format!("{e:#}"));
-                        } else if pending.is_some() {
+                        if pending.is_some() {
                             self.report_error(format!("Операция отменена. {e:#}"));
                         } else {
                             log::warn!(target: SESSION, "{e:#}");
@@ -570,10 +570,7 @@ impl App {
                         self.report_error(format!("{e:#}"));
                     }
                 }
-                if inspect_backup
-                    && !self.selected_model.diagnostics_only()
-                    && self.backup_dir().is_some()
-                {
+                if inspect_backup && self.backup_dir().is_some() {
                     return Next::Run(Command::InspectBackup);
                 }
                 // Restore keyboard focus only after the operation is over.

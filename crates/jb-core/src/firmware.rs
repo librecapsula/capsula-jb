@@ -222,13 +222,8 @@ impl FirmwareInfo {
             .context(FirmwareError::Unknown)
     }
 
-    pub fn package(&self, model: Model) -> Result<Package, FirmwareError> {
-        Package::new(model, &self.platform)
-            .map_err(|_| FirmwareError::UnsupportedPlatform(self.platform.clone()))
-    }
-
     pub fn check_version(&self, model: Model) -> Result<(), FirmwareError> {
-        let target = self.package(model)?.version();
+        let target = Package::new(model, &self.platform)?.version;
         if self.fw_version == target {
             Ok(())
         } else {

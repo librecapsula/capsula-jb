@@ -51,7 +51,7 @@ fn pending_write(update: Option<Update>) -> (App, Receiver<Decision>) {
 }
 
 #[test]
-fn prestigio_dashboard_only_offers_diagnostics_and_a_return_to_the_picker() {
+fn prestigio_keeps_the_model_picker_accessible_without_enabling_flash() {
     let mut app = test_app();
     app.selected_model = Model::PrestigioSmartvoice;
     app.on_session_event(Event::DeviceConnected {

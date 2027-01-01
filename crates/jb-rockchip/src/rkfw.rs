@@ -6,16 +6,13 @@ use crate::firmware::read_devinfo;
 use crate::gpt::{Gpt, GptEntry, LBA_SIZE};
 use anyhow::{Context, Result, ensure};
 use jb_core::model::Model;
-use jb_core::ota::{Package as Stock, Update};
-use jb_core::progress::ProgressFn;
-use sha2::{Digest, Sha256};
+use jb_core::ota::Update;
 use std::borrow::Cow;
 
 const BLOCK: usize = 2048;
 
 struct Package<'a> {
     layout: &'a str,
-    loader: &'a [u8],
     boot: &'a [u8],
     system: &'a [u8],
     vbmeta: &'a [u8],
@@ -26,27 +23,6 @@ fn number(bytes: &[u8], offset: usize) -> Result<usize> {
         .get(offset..offset + 4)
         .context("короткий заголовок RKFW/RKAF")?;
     Ok(u32::from_le_bytes(field.try_into()?) as usize)
-}
-
-/// Authenticate the entire file before interpreting any metadata. This
-/// offline check deliberately does not construct an update or a write plan.
-/// Returns the SHA-256 of the BOOT container, not a signing key fingerprint.
-pub fn verify_rkfw(stock: Stock, file: impl std::io::Read, progress: ProgressFn) -> Result<String> {
-    ensure!(
-        matches!(stock.model(), Model::Capsula | Model::PrestigioSmartvoice),
-        "для {} нужен другой формат прошивки",
-        stock.platform()
-    );
-    let data = stock.receive(file, progress)?;
-    let package = parse(&data, stock.model())?;
-    stock.verify_devinfo(&read_devinfo(package.system)?)?;
-    let start = number(&data, 33)?;
-    ensure!(
-        package.loader == &data[102..start],
-        "Копии загрузчика в RKFW и RKAF различаются"
-    );
-    rockusb::LoaderContainer::parse(package.loader.to_vec()).context("проверка BOOT и CRC32")?;
-    Ok(hex::encode(Sha256::digest(package.loader)))
 }
 
 fn parse(data: &[u8], model: Model) -> Result<Package<'_>> {
@@ -97,29 +73,21 @@ fn parse(data: &[u8], model: Model) -> Result<Package<'_>> {
         Ok(&payload[offset..offset + size])
     };
     entry(0, "package-file", "package-file")?;
-    let (parameter, loader, boot, system, vbmeta) = match model {
+    let (parameter, prefix) = match model {
         Model::PrestigioSmartvoice => {
-            let loader = entry(1, "bootloader", "Image/MiniLoaderAll.bin")?;
-            (
-                entry(2, "parameter", "Image/parameter.txt")?,
-                loader,
-                entry(3, "boot", "Image/boot.img")?,
-                entry(4, "rootfs", "Image/rootfs_dmv.img")?,
-                entry(5, "vbmeta", "Image/vbmeta.img")?,
-            )
+            entry(1, "bootloader", "Image/MiniLoaderAll.bin")?;
+            (entry(2, "parameter", "Image/parameter.txt")?, "Image/")
         }
         Model::Capsula => {
             let parameter = entry(1, "parameter", "parameter.txt")?;
-            (
-                parameter,
-                entry(2, "bootloader", "miniloader-img.bin")?,
-                entry(3, "boot", "boot.img")?,
-                entry(4, "rootfs", "rootfs_dmv.img")?,
-                entry(5, "vbmeta", "vbmeta.img")?,
-            )
+            entry(2, "bootloader", "miniloader-img.bin")?;
+            (parameter, "")
         }
         Model::CapsulaMiniAmlogic => anyhow::bail!("ожидалась модель Rockchip"),
     };
+    let boot = entry(3, "boot", &format!("{prefix}boot.img"))?;
+    let system = entry(4, "rootfs", &format!("{prefix}rootfs_dmv.img"))?;
+    let vbmeta = entry(5, "vbmeta", &format!("{prefix}vbmeta.img"))?;
     ensure!(
         next == payload.len()
             && boot.starts_with(b"ANDROID!")
@@ -138,7 +106,6 @@ fn parse(data: &[u8], model: Model) -> Result<Package<'_>> {
         .context("нет разметки в parameter.txt")?;
     Ok(Package {
         layout,
-        loader,
         boot,
         system,
         vbmeta,
@@ -213,6 +180,7 @@ mod tests {
     use super::*;
     use jb_core::firmware::{BootSlot, FirmwareInfo};
     use jb_core::ota::FirstgenBoot::{Preserve, RestorePriorities};
+    use jb_core::ota::Package as Stock;
 
     fn gpt() -> Gpt {
         Gpt::parse(&crate::common::synth_gpt(&[
@@ -376,11 +344,13 @@ mod tests {
         let dir = std::path::PathBuf::from(std::env::var_os("CAPSULA_TEST_RK_OTA_DIR").unwrap());
         let file =
             std::fs::File::open(dir.join("prestigio-smartvoice-1-29.13.4-prod.bin")).unwrap();
-        let hash = verify_rkfw(Stock::PRESTIGIO, file, &|_| {}).unwrap();
-        assert_eq!(
-            hash,
-            "a2fa09efd6da41ba9dee10379524bd589104b3b3cd73c17e02231c0097e50edf"
-        );
+        let model = Model::PrestigioSmartvoice;
+        let stock = Stock::new(model, "prestigio-smartvoice-1").unwrap();
+        let data = stock.receive(file, &|_| {}).unwrap();
+        let package = parse(&data, model).unwrap();
+        stock
+            .verify_devinfo(&read_devinfo(package.system).unwrap())
+            .unwrap();
     }
 
     #[test]

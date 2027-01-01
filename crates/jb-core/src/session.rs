@@ -9,12 +9,12 @@
 //! blocks the worker until the UI answers (or its end of the channel
 //! closes — that aborts).
 
-use crate::backend::{Backend, ConnectError, LoaderInfo};
+use crate::backend::{Backend, ConnectError};
 use crate::backup::InvalidBackup;
 use crate::backup_catalog::{self, BackupEntry};
 use crate::firmware::{self, BackupFirmware, FirmwareInfo, RecoveryAvailable};
 use crate::model::Model;
-use crate::ota::Update;
+use crate::ota::{Package, Update};
 use crate::overlay::JailbreakStatus;
 use crate::progress::{AdbStatus, Progress, ProgressFn, UserCancelled, WaitTimeout};
 use crate::scenario::{
@@ -148,7 +148,6 @@ struct FirmwareCache {
 struct DeviceInfo {
     firmware: Option<FirmwareInfo>,
     jailbreak: Option<JailbreakStatus>,
-    loader: Option<LoaderInfo>,
 }
 
 struct InspectedBackup {
@@ -207,7 +206,6 @@ impl FirmwareCache {
         *self.device.lock().unwrap() = DeviceInfo {
             firmware,
             jailbreak: Some(status),
-            loader: None,
         };
         Ok(())
     }
@@ -337,14 +335,7 @@ impl Session {
     }
 
     pub fn device_firmware(&self) -> Option<FirmwareInfo> {
-        let info = self.firmware.device.lock().unwrap();
-        info.firmware
-            .clone()
-            .or_else(|| info.loader.as_ref()?.firmware.clone())
-    }
-
-    pub fn loader_info(&self) -> Option<LoaderInfo> {
-        self.firmware.device.lock().unwrap().loader.clone()
+        self.firmware.device.lock().unwrap().firmware.clone()
     }
 
     pub fn device_jailbreak(&self) -> Option<JailbreakStatus> {
@@ -518,7 +509,7 @@ fn run_flash(
         && let Some(info) = firmware.current(backend, progress)?
     {
         // Even a matching version number cannot identify the board.
-        info.package(identity.model)?;
+        Package::new(identity.model, &info.platform)?;
     }
     let check = |platform: &mut dyn Platform, backup: Option<&BackupEntry>| {
         if let Some(entry) = backup {
@@ -677,30 +668,11 @@ fn worker(
                 })
         );
         let result = (|| -> Result<Option<WriteOutcome>> {
-            if identity.model.diagnostics_only() {
-                anyhow::ensure!(
-                    matches!(cmd, Command::InspectDevice),
-                    "Для {} доступна только диагностика.",
-                    identity.model.label()
-                );
-                firmware.clear_device();
-                let info = backend.inspect_loader(&progress)?;
-                log::info!(
-                    "GPT · разделов {} · активный слот {} · userdata {}",
-                    info.partitions,
-                    info.active_slot,
-                    crate::format::humansize(info.data_bytes)
-                );
-                if let Some(installed) = &info.firmware {
-                    log::info!("прошивка на колонке: {installed}");
-                } else {
-                    log::warn!(
-                        "Штатный Loader не даёт прочитать систему. Платформа и версия на колонке не подтверждены."
-                    );
-                }
-                firmware.device.lock().unwrap().loader = Some(info);
-                return Ok(None);
-            }
+            anyhow::ensure!(
+                identity.model != Model::PrestigioSmartvoice
+                    || matches!(cmd, Command::InspectDevice),
+                "Для Prestigio SmartVoice пока доступно только подключение через штатный загрузчик."
+            );
             match cmd {
                 Command::Jailbreak(params) => {
                     let (outcome, check) = run_flash(

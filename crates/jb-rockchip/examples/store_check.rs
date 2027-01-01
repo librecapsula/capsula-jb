@@ -25,7 +25,7 @@ fn main() {
         entry.manifest.images.len(),
         entry.manifest.extras.len(),
     );
-    match jb_rockchip::platform::Rockchip::new().verify_backup(&entry) {
+    match jb_rockchip::platform::Rockchip::new(entry.manifest.model).verify_backup(&entry) {
         Ok(()) => println!("ВАЛИДЕН: суммы полны и сходятся"),
         Err(e) => {
             println!("НЕВАЛИДЕН (verify): {e}");

@@ -163,7 +163,7 @@ impl Bus for UsbBus {
 /// Does this USB serial identify the column? Gadget fallbacks report
 /// empty or all-zero strings (the BootROM gadget: "000000000") — those
 /// must never become a backup cache key.
-pub(crate) fn is_identifying(serial: &str) -> bool {
+fn is_identifying(serial: &str) -> bool {
     !serial.is_empty() && serial.chars().any(|c| c != '0')
 }
 
@@ -206,7 +206,7 @@ pub enum Goal {
     /// generation / incompatible-batch) re-connect.
     /// No MaskROM round-trip or RAM download. Gift speakers and batch
     /// 0100 use the first-generation firmware plan on this path.
-    StockLoader,
+    StockLoader(Model),
     /// A session that can read above the stock 32 MiB read mask (the
     /// full dump): our usbplug loaded into RAM. Never degrades on its
     /// own: a first-generation serial or a loader the BootROM refuses
@@ -226,12 +226,19 @@ const LOADER_HINT: &str = "Для чтения серийного номера �
 /// would immediately accept the same unidentified 330e again.
 fn identify_loader(
     bus: &mut impl Bus,
-    hint: &str,
+    config: &Config,
+    model: Model,
     timeout: Option<Duration>,
     progress: ProgressFn,
 ) -> Result<String, BringUpError> {
     use rockusb::DeviceMode::{Loader, MaskRom, UsbPlug};
 
+    let hint = config.connect_text(model);
+    let reentry_hint = if model == Model::Capsula {
+        LOADER_HINT
+    } else {
+        hint
+    };
     let start = Instant::now();
     let mut reentry: Option<DeviceWait> = None;
     loop {
@@ -262,7 +269,7 @@ fn identify_loader(
             }
             _ => {}
         }
-        reentry.get_or_insert_with(|| DeviceWait::begin(LOADER_HINT, progress));
+        reentry.get_or_insert_with(|| DeviceWait::begin(reentry_hint, progress));
         std::thread::sleep(POLL_INTERVAL);
     }
 }
@@ -288,8 +295,12 @@ pub fn bring_up<B: Bus>(
     goal: Goal,
     progress: ProgressFn,
 ) -> Result<BroughtUp<B::T>, BringUpError> {
-    let serial = identify_loader(bus, config.connect_text(Model::Capsula), wait, progress)?;
-    let firstgen = is_first_generation(&serial);
+    let model = match goal {
+        Goal::StockLoader(model) => model,
+        Goal::UsbPlug => Model::Capsula,
+    };
+    let serial = identify_loader(bus, config, model, wait, progress)?;
+    let firstgen = model == Model::Capsula && is_first_generation(&serial);
     // Under Goal::UsbPlug the first generation is the
     // caller's decision, not ours: its locked BootROM
     // rejects our loader, so ask (the caller shows the
@@ -301,9 +312,11 @@ pub fn bring_up<B: Bus>(
     // Both stay on the stock loader: first generation
     // cannot run our usbplug at all, and a stock-loader
     // goal never reads above the stock read mask.
-    if goal == Goal::StockLoader {
-        let firstgen = firstgen || is_batch_0100(&serial);
-        let why = if firstgen {
+    if let Goal::StockLoader(model) = goal {
+        let firstgen = firstgen || (model == Model::Capsula && is_batch_0100(&serial));
+        let why = if model == Model::PrestigioSmartvoice {
+            model.label()
+        } else if firstgen {
             "первое поколение"
         } else {
             "без полного бэкапа"

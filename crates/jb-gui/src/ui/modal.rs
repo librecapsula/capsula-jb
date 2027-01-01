@@ -7,7 +7,7 @@ use iced::widget::{Column, column, container, row, scrollable, text, text_input}
 use iced::{Center, Fill, Font, Theme, border};
 use jb_core::format::humansize;
 use jb_core::model::Model;
-use jb_core::ota::Package;
+use jb_core::ota::CAPSULA_VERSION;
 use jb_core::progress::AdbStatus;
 use jb_core::scenario::{DataAction, MISC_REPAIR_NOTICE, WriteKind, WritePlan};
 use std::net::Ipv4Addr;
@@ -130,8 +130,7 @@ fn write_body<'a>(app: &App, plan: &'a WritePlan) -> Column<'a, Message> {
             body = body
                 .push(
                     text(format!(
-                        "Скачаю и установлю штатную прошивку {}.",
-                        Package::MINI_6.version()
+                        "Скачаю и установлю штатную прошивку {CAPSULA_VERSION}."
                     ))
                     .font(BOLD),
                 )

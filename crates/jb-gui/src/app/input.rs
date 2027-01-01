@@ -134,12 +134,13 @@ impl App {
         }
         if focus == Focus::BackToModels {
             return (self.screen == Screen::Waiting
-                || (self.screen == Screen::Main && self.selected_model.diagnostics_only()))
+                || (self.screen == Screen::Main
+                    && self.selected_model == Model::PrestigioSmartvoice))
                 && !self.writing()
                 && (self.busy == Busy::None || self.reconnect.is_some());
         }
         if self.screen != Screen::Main
-            || self.selected_model.diagnostics_only()
+            || self.selected_model == Model::PrestigioSmartvoice
             || (self.session.is_none() && !self.needs_reconnect)
             || self.pending.is_some()
         {
@@ -208,7 +209,9 @@ impl App {
                 Screen::ModelSelect => (0..jb_core::model::Model::ALL.len()).map(Model).collect(),
                 Screen::Waiting => vec![BackToModels, Help],
                 Screen::Preparing => vec![],
-                Screen::Main if self.selected_model.diagnostics_only() => vec![BackToModels],
+                Screen::Main if self.enabled(BackToModels) => {
+                    vec![BackToModels]
+                }
                 Screen::Main if self.recovery.is_some() => vec![Restore, RetryBackup, RestoreStock],
                 Screen::Main if self.details => vec![Details, Restore, RetryBackup, DeleteBackup],
                 Screen::Main if self.backup_error() => vec![Details, RetryBackup, Advanced],
@@ -307,29 +310,36 @@ impl App {
                 self.wait_for_device();
             }
             Focus::BackToModels => {
-                if self.screen == Screen::Main {
-                    self.return_to_models();
-                    return;
+                if self.screen == Screen::Waiting {
+                    let cancelled = match &self.reconnect {
+                        Some(wait) => wait.cancel(),
+                        None => self.session.as_ref().is_none_or(Session::cancel_wait),
+                    };
+                    if !cancelled {
+                        // Connecting may be queued between the last tick and this click.
+                        self.poll_events();
+                        return;
+                    }
+                    if self.session.is_some() {
+                        // Dropping the session below also drops its final event.
+                        log::info!(target: super::SESSION, "Ожидание подключения отменено пользователем.");
+                    }
+                    self.journal
+                        .report
+                        .record(&jb_core::session::Event::Finished(Err(
+                            jb_core::progress::UserCancelled.into(),
+                        )));
                 }
-                let cancelled = match &self.reconnect {
-                    Some(wait) => wait.cancel(),
-                    None => self.session.as_ref().is_none_or(Session::cancel_wait),
+                let selected = Model::ALL
+                    .iter()
+                    .position(|&m| m == self.selected_model)
+                    .unwrap();
+                *self = Self {
+                    selected_model: self.selected_model,
+                    focus: Focus::Model(selected),
+                    journal: std::mem::take(&mut self.journal),
+                    ..Self::new(self.for_model, self.settings_dir.clone())
                 };
-                if !cancelled {
-                    // Connecting may be queued between the last tick and this click.
-                    self.poll_events();
-                    return;
-                }
-                if self.session.is_some() {
-                    // Dropping the session below also drops its final event.
-                    log::info!(target: super::SESSION, "Ожидание подключения отменено пользователем.");
-                }
-                self.journal
-                    .report
-                    .record(&jb_core::session::Event::Finished(Err(
-                        jb_core::progress::UserCancelled.into(),
-                    )));
-                self.return_to_models();
             }
             Focus::Help => self.help_open = !self.help_open,
             Focus::Journal => self.log_open = !self.log_open,
@@ -417,19 +427,6 @@ impl App {
             Focus::ModalCancel => self.answer(Decision::Abort),
             Focus::ModalOk => self.answer(Decision::Proceed),
         }
-    }
-
-    fn return_to_models(&mut self) {
-        let selected = Model::ALL
-            .iter()
-            .position(|&m| m == self.selected_model)
-            .unwrap();
-        *self = Self {
-            selected_model: self.selected_model,
-            focus: Focus::Model(selected),
-            journal: std::mem::take(&mut self.journal),
-            ..Self::new(self.for_model, self.settings_dir.clone())
-        };
     }
 
     pub(super) fn wait_for_device(&mut self) {

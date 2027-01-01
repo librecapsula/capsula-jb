@@ -9,7 +9,7 @@ use iced::{Center, Fill};
 use jb_core::firmware::{BootSlot, FirmwareError, FirmwareInfo};
 use jb_core::format::humansize;
 use jb_core::model::Model;
-use jb_core::ota::Package;
+use jb_core::ota::CAPSULA_VERSION;
 use jb_core::overlay::JailbreakStatus;
 use jb_core::scenario::BackupState;
 
@@ -20,11 +20,10 @@ pub(super) fn view(app: &App, compact: bool) -> View<'_> {
         Model::Capsula if id.firstgen => ("Капсула", "· Большая, первое поколение"),
         Model::Capsula => ("Капсула", "· Большая"),
         Model::CapsulaMiniAmlogic => ("Капсула", "· Мини"),
-        Model::PrestigioSmartvoice => (id.model.label(), "· Loader"),
+        Model::PrestigioSmartvoice => (id.model.label(), ""),
     };
     let version = match firmware.as_ref() {
         Some(info) => format!("Прошивка {}  ·  ", info.fw_version),
-        None if id.model.diagnostics_only() => String::new(),
         None if id.restricted_loader => "Ограниченный загрузчик  ·  ".into(),
         None if app.busy == Busy::None && !app.needs_reconnect => "Версия неизвестна  ·  ".into(),
         None => String::new(),
@@ -82,9 +81,7 @@ pub(super) fn view(app: &App, compact: bool) -> View<'_> {
             .push(recovery(app))
             .into();
     }
-    let content = if id.model.diagnostics_only() {
-        diagnostics(app)
-    } else if app.busy != Busy::None {
+    let content = if app.busy != Busy::None {
         working(app)
     } else if app.details {
         details(app)
@@ -100,39 +97,6 @@ pub(super) fn view(app: &App, compact: bool) -> View<'_> {
             .style(panel),
     )
     .into()
-}
-
-fn diagnostics(app: &App) -> View<'_> {
-    let stock = Package::PRESTIGIO;
-    let mut body = column![
-        text("Диагностика без записи").font(BOLD).size(23),
-        text(format!(
-            "Пакет в каталоге  ·  {}  ·  {}",
-            stock.platform(),
-            stock.version()
-        ))
-        .style(MUTED.text())
-        .size(15),
-        divider(),
-    ]
-    .spacing(14);
-    if app.busy != Busy::None {
-        return body.push(text("Читаю разметку и активный слот…")).into();
-    }
-    if let Some(info) = app.session.as_ref().and_then(|s| s.loader_info()) {
-        body = body.push(text(format!(
-            "Активный слот {}  ·  Разделов GPT {}  ·  userdata {}",
-            info.active_slot,
-            info.partitions,
-            humansize(info.data_bytes)
-        )));
-        body = body.push(match info.firmware {
-            Some(fw) => text(format!("На колонке  ·  {}  ·  {}", fw.platform, fw.fw_version)),
-            None => text("Штатный Loader не даёт прочитать систему. Платформа и версия на колонке не подтверждены.").style(WARNING.text()),
-        });
-    }
-    body.push(action(app, Focus::BackToModels, "← К выбору модели", BLUE))
-        .into()
 }
 
 fn intro(title: &str, description: impl Into<String>, tone: Tone) -> View<'_> {
@@ -174,6 +138,12 @@ fn working(app: &App) -> View<'_> {
 }
 
 fn preparation<'a>(app: &'a App, firmware: Option<&FirmwareInfo>, compact: bool) -> View<'a> {
+    if app.selected_model == Model::PrestigioSmartvoice {
+        return column![
+            text("Штатный загрузчик не позволяет проверить версию системы. Прошивка и резервное копирование пока недоступны.").style(WARNING.text()),
+            action(app, Focus::BackToModels, "← К выбору модели", BLUE),
+        ].spacing(16).into();
+    }
     let marker = app.session.as_ref().and_then(|s| s.device_jailbreak());
     let current = marker == Some(JailbreakStatus::Current);
     let mut sheet = column![].spacing(if compact { 15 } else { 21 });
@@ -186,8 +156,7 @@ fn preparation<'a>(app: &'a App, firmware: Option<&FirmwareInfo>, compact: bool)
     {
         sheet = sheet.push(
             text(format!(
-                "Установлю версию {} в оба слота. Нужен интернет.",
-                Package::CAPSULE_14.version()
+                "Установлю версию {CAPSULA_VERSION} в оба слота. Нужен интернет."
             ))
             .font(BOLD),
         );
@@ -466,10 +435,7 @@ fn recovery(app: &App) -> View<'_> {
         choice("Резервная копия", details, focus, label, BLUE),
         choice(
             "Штатная прошивка",
-            format!(
-                "Установлю версию {} и удалю все данные с колонки.",
-                Package::MINI_6.version()
-            ),
+            format!("Установлю версию {CAPSULA_VERSION} и удалю все данные с колонки."),
             Focus::RestoreStock,
             "Скачать и установить…",
             DANGER

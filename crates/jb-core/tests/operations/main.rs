@@ -61,7 +61,7 @@ type AdbReply = Result<Option<std::net::Ipv4Addr>, &'static str>;
 #[derive(Default)]
 struct Device {
     trace: Trace,
-    diagnostics: bool,
+    prestigio: bool,
     live_platform: Option<&'static str>,
     prepare_error: Option<anyhow::Error>,
     absent: bool,
@@ -111,7 +111,7 @@ impl Backend for Device {
             return Err(error);
         }
         Ok(Identity {
-            model: if self.diagnostics {
+            model: if self.prestigio {
                 Model::PrestigioSmartvoice
             } else if self.recovery {
                 Model::CapsulaMiniAmlogic

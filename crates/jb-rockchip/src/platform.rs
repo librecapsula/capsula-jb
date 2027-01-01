@@ -9,7 +9,6 @@
 //! Rockusb driver before our WinUSB package gets it; when that happens
 //! the session rebinds the node before we open that mode.
 
-mod prestigio;
 mod restore;
 
 use anyhow::{Context, Result, anyhow};
@@ -159,6 +158,7 @@ fn write_update<T: rockusb::Transport>(
 
 /// Only known Capsule-14 speakers qualify for an update without a backup.
 struct Device<T: rockusb::Transport = NusbTransport> {
+    model: Model,
     session: rockusb::LoaderSession<T>,
     serial: String,
     /// Gift serial or batch 0100 on the stock loader.
@@ -171,7 +171,7 @@ struct Device<T: rockusb::Transport = NusbTransport> {
 impl<T: rockusb::Transport> Device<T> {
     fn identity(&self) -> Identity {
         Identity {
-            model: Model::Capsula,
+            model: self.model,
             serial: self.serial.clone(),
             firstgen: self.firstgen,
             restricted_loader: !self.usbplug,
@@ -201,8 +201,6 @@ enum Prep {
 /// during the userdata write as well.
 pub struct Rockchip {
     model: Model,
-    // Kept separate from Device: no write, reboot or RAM-loader path can use it.
-    stock_reader: Option<rockusb::LoaderSession<NusbTransport>>,
     config: &'static Config,
     drivers: Option<win_drv::Session>,
     device: Option<Device>,
@@ -211,10 +209,9 @@ pub struct Rockchip {
 }
 
 impl Rockchip {
-    pub fn new() -> Self {
+    pub fn new(model: Model) -> Self {
         Rockchip {
-            model: Model::Capsula,
-            stock_reader: None,
+            model,
             config: Config::embedded(),
             drivers: None,
             device: None,
@@ -222,18 +219,11 @@ impl Rockchip {
             prep: Prep::Fresh,
         }
     }
-
-    pub fn prestigio() -> Self {
-        Self {
-            model: Model::PrestigioSmartvoice,
-            ..Self::new()
-        }
-    }
 }
 
 impl Default for Rockchip {
     fn default() -> Self {
-        Self::new()
+        Self::new(Model::Capsula)
     }
 }
 
@@ -258,7 +248,8 @@ impl Backend for Rockchip {
             // sits in MaskROM, and re-connecting to that would loop
             // the same failure forever.
             Ok(mode)
-                if self.model.diagnostics_only() || matches!(self.prep, Prep::StockOnly { .. }) =>
+                if self.model == Model::PrestigioSmartvoice
+                    || matches!(self.prep, Prep::StockOnly { .. }) =>
             {
                 Ok(mode == Some(rockusb::DeviceMode::Loader))
             }
@@ -276,26 +267,15 @@ impl Backend for Rockchip {
         Some(self.config.connect_text(self.model))
     }
 
-    fn inspect_loader(&mut self, progress: ProgressFn) -> Result<jb_core::backend::LoaderInfo> {
-        let reader = self.stock_reader.as_mut().context(DeviceDisconnected)?;
-        prestigio::inspect(reader, progress)
-    }
-
     fn connect(
         &mut self,
         wait: Option<Duration>,
         progress: ProgressFn,
     ) -> Result<Identity, ConnectError> {
         self.gpt = None;
-        if self.model.diagnostics_only() {
-            self.stock_reader = None;
-            let (identity, reader) = prestigio::connect(&mut crate::session::UsbBus)?;
-            self.stock_reader = Some(reader);
-            return Ok(identity);
-        }
         let loader = crate::loader::embedded().context("не удалось разобрать вшитый лоадер")?;
         let dev = self.connect_once(&mut crate::session::UsbBus, &loader, wait, progress)?;
-        if !dev.usbplug {
+        if !dev.usbplug && self.model == Model::Capsula {
             log::info!(
                 "{} S/N {} (стоковый лоадер): полный бэкап невозможен — \
                  маска 0xCC выше 32 МиБ, чтение userdata недоступно",
@@ -346,7 +326,7 @@ impl Platform for Rockchip {
     }
 
     fn restricted_loader(&self) -> bool {
-        self.model.diagnostics_only() || self.device.as_ref().is_some_and(|dev| !dev.usbplug)
+        self.device.as_ref().is_some_and(|dev| !dev.usbplug)
     }
 
     fn firstgen_boot(&mut self, progress: ProgressFn) -> Result<FirstgenBoot> {
@@ -392,7 +372,12 @@ impl Platform for Rockchip {
 
     fn backup_format(&self) -> &'static Format {
         if self.model == Model::PrestigioSmartvoice {
-            &prestigio::FORMAT
+            &Format {
+                model: Model::PrestigioSmartvoice,
+                inspect: |_, _| anyhow::bail!("Копии Prestigio SmartVoice пока не поддерживаются."),
+                verify: |_| anyhow::bail!("Копии Prestigio SmartVoice пока не поддерживаются."),
+                ..FORMAT
+            }
         } else {
             &FORMAT
         }
@@ -588,9 +573,10 @@ impl Rockchip {
         progress: ProgressFn,
     ) -> Result<Device<B::T>, ConnectError> {
         loop {
-            let degraded = matches!(self.prep, Prep::StockOnly { .. });
+            let degraded = self.model == Model::PrestigioSmartvoice
+                || matches!(self.prep, Prep::StockOnly { .. });
             let goal = if degraded {
-                crate::session::Goal::StockLoader
+                crate::session::Goal::StockLoader(self.model)
             } else {
                 crate::session::Goal::UsbPlug
             };
@@ -634,6 +620,7 @@ impl Rockchip {
                 continue;
             }
             return Ok(Device {
+                model: self.model,
                 session: up.session,
                 serial: up.serial,
                 firstgen: up.firstgen,

@@ -2,6 +2,7 @@ use super::{Call, Device, SERIAL, catalog};
 use anyhow::{Result, anyhow};
 use jb_core::backend::ConnectError;
 use jb_core::firmware::{BootSlot, FirmwareError};
+use jb_core::ota::CAPSULA_VERSION as REQUIRED_VERSION;
 use jb_core::overlay::JailbreakStatus;
 use jb_core::progress::{AdbStatus, DeviceWait, Progress, UserCancelled};
 use jb_core::scenario::{BackupState, DataAction, Params};
@@ -10,8 +11,6 @@ use std::collections::VecDeque;
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::Duration;
 use tempfile::tempdir;
-
-const REQUIRED_VERSION: &str = "44.90";
 
 // Bound every wait. An unexpected prompt should fail the test, not hang CI.
 const TIMEOUT: Duration = Duration::from_secs(3);
@@ -72,9 +71,9 @@ fn stopped(session: &Session) {
 }
 
 #[test]
-fn diagnostics_only_model_rejects_all_writes_before_calling_the_platform() {
+fn prestigio_stops_before_backup_or_write() {
     let device = Device {
-        diagnostics: true,
+        prestigio: true,
         restricted_loader: true,
         ..Device::default()
     };
@@ -92,7 +91,7 @@ fn diagnostics_only_model_rejects_all_writes_before_calling_the_platform() {
         Command::Backup,
     ] {
         session.command(cmd);
-        assert!(format!("{:#}", finished(&session).unwrap_err()).contains("только диагностика"));
+        assert!(format!("{:#}", finished(&session).unwrap_err()).contains("Prestigio SmartVoice"));
         assert!(trace.take().is_empty());
     }
 }

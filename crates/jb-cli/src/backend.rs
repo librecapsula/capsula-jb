@@ -11,8 +11,9 @@ use jb_core::model::Model;
 /// The backend of the model.
 pub(crate) fn for_model(model: Model) -> Box<dyn Backend> {
     match model {
-        Model::Capsula => Box::new(jb_rockchip::platform::Rockchip::new()),
-        Model::PrestigioSmartvoice => Box::new(jb_rockchip::platform::Rockchip::prestigio()),
+        Model::Capsula | Model::PrestigioSmartvoice => {
+            Box::new(jb_rockchip::platform::Rockchip::new(model))
+        }
         Model::CapsulaMiniAmlogic => Box::new(jb_amlogic::platform::Amlogic::new()),
     }
 }
