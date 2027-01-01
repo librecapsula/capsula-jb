@@ -29,6 +29,10 @@ jobs:
         run: ./.github/scripts/test-winusb.ps1
       - name: Build
         run: cargo build --workspace --all-targets
+      - name: Check Windows runtime dependencies
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./.github/scripts/test-windows-runtime.ps1 ./target/debug/capsula-jb.exe
       - name: Run the desktop binary in CLI mode without a display
         if: runner.os == 'Linux'
         run: env -u DISPLAY -u WAYLAND_DISPLAY ./target/debug/capsula-jb --cli backups

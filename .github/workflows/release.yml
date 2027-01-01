@@ -106,6 +106,10 @@ jobs:
           } >> "$GITHUB_ENV"
       - name: Build
         run: cargo build --release --target ${{ matrix.target }}
+      - name: Check Windows runtime dependencies before packaging
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./.github/scripts/test-windows-runtime.ps1 ./target/${{ matrix.target }}/release/capsula-jb.exe
       - name: Package
         shell: bash
         env:
