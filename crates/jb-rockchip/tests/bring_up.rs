@@ -4,6 +4,7 @@
 //! downloads through the retry with the stock loader.
 
 use jb_core::config::Config;
+use jb_core::model::Model;
 use jb_core::progress::Progress;
 use jb_rockchip::session::{BringUpError, BroughtUp, Bus, Goal, bring_up, reattach};
 use rockusb::DeviceMode;
@@ -32,7 +33,7 @@ fn run(bus: &mut FakeBus, goal: Goal) -> Result<BroughtUp<MockTransport>, BringU
 fn regular_column_goes_through_maskrom_to_usbplug() {
     let mut bus = FakeBus::regular(REGULAR_SERIAL);
     bus.loader_scenarios.push_back(signature_steps(None));
-    let up = run(&mut bus, Goal::UsbPlug).unwrap();
+    let up = run(&mut bus, Goal::Detect(Model::Capsula)).unwrap();
     assert!(!up.firstgen);
     assert_eq!(up.serial, REGULAR_SERIAL);
     assert_eq!(bus.serial_reads, 1);
@@ -47,8 +48,8 @@ fn regular_column_goes_through_maskrom_to_usbplug() {
 #[test]
 fn first_generation_requires_consent_before_any_loader_access() {
     let mut bus = FakeBus::new(vec![Some(DeviceMode::Loader)], GIFT_SERIAL);
-    assert!(matches!(run(&mut bus, Goal::UsbPlug),
-        Err(BringUpError::FirstGeneration { serial }) if serial == GIFT_SERIAL));
+    assert!(matches!(run(&mut bus, Goal::Detect(Model::Capsula)),
+        Err(BringUpError::LimitedCompatibility { serial, .. }) if serial == GIFT_SERIAL));
 }
 
 #[test]
@@ -63,7 +64,7 @@ fn stock_loader_identifies_the_generation_without_a_maskrom_reset() {
     ] {
         let mut bus = FakeBus::new(vec![Some(DeviceMode::Loader)], serial)
             .with_loader(vec![stock_probe_steps()]);
-        let up = run(&mut bus, Goal::StockLoader).unwrap();
+        let up = run(&mut bus, Goal::StockLoader(Model::Capsula)).unwrap();
         assert_eq!(up.firstgen, firstgen, "{serial}");
         assert_eq!(up.serial, serial);
         assert!(bus.loader_scenarios.is_empty());
@@ -91,7 +92,12 @@ fn reattach_refuses_a_different_speaker_before_opening_the_loader() {
 fn unknown_identity_waits_once_until_a_loader_has_a_real_serial() {
     use DeviceMode::{Loader, MaskRom, UsbPlug};
 
-    for initial in [MaskRom, UsbPlug, Loader] {
+    for (model, initial) in [
+        (Model::Capsula, MaskRom),
+        (Model::Capsula, UsbPlug),
+        (Model::Capsula, Loader),
+        (Model::PrestigioSmartvoice, Loader),
+    ] {
         let initial_reads = usize::from(initial == Loader);
         let mut bus = FakeBus::new(
             vec![
@@ -115,7 +121,7 @@ fn unknown_identity_waits_once_until_a_loader_has_a_real_serial() {
             Config::embedded(),
             &synth_loader(),
             Some(Duration::from_secs(2)),
-            Goal::StockLoader,
+            Goal::StockLoader(model),
             &|p| events.borrow_mut().push(p),
         )
         .expect("should resume without a confirmation");
@@ -130,6 +136,9 @@ fn unknown_identity_waits_once_until_a_loader_has_a_real_serial() {
             panic!("expected loader wait");
         };
         assert!(!hint.is_empty());
+        if model == Model::PrestigioSmartvoice {
+            assert!(hint.contains("Плей/пауза") && hint.contains("micro-USB"));
+        }
         assert!(
             !wait.cancel(),
             "late cancellation must not interrupt preparation"
@@ -148,7 +157,7 @@ fn cancel_during_disconnect_or_identification_stops_before_serial_read() {
             Config::embedded(),
             &synth_loader(),
             None,
-            Goal::UsbPlug,
+            Goal::Detect(Model::Capsula),
             &|p| {
                 let Progress::WaitingForDevice { hint, wait } = p else {
                     panic!("unexpected progress after cancellation");
@@ -170,7 +179,7 @@ fn loader_wait_honours_the_cli_deadline() {
         Config::embedded(),
         &synth_loader(),
         Some(Duration::ZERO),
-        Goal::UsbPlug,
+        Goal::Detect(Model::Capsula),
         &|_| {},
     );
     assert!(matches!(result, Err(BringUpError::UnknownIdentity)));
@@ -183,7 +192,7 @@ fn either_wrong_dram_signature_is_fatal() {
         let mut bus = FakeBus::regular(REGULAR_SERIAL);
         bus.loader_scenarios.push_back(signature_steps(Some(index)));
         assert!(matches!(
-            run(&mut bus, Goal::UsbPlug),
+            run(&mut bus, Goal::Detect(Model::Capsula)),
             Err(BringUpError::Usb(rockusb::Error::WrongMode(_)))
         ));
         assert!(bus.loader_scenarios.is_empty());

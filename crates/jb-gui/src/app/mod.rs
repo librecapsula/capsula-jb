@@ -12,7 +12,7 @@ pub use settings::AdvancedSettings;
 use crate::logger::SESSION;
 use jb_core::backend::{Backend, DeviceDisconnected};
 use jb_core::firmware::{FirmwareError, RecoveryAvailable};
-use jb_core::model::Model;
+use jb_core::model::{Model, PlatformKind};
 use jb_core::progress::{AdbStatus, DeviceWait, Progress, UserCancelled};
 use jb_core::scenario::{BackupState, Params, WriteKind, WriteOutcome, WritePlan};
 use jb_core::session::{Command, Event, Identity, Session};
@@ -265,7 +265,7 @@ impl App {
     }
 
     pub fn device_platform(&self) -> Option<String> {
-        if self.identity.as_ref()?.model != Model::Capsula {
+        if self.identity.as_ref()?.model.platform() != PlatformKind::Rockchip {
             return None;
         }
         Some(self.session.as_ref()?.device_firmware()?.platform)
@@ -300,14 +300,17 @@ impl App {
         if self.data_mode() == DataMode::OptionsRequired {
             return false;
         }
-        if self.settings.no_backup {
-            return self
-                .session
-                .as_ref()
-                .and_then(Session::device_firmware)
-                .is_none_or(|f| f.check_version().is_ok());
+        if !self.settings.no_backup && (self.incompatible_layout || self.backup_error()) {
+            return false;
         }
-        !self.incompatible_layout && !self.backup_error()
+        let Some(info) = self.session.as_ref().and_then(Session::device_firmware) else {
+            return true;
+        };
+        match info.check_version(self.selected_model) {
+            Ok(()) => true,
+            Err(FirmwareError::Incompatible { .. }) => !self.settings.no_backup,
+            Err(_) => false,
+        }
     }
 
     pub fn restricted_loader(&self) -> bool {
@@ -432,13 +435,24 @@ impl App {
                 // Only the first lookup follows DeviceConnected. A pending
                 // backup/restore has its own checks and needs no marker read.
                 if initial && self.busy == Busy::InspectDevice {
-                    if let Some((_, focus @ (Focus::TakeBackup | Focus::Restore))) = self.pending {
+                    if let Some((
+                        _,
+                        focus @ (Focus::TakeBackup | Focus::Restore | Focus::RestoreStock),
+                    )) = self.pending
+                    {
                         self.pending = None;
-                        if let Some(command) = self.backup_command(focus) {
+                        if let Some(command) = self.backup_or_restore(focus) {
                             self.focus = focus;
                             return Next::Run(command);
                         }
                         self.pending_action_unavailable();
+                    }
+                    if self.restricted_loader() && self.pending.is_none() {
+                        self.busy = Busy::None;
+                        if self.report_preview.is_none() {
+                            self.focus = self.primary_focus();
+                        }
+                        return Next::None;
                     }
                     return Next::Run(Command::InspectDevice);
                 }
@@ -490,7 +504,7 @@ impl App {
                             });
                         } else {
                             self.notice = Some(outcome.message);
-                            self.focus = Focus::Flash;
+                            self.focus = self.primary_focus();
                         }
                     }
                     Ok(None)
@@ -567,7 +581,7 @@ impl App {
                         self.report_error(format!("{e:#}"));
                     }
                 }
-                if inspect_backup && self.backup_dir().is_some() {
+                if inspect_backup && !self.restricted_loader() && self.backup_dir().is_some() {
                     return Next::Run(Command::InspectBackup);
                 }
                 // Restore keyboard focus only after the operation is over.

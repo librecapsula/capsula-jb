@@ -1,7 +1,8 @@
 use super::{Call, Device, SERIAL, catalog};
 use anyhow::{Result, anyhow};
 use jb_core::backend::ConnectError;
-use jb_core::firmware::{BootSlot, FirmwareError, REQUIRED_VERSION};
+use jb_core::firmware::{BootSlot, FirmwareError};
+use jb_core::model::Model::{Capsula, CapsulaMiniAmlogic, PrestigioSmartvoice};
 use jb_core::overlay::JailbreakStatus;
 use jb_core::progress::{AdbStatus, DeviceWait, Progress, UserCancelled};
 use jb_core::scenario::{BackupState, DataAction, Params};
@@ -67,6 +68,102 @@ fn stopped(session: &Session) {
         session.events().recv_timeout(TIMEOUT),
         Err(RecvTimeoutError::Disconnected)
     ));
+}
+
+#[test]
+fn restricted_loader_rejects_backup_inspection_without_scanning_disk() {
+    let device = Device {
+        restricted_loader: true,
+        ..Device::default()
+    };
+    let trace = device.trace.clone();
+    let session = Session::spawn(Box::new(device), None);
+    connected(&session);
+    session.command(Command::InspectBackup);
+    finished(&session).unwrap_err();
+    assert!(trace.take().is_empty());
+}
+
+#[test]
+fn prestigio_offers_the_correct_ota_without_reading_or_changing_userdata() {
+    use jb_core::ota::BootPriorities::Preserve;
+    use jb_core::scenario::WriteKind;
+    for decision in [Decision::Abort, Decision::Proceed] {
+        let device = Device {
+            model: Some(PrestigioSmartvoice),
+            restricted_loader: true,
+            boot_priorities: Some(Preserve),
+            ..Device::default()
+        };
+        let trace = device.trace.clone();
+        let session = Session::spawn(Box::new(device), None);
+        assert!(matches!(connected(&session), BackupState::None));
+        session.command(Command::RestoreStock);
+        let Event::ConfirmRequested { plan, reply } = next(&session) else {
+            panic!("no stock prompt")
+        };
+        assert_eq!(trace.take(), [Call::InspectBoot]);
+        assert_eq!(plan.kind, WriteKind::RestoreStock);
+        assert_eq!(plan.data, DataAction::Preserve);
+        assert!(plan.backup.is_none());
+        let update = plan.update.unwrap();
+        assert_eq!(update.platform(), "prestigio-smartvoice-1");
+        assert_eq!(update.target_version(), "29.13.4-prod");
+        assert_eq!(update.source_version(), None);
+        assert!(update.description().contains("vbmeta_a"));
+        reply.send(decision).unwrap();
+        if decision == Decision::Abort {
+            assert!(finished(&session).unwrap_err().is::<UserCancelled>());
+            assert!(trace.take().is_empty());
+        } else {
+            let outcome = completed(&session).1.unwrap().unwrap();
+            assert!(outcome.adb.is_none());
+            assert_eq!(
+                trace.take(),
+                [
+                    Call::Update(BootSlot::B),
+                    Call::Update(BootSlot::A),
+                    Call::Reboot
+                ]
+            );
+        }
+    }
+}
+
+#[test]
+fn full_access_requires_a_live_firmware_before_creating_a_backup() {
+    let device = Device::default();
+    let trace = device.trace.clone();
+    let session = Session::spawn(Box::new(device), None);
+    connected(&session);
+    session.command(Command::Jailbreak(Params::default()));
+    assert_eq!(
+        finished(&session)
+            .unwrap_err()
+            .downcast_ref::<FirmwareError>(),
+        Some(&FirmwareError::Unknown)
+    );
+    assert_eq!(trace.take(), [Call::ReadFirmware]);
+}
+
+#[test]
+fn other_rockchip_platform_is_rejected_before_backup_even_with_matching_version() {
+    let device = Device {
+        live_platform: Some("prestigio-smartvoice-1"),
+        live: Some((BootSlot::B, "44.90")),
+        ..Device::default()
+    };
+    let trace = device.trace.clone();
+    let session = Session::spawn(Box::new(device), None);
+    connected(&session);
+    session.command(Command::Jailbreak(Params::default()));
+    assert!(matches!(
+        finished(&session)
+            .unwrap_err()
+            .downcast_ref::<FirmwareError>(),
+        Some(FirmwareError::UnsupportedPlatform(_))
+    ));
+    assert_eq!(trace.take(), [Call::ReadFirmware]);
 }
 
 #[test]
@@ -170,7 +267,7 @@ fn settings_read_the_device_without_a_backup_and_keep_it_when_the_manifest_chang
     let dir = tempdir().unwrap();
     let installed = JailbreakStatus::Different("0.0.1".into());
     let device = Device {
-        live: Some((BootSlot::B, REQUIRED_VERSION)),
+        live: Some((BootSlot::B, Capsula.firmware_version())),
         jailbreak: Some(installed.clone()),
         capture: Some((dir.path().to_owned(), "32.70")),
         ..Device::default()
@@ -185,7 +282,7 @@ fn settings_read_the_device_without_a_backup_and_keep_it_when_the_manifest_chang
     assert!(session.backup_firmware().is_none());
     let live = session.device_firmware().unwrap();
     assert_eq!(live.active_slot, BootSlot::B);
-    assert_eq!(live.fw_version, REQUIRED_VERSION);
+    assert_eq!(live.fw_version, Capsula.firmware_version());
 
     session.command(Command::Backup);
     finished(&session).unwrap();
@@ -225,7 +322,7 @@ fn replacing_a_backup_while_a_prompt_is_open_revokes_its_version_label() {
     let dir = tempdir().unwrap();
     let session = Session::spawn(
         Box::new(Device {
-            live: Some((BootSlot::A, REQUIRED_VERSION)),
+            live: Some((BootSlot::A, Capsula.firmware_version())),
             capture: Some((dir.path().to_owned(), "32.70")),
             ..Default::default()
         }),
@@ -260,7 +357,7 @@ fn existing_old_or_unrecognised_backup_does_not_trigger_an_update_on_44_90() {
         let dir = tempdir().unwrap();
         let entry = catalog::publish_system(dir.path(), saved);
         let device = Device {
-            live: Some((BootSlot::A, REQUIRED_VERSION)),
+            live: Some((BootSlot::A, Capsula.firmware_version())),
             jailbreak: Some(status.clone()),
             capture: Some((dir.path().to_owned(), saved)),
             ..Device::default()
@@ -288,7 +385,7 @@ fn existing_old_or_unrecognised_backup_does_not_trigger_an_update_on_44_90() {
         assert!(session.device_jailbreak().is_none());
         assert_eq!(
             session.device_firmware().unwrap().fw_version,
-            REQUIRED_VERSION
+            Capsula.firmware_version()
         );
         let mut expected = vec![];
         if !no_backup {
@@ -315,12 +412,12 @@ fn existing_old_or_unrecognised_backup_does_not_trigger_an_update_on_44_90() {
 #[test]
 fn missing_rollback_image_stops_before_offering_an_update() {
     let dir = tempdir().unwrap();
-    let mut entry = catalog::publish_system(dir.path(), REQUIRED_VERSION);
+    let mut entry = catalog::publish_system(dir.path(), Capsula.firmware_version());
     entry.manifest.images.retain(|i| i.partition != "vbmeta_b");
     jb_core::backup_catalog::publish(dir.path(), entry.manifest).unwrap();
     let device = Device {
         live: Some((BootSlot::B, "41.4")),
-        capture: Some((dir.path().to_owned(), REQUIRED_VERSION)),
+        capture: Some((dir.path().to_owned(), Capsula.firmware_version())),
         ..Device::default()
     };
     let trace = device.trace.clone();
@@ -342,7 +439,7 @@ fn update_consent_covers_the_slot_and_userdata_with_one_reboot() {
         let dir = tempdir().unwrap();
         let device = Device {
             live: Some((BootSlot::B, "32.7-prod")),
-            capture: Some((dir.path().to_owned(), REQUIRED_VERSION)),
+            capture: Some((dir.path().to_owned(), Capsula.firmware_version())),
             live_byte: 0x55,
             fail_update,
             ..Device::default()
@@ -395,7 +492,7 @@ fn update_consent_covers_the_slot_and_userdata_with_one_reboot() {
         assert_eq!(trace.take(), expected);
         assert_eq!(
             session.backup_firmware().unwrap().fw_version,
-            REQUIRED_VERSION
+            Capsula.firmware_version()
         );
         let current = session.device_firmware();
         if fail_update {
@@ -403,7 +500,7 @@ fn update_consent_covers_the_slot_and_userdata_with_one_reboot() {
             assert!(session.device_jailbreak().is_none());
         } else {
             let expected = if decision == Decision::Proceed {
-                REQUIRED_VERSION
+                Capsula.firmware_version()
             } else {
                 "32.7-prod"
             };
@@ -421,7 +518,7 @@ fn a_failed_device_read_is_retried_and_never_replaced_by_backup_metadata() {
     let dir = tempdir().unwrap();
     let device = Device {
         live: Some((BootSlot::B, "invalid")),
-        capture: Some((dir.path().to_owned(), REQUIRED_VERSION)),
+        capture: Some((dir.path().to_owned(), Capsula.firmware_version())),
         ..Device::default()
     };
     let trace = device.trace.clone();
@@ -451,7 +548,7 @@ fn skipping_backup_does_not_authorize_an_update_even_with_a_cached_backup() {
     let dir = tempdir().unwrap();
     let device = Device {
         live: Some((BootSlot::B, "41.4")),
-        capture: Some((dir.path().to_owned(), REQUIRED_VERSION)),
+        capture: Some((dir.path().to_owned(), Capsula.firmware_version())),
         ..Device::default()
     };
     let trace = device.trace.clone();
@@ -466,7 +563,10 @@ fn skipping_backup_does_not_authorize_an_update_even_with_a_cached_backup() {
     let error = finished(&session).unwrap_err();
     assert_eq!(
         error.downcast_ref::<FirmwareError>(),
-        Some(&FirmwareError::Incompatible("41.4".into()))
+        Some(&FirmwareError::Incompatible {
+            found: "41.4".into(),
+            target: "44.90"
+        })
     );
     assert_eq!(trace.take(), [Call::Backup, Call::ReadFirmware]);
 }
@@ -474,9 +574,9 @@ fn skipping_backup_does_not_authorize_an_update_even_with_a_cached_backup() {
 #[test]
 fn inspecting_an_existing_backup_verifies_the_whole_capture_before_caching() {
     let dir = tempdir().unwrap();
-    catalog::publish_system(dir.path(), REQUIRED_VERSION);
+    catalog::publish_system(dir.path(), Capsula.firmware_version());
     let device = Device {
-        capture: Some((dir.path().to_owned(), REQUIRED_VERSION)),
+        capture: Some((dir.path().to_owned(), Capsula.firmware_version())),
         ..Device::default()
     };
     let session = Session::spawn(Box::new(device), None);
@@ -497,7 +597,7 @@ fn inspecting_an_existing_backup_verifies_the_whole_capture_before_caching() {
     ));
     assert!(session.backup_firmware().is_none());
     assert!(session.backup_slots().is_none());
-    catalog::publish_system(dir.path(), REQUIRED_VERSION);
+    catalog::publish_system(dir.path(), Capsula.firmware_version());
     session.command(Command::InspectBackup);
     assert!(matches!(
         completed(&session),
@@ -514,7 +614,7 @@ fn firstgen_updates_both_slots_without_claiming_a_verified_version() {
         ..Params::default()
     };
     use BootSlot::{A, B};
-    use jb_core::ota::FirstgenBoot::{Preserve, RestorePriorities};
+    use jb_core::ota::BootPriorities::{Preserve, RestorePriorities};
     for (boot, decision, fail_update) in [
         (RestorePriorities, Decision::Abort, false),
         (RestorePriorities, Decision::Proceed, true),
@@ -524,7 +624,7 @@ fn firstgen_updates_both_slots_without_claiming_a_verified_version() {
         let device = Device {
             restricted_loader: true,
             firstgen: true,
-            firstgen_boot: Some(boot),
+            boot_priorities: Some(boot),
             fail_update,
             ..Default::default()
         };
@@ -555,7 +655,7 @@ fn firstgen_updates_both_slots_without_claiming_a_verified_version() {
         assert_eq!(update.source_version(), None);
         assert_eq!(update.platform(), "Capsule-14");
         let description = update.description();
-        assert!(description.contains(REQUIRED_VERSION));
+        assert!(description.contains(Capsula.firmware_version()));
         assert!(description.contains("оба слота"));
         assert!(description.contains("system_a, boot_a, vbmeta_a"));
         assert!(description.contains("system_b, boot_b, vbmeta_b"));
@@ -623,7 +723,7 @@ fn firstgen_never_activates_a_partial_install_or_reboots_after_failed_repair() {
         let device = Device {
             restricted_loader: true,
             firstgen: true,
-            firstgen_boot: Some(jb_core::ota::FirstgenBoot::RestorePriorities),
+            boot_priorities: Some(jb_core::ota::BootPriorities::RestorePriorities),
             fail_write,
             fail_repair: !fail_write,
             ..Default::default()
@@ -657,38 +757,87 @@ fn firstgen_never_activates_a_partial_install_or_reboots_after_failed_repair() {
 }
 
 #[test]
-fn a_flash_waits_for_explicit_consent_then_reports_the_wifi_address() {
+fn restricted_flash_waits_for_explicit_consent_then_reports_the_wifi_address() {
+    use jb_core::ota::BootPriorities::RestorePriorities;
+    use jb_core::overlay::WifiNetwork;
+    use jb_core::scenario::WriteKind;
+
     let ip = std::net::Ipv4Addr::new(192, 0, 2, 42);
-    let device = Device {
-        restricted_loader: true,
-        adb: VecDeque::from([Ok(Some(ip))]).into(),
-        ..Default::default()
-    };
-    let trace = device.trace.clone();
-    let session = Session::spawn(Box::new(device), None);
-    session.command(Command::Jailbreak(Params {
+    let params = Params {
         no_backup: true,
         format_userdata: true,
+        disable_voice_agent: true,
+        wifi: Some(WifiNetwork::new("network", "password").unwrap()),
         ..Params::default()
-    }));
-    connected(&session);
-    let Event::ConfirmRequested { plan, reply } = next(&session) else {
-        panic!("no write prompt")
     };
-    assert!(plan.update.is_none()); // restricted loader, but a later batch
-    assert!(session.device_jailbreak().is_none());
-    assert_eq!(trace.take(), [Call::ReadFirmware, Call::Measure]);
-    reply.send(Decision::Proceed).unwrap();
-    assert!(matches!(
-        next(&session),
-        Event::Progress(Progress::WaitingForAdb)
-    ));
-    assert!(matches!(next(&session),
-        Event::Progress(Progress::AdbChecked(jb_core::progress::AdbStatus::Connected(addr))) if addr == ip
-    ));
-    let outcome = completed(&session).1.unwrap().unwrap();
-    assert!(outcome.message.contains("Проверка чтением недоступна"));
-    assert_eq!(session.device_jailbreak(), Some(JailbreakStatus::Current));
+    for (model, board, version) in [
+        (Capsula, "Capsule-14", "44.90"),
+        (
+            PrestigioSmartvoice,
+            "prestigio-smartvoice-1",
+            "29.13.4-prod",
+        ),
+    ] {
+        let device = Device {
+            // Revision 010* has a numeric serial, unlike first-generation speakers.
+            firstgen: false,
+            model: Some(model),
+            restricted_loader: true,
+            boot_priorities: Some(RestorePriorities),
+            adb: VecDeque::from([Ok(Some(ip)), Ok(Some(ip))]).into(),
+            ..Default::default()
+        };
+        let trace = device.trace.clone();
+        let session = Session::spawn(Box::new(device), None);
+        session.command(Command::Jailbreak(params.clone()));
+        connected(&session);
+        let Event::ConfirmRequested { plan, reply } = next(&session) else {
+            panic!("no write prompt for {board}")
+        };
+        assert_eq!(plan.kind, WriteKind::Jailbreak);
+        assert!(plan.backup.is_none());
+        assert_eq!(plan.data, DataAction::Format);
+        let update = plan.update.unwrap();
+        assert_eq!(update.platform(), board);
+        assert_eq!(update.target_version(), version);
+        assert!(update.repairs_misc());
+        assert!(session.device_jailbreak().is_none());
+        assert_eq!(trace.take(), [Call::InspectBoot, Call::Measure]);
+        reply.send(Decision::Proceed).unwrap();
+
+        let check_ip = || {
+            assert!(matches!(
+                next(&session),
+                Event::Progress(Progress::WaitingForAdb)
+            ));
+            assert!(matches!(next(&session),
+                Event::Progress(Progress::AdbChecked(AdbStatus::Connected(addr))) if addr == ip
+            ));
+        };
+        check_ip();
+        let outcome = completed(&session).1.unwrap().unwrap();
+        assert!(outcome.message.contains("Проверка чтением недоступна"));
+        assert_eq!(session.device_jailbreak(), Some(JailbreakStatus::Current));
+        assert_eq!(
+            trace.take(),
+            [
+                Call::Build {
+                    base: None,
+                    adbd: true
+                },
+                Call::Update(BootSlot::B),
+                Call::Update(BootSlot::A),
+                Call::Write,
+                Call::RepairBoot,
+                Call::Reboot,
+                Call::CheckAdb,
+            ]
+        );
+        session.command(Command::CheckAdb);
+        check_ip();
+        assert!(matches!(next(&session), Event::Finished(Ok(None))));
+        assert_eq!(trace.take(), [Call::CheckAdb]);
+    }
 }
 
 #[test]
@@ -724,6 +873,7 @@ fn stock_recovery_requires_its_own_confirmation_and_skips_backup_overlay_and_adb
         (false, Decision::Proceed),
     ] {
         let device = Device {
+            model: Some(CapsulaMiniAmlogic),
             recovery: true,
             ..Device::default()
         };
@@ -759,6 +909,7 @@ fn stock_recovery_requires_its_own_confirmation_and_skips_backup_overlay_and_adb
 #[test]
 fn unknown_mini_stops_before_automatic_backup_or_jailbreak_confirmation() {
     let device = Device {
+        model: Some(CapsulaMiniAmlogic),
         recovery: true,
         ..Device::default()
     };
@@ -775,21 +926,43 @@ fn unknown_mini_stops_before_automatic_backup_or_jailbreak_confirmation() {
 }
 
 #[test]
-fn rockchip_never_offers_mini_recovery() {
-    let device = Device::default();
+fn recognised_mini_does_not_offer_destructive_layout_recovery() {
+    let device = Device {
+        model: Some(CapsulaMiniAmlogic),
+        live_platform: Some("Capsula-mini-6"),
+        live: Some((BootSlot::A, "44.90")),
+        ..Device::default()
+    };
     let trace = device.trace.clone();
     let session = Session::spawn(Box::new(device), None);
     connected(&session);
     session.command(Command::RestoreStock);
-    assert!(finished(&session).is_err());
-    assert!(trace.take().is_empty());
+    finished(&session).unwrap_err();
+    assert_eq!(trace.take(), [Call::ReadFirmware]);
+}
+
+#[test]
+fn capsula_never_offers_stock_restore_even_with_a_restricted_loader() {
+    for restricted_loader in [false, true] {
+        let device = Device {
+            restricted_loader,
+            ..Device::default()
+        };
+        let trace = device.trace.clone();
+        let session = Session::spawn(Box::new(device), None);
+        connected(&session);
+        session.command(Command::RestoreStock);
+        assert!(finished(&session).is_err());
+        assert!(trace.take().is_empty());
+    }
 }
 
 fn recovery_device(dir: &std::path::Path) -> Device {
     let mut entry = catalog::publish_system(dir, "41.4");
-    entry.manifest.model = jb_core::model::Model::CapsulaMiniAmlogic;
+    entry.manifest.model = CapsulaMiniAmlogic;
     jb_core::backup_catalog::publish(dir, entry.manifest).unwrap();
     Device {
+        model: Some(CapsulaMiniAmlogic),
         recovery: true,
         capture: Some((dir.to_owned(), "41.4")),
         ..Device::default()
@@ -929,10 +1102,10 @@ fn same_size_corruption_after_preview_invalidates_flash_and_recovery() {
         let device = if recovery {
             recovery_device(dir.path())
         } else {
-            catalog::publish_system(dir.path(), REQUIRED_VERSION);
+            catalog::publish_system(dir.path(), Capsula.firmware_version());
             Device {
-                live: Some((BootSlot::A, REQUIRED_VERSION)),
-                capture: Some((dir.path().to_owned(), REQUIRED_VERSION)),
+                live: Some((BootSlot::A, Capsula.firmware_version())),
+                capture: Some((dir.path().to_owned(), Capsula.firmware_version())),
                 ..Device::default()
             }
         };
@@ -1016,7 +1189,7 @@ fn failure_before_and_after_first_write_have_different_consequences() {
         let dir = tempdir().unwrap();
         let device = Device {
             live: Some((BootSlot::B, "41.4")),
-            capture: Some((dir.path().to_owned(), REQUIRED_VERSION)),
+            capture: Some((dir.path().to_owned(), Capsula.firmware_version())),
             fail_read,
             fail_write: !fail_read,
             ..Default::default()
@@ -1078,8 +1251,8 @@ fn failure_before_and_after_first_write_have_different_consequences() {
 fn formatting_needs_no_preview_and_unavailable_diagnostics_do_not_confirm_boot() {
     let dir = tempdir().unwrap();
     let device = Device {
-        live: Some((BootSlot::B, REQUIRED_VERSION)),
-        capture: Some((dir.path().to_owned(), REQUIRED_VERSION)),
+        live: Some((BootSlot::B, Capsula.firmware_version())),
+        capture: Some((dir.path().to_owned(), Capsula.firmware_version())),
         adb: VecDeque::from([Err("timeout")]).into(),
         ..Default::default()
     };
@@ -1113,7 +1286,7 @@ fn formatting_needs_no_preview_and_unavailable_diagnostics_do_not_confirm_boot()
 fn retry_checks_only_the_installed_marker_and_sanitizes_the_result() {
     let ip = std::net::Ipv4Addr::new(192, 0, 2, 41);
     let device = Device {
-        live: Some((BootSlot::A, REQUIRED_VERSION)),
+        live: Some((BootSlot::A, Capsula.firmware_version())),
         adb: VecDeque::from([Err("timeout"), Err("private error"), Ok(None), Ok(Some(ip))]).into(),
         ..Default::default()
     };
@@ -1178,7 +1351,7 @@ fn retry_checks_only_the_installed_marker_and_sanitizes_the_result() {
 #[test]
 fn retry_requires_a_completed_flash_with_adb_in_this_session() {
     let device = Device {
-        live: Some((BootSlot::A, REQUIRED_VERSION)),
+        live: Some((BootSlot::A, Capsula.firmware_version())),
         ..Default::default()
     };
     let trace = device.trace.clone();

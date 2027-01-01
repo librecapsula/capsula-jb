@@ -5,7 +5,6 @@ use super::{
 use crate::app::{AdvancedSettings, App, Confirm, Focus, Message, backup_date};
 use iced::widget::{Column, column, container, row, scrollable, text, text_input};
 use iced::{Center, Fill, Font, Theme, border};
-use jb_core::firmware::REQUIRED_VERSION;
 use jb_core::format::humansize;
 use jb_core::model::Model;
 use jb_core::progress::AdbStatus;
@@ -50,7 +49,7 @@ fn wifi_access(app: &App, ip: Ipv4Addr, copied: Option<Focus>) -> View<'static> 
 }
 
 fn write_body<'a>(app: &App, plan: &'a WritePlan) -> Column<'a, Message> {
-    let mut caption = app.selected_model.label().to_owned();
+    let mut caption = plan.model.label().to_owned();
     if plan.kind == WriteKind::Jailbreak
         && plan.update.is_none()
         && let Some(info) = app.session.as_ref().and_then(|s| s.device_firmware())
@@ -59,22 +58,21 @@ fn write_body<'a>(app: &App, plan: &'a WritePlan) -> Column<'a, Message> {
     }
     if let Some(identity) = &app.identity {
         caption.push_str(&format!("\nS/N {}", identity.serial));
+        if identity.restricted_loader && plan.kind == WriteKind::Jailbreak {
+            caption.push_str("  ·  Сверьте модель и серийный номер.");
+        }
     }
     let mut body = column![text(caption).size(15).style(MUTED.text()), divider()].spacing(12);
-    if plan.kind == WriteKind::Jailbreak {
-        if let Some(update) = &plan.update {
-            body = body.push(match update.source_version() {
-                Some(version) => firmware_update(version),
-                None => text(format!(
-                    "Установлю прошивку {REQUIRED_VERSION} для {} в оба слота. Текущая версия неизвестна.",
-                    update.platform()
-                ))
-                .font(BOLD),
-            });
-            if update.repairs_misc() {
-                body = body.push(text(MISC_REPAIR_NOTICE).style(WARNING.text()));
-            }
+    if let Some(update) = &plan.update {
+        body = body.push(match update.source_version() {
+            Some(version) => firmware_update(version, update.target_version()),
+            None => super::limited_update(update.platform(), update.target_version()),
+        });
+        if plan.kind == WriteKind::Jailbreak && update.repairs_misc() {
+            body = body.push(text(MISC_REPAIR_NOTICE).style(WARNING.text()));
         }
+    }
+    if plan.kind == WriteKind::Jailbreak {
         let (effect, tone) = match (plan.data, app.settings.wifi.is_some()) {
             (DataAction::Format, _) => ("Все данные и сети Wi-Fi будут удалены", DANGER),
             (_, true) => ("Текущие данные сохранятся", INK),
@@ -115,34 +113,29 @@ fn write_body<'a>(app: &App, plan: &'a WritePlan) -> Column<'a, Message> {
             ]
             .spacing(4),
         );
-    } else {
-        if let Some(backup) = &plan.backup {
-            body = body
-                .push(text(format!("Копия от {}", backup_date(&backup.created_utc))).font(BOLD));
-            if let Some(version) = &backup.recovery_version {
-                body = body.push(text(format!(
-                    "Верну штатную разметку и прошивку {version} из копии."
-                )));
-            }
-            body = body.push(text("Копия заменит систему, данные и сети Wi-Fi. Все изменения после этой даты будут потеряны.").style(DANGER.text()));
-        } else {
-            body = body
-                .push(
-                    text(format!(
-                        "Скачаю и установлю штатную прошивку {REQUIRED_VERSION}."
-                    ))
-                    .font(BOLD),
-                )
-                .push(
-                    text("Все данные и сети Wi-Fi будут удалены. Новую копию не создам.")
-                        .style(DANGER.text()),
-                )
-                .push(
-                    text("Копии на компьютере сохранятся.")
-                        .size(14)
-                        .style(MUTED.text()),
-                );
+    } else if plan.data == DataAction::Preserve {
+        body = body.push(text(&plan.mode).style(WARNING.text()));
+    } else if let Some(backup) = &plan.backup {
+        body = body.push(text(format!("Копия от {}", backup_date(&backup.created_utc))).font(BOLD));
+        if let Some(version) = &backup.recovery_version {
+            body = body.push(text(format!(
+                "Верну штатную разметку и прошивку {version} из копии."
+            )));
         }
+        body = body.push(text("Копия заменит систему, данные и сети Wi-Fi. Все изменения после этой даты будут потеряны.").style(DANGER.text()));
+    } else {
+        let version = plan.model.firmware_version();
+        body = body
+            .push(text(format!("Скачаю и установлю штатную прошивку {version}.")).font(BOLD))
+            .push(
+                text("Все данные и сети Wi-Fi будут удалены. Новую копию не создам.")
+                    .style(DANGER.text()),
+            )
+            .push(
+                text("Копии на компьютере сохранятся.")
+                    .size(14)
+                    .style(MUTED.text()),
+            );
     }
     let label = if app.more {
         "Скрыть подробности"
@@ -151,7 +144,7 @@ fn write_body<'a>(app: &App, plan: &'a WritePlan) -> Column<'a, Message> {
     };
     body = body.push(link(app, Focus::More, label, BLUE));
     if app.more {
-        if plan.kind != WriteKind::Jailbreak {
+        if plan.kind != WriteKind::Jailbreak && plan.data != DataAction::Preserve {
             body = body.push(text(&plan.mode).size(14).style(MUTED.text()));
         }
         if let Some(update) = &plan.update {
@@ -170,7 +163,12 @@ pub(super) fn view<'a>(app: &App, prompt: &'a Confirm) -> View<'a> {
     let (title, body, accept, accent) = match prompt {
         Confirm::Firmware(reason) => (
             match reason {
-                jb_core::firmware::FirmwareError::Incompatible(_) => "Для смены версии нужна копия",
+                jb_core::firmware::FirmwareError::Incompatible { .. } => {
+                    "Для смены версии нужна копия"
+                }
+                jb_core::firmware::FirmwareError::UnsupportedPlatform(_) => {
+                    "Проверьте модель колонки"
+                }
                 jb_core::firmware::FirmwareError::Unknown => "Версия прошивки неизвестна",
             },
             column![
@@ -249,7 +247,7 @@ pub(super) fn view<'a>(app: &App, prompt: &'a Confirm) -> View<'a> {
             let (title, accept, accent) = match plan.kind {
                 WriteKind::Jailbreak => {
                     let accept = match (&plan.update, plan.data == DataAction::Format) {
-                        (Some(update), true) if update.is_firstgen() => "Стереть и установить",
+                        (Some(update), true) if update.is_limited() => "Стереть и установить",
                         (Some(_), true) => "Стереть и сменить версию",
                         (Some(_), false) => "Сменить версию и записать",
                         (None, true) => "Стереть данные и записать",
@@ -262,6 +260,11 @@ pub(super) fn view<'a>(app: &App, prompt: &'a Confirm) -> View<'a> {
                     };
                     ("Что изменится на колонке", accept, tone)
                 }
+                WriteKind::RestoreStock if plan.data == DataAction::Preserve => (
+                    "Установить штатную прошивку?",
+                    "Установить без бэкапа",
+                    DANGER,
+                ),
                 WriteKind::RestoreStock => (
                     "Вернуть штатную прошивку?",
                     "Стереть и восстановить",
@@ -303,6 +306,8 @@ pub(super) fn view<'a>(app: &App, prompt: &'a Confirm) -> View<'a> {
                 text(why).style(DANGER.text()),
                 text(match app.selected_model {
                     Model::Capsula => "Переподключите колонку и нажмите «Продолжить».",
+                    Model::PrestigioSmartvoice =>
+                        "Нажмите «Продолжить». Зажмите «Плей/пауза» и переподключите micro-USB.",
                     Model::CapsulaMiniAmlogic =>
                         "Нажмите «Продолжить», затем переподключите Мини по USB.",
                 }),

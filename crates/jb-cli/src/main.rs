@@ -15,7 +15,7 @@ use jb_core::format::humansize;
 use jb_core::model::Model;
 use jb_core::overlay::WifiNetwork;
 use jb_core::progress::UserCancelled;
-use jb_core::scenario::{BackupState, Params, WriteKind, WritePlan};
+use jb_core::scenario::{BackupState, DataAction, Params, WriteKind, WritePlan};
 use jb_core::session::{Command as SessionCommand, Decision, Event, Session};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
@@ -32,8 +32,8 @@ fn model_parser() -> impl TypedValueParser<Value = Model> {
 #[command(
     name = "capsula-jb",
     version,
-    about = "Джейлбрейк VK Capsula с сохранением текущих данных колонки",
-    after_help = "Обычная прошивка с бэкапом для отката\n  capsula-jb --cli --model capsula\n  capsula-jb --cli --model capsula-mini-amlogic\n\nОткат из бэкапа этой колонки\n  capsula-jb --cli --model capsula restore\n  capsula-jb --cli --model capsula-mini-amlogic restore\n\nЕсли снятие бэкапа прервалось, повторите команду. Новый бэкап будет снят с начала."
+    about = "Прошивка VK Capsula и Prestigio SmartVoice",
+    after_help = "Обычная прошивка с бэкапом для отката\n  capsula-jb --cli --model capsula\n  capsula-jb --cli --model capsula-mini-amlogic\n\nPrestigio SmartVoice · джейлбрейк с удалением всех данных без бэкапа\n  capsula-jb --cli --model prestigio-smartvoice --no-backup --format-userdata\nТолько штатная прошивка без изменения данных\n  capsula-jb --cli --model prestigio-smartvoice restore-stock\n\nОткат из бэкапа этой колонки\n  capsula-jb --cli --model capsula restore\n  capsula-jb --cli --model capsula-mini-amlogic restore\n\nЕсли снятие бэкапа прервалось, повторите команду. Новый бэкап будет снят с начала."
 )]
 struct Cli {
     /// Запустить без окна и паузы при выходе
@@ -91,7 +91,7 @@ enum Command {
     Backup,
     /// Восстановить колонку из её бэкапа. На Мини с неизвестной системой вернуть разметку и оба слота
     Restore,
-    /// Вернуть штатную прошивку из OTA на Мини с неопознанной системой. Данные будут удалены
+    /// Установить штатную прошивку на Prestigio или восстановить Мини с удалением данных
     RestoreStock,
     /// Показать бэкапы и незавершённые попытки на компьютере
     Backups {
@@ -228,6 +228,12 @@ impl Cli {
                 }
             }
         }
+        if matches!(self.command, Some(Command::RestoreStock))
+            && let Some(model) = self.model
+            && model.stock_restore().is_none()
+        {
+            bail!("Для {} команда restore-stock недоступна.", model.label());
+        }
         if let Some(Command::BackupDelete { model, .. }) = &self.command
             && self.model.is_some_and(|selected| selected != *model)
         {
@@ -264,17 +270,19 @@ fn run(cli: Cli, wait: Option<Duration>, export: &mut Option<ReportFile>) -> any
             },
         }),
         Some(Command::Backup) => SessionCommand::Backup,
-        Some(Command::RestoreStock) => {
-            if cli.model != Some(Model::CapsulaMiniAmlogic) {
-                bail!("restore-stock требует --model capsula-mini-amlogic");
-            }
-            SessionCommand::RestoreStock
-        }
+        Some(Command::RestoreStock) => SessionCommand::RestoreStock,
         Some(Command::Restore) => SessionCommand::Restore,
     };
     let Some(model) = cli.model else {
         bail!("укажите модель: --model {}", Model::names());
     };
+    let restricted_error = restricted_loader_error(&command);
+    // When the loader is known in advance, fail before creating a report or installing drivers.
+    if model.requires_stock_loader()
+        && let Some(reason) = restricted_error
+    {
+        bail!("{reason}");
+    }
     // Reserve a new file before USB work. An export error after a completed
     // write must not suggest repeating the operation.
     *export = cli
@@ -283,7 +291,6 @@ fn run(cli: Cli, wait: Option<Duration>, export: &mut Option<ReportFile>) -> any
         .map(|path| ReportFile::create(path, model, &command))
         .transpose()?;
     let session = Session::spawn(backend::for_model(model), wait);
-    let restricted_error = restricted_loader_error(&command);
     session.command(command);
     handle_events(session.events(), cli.yes, restricted_error, export.as_mut())
 }
@@ -407,10 +414,10 @@ fn handle_events(
 /// A question and the plan it covers must remain visible even with RUST_LOG=error.
 fn confirm_write(plan: &WritePlan, yes: bool) -> anyhow::Result<()> {
     if let Some(update) = &plan.update {
-        log::warn!(target: logging::PROMPT,
-            "{} Затем без перезагрузки будет записан образ данных.",
-            update.description()
-        );
+        log::warn!(target: logging::PROMPT, "{}", update.description());
+        if plan.kind == WriteKind::Jailbreak {
+            log::warn!(target: logging::PROMPT, "Затем без перезагрузки будет записан образ данных.");
+        }
     }
     log::info!(target: logging::PROMPT,
         "{} · {}\n{}",
@@ -422,6 +429,9 @@ fn confirm_write(plan: &WritePlan, yes: bool) -> anyhow::Result<()> {
         return Ok(());
     }
     let question = match plan.kind {
+        WriteKind::RestoreStock if plan.data == DataAction::Preserve => {
+            "Установить штатную прошивку в оба слота без бэкапа, сохранив данные?"
+        }
         WriteKind::RestoreStock => "Стереть данные без бэкапа и восстановить оба слота из OTA?",
         WriteKind::RecoverBackup => "Заменить оба слота и данные содержимым бэкапа?",
         WriteKind::RestoreBackup => "Восстановить из бэкапа?",
@@ -429,7 +439,7 @@ fn confirm_write(plan: &WritePlan, yes: bool) -> anyhow::Result<()> {
             if plan
                 .update
                 .as_ref()
-                .is_some_and(|update| update.is_firstgen()) =>
+                .is_some_and(|update| update.is_limited()) =>
         {
             "Установить штатную прошивку в оба слота и стереть данные без бэкапа?"
         }
@@ -447,6 +457,7 @@ fn confirm_write(plan: &WritePlan, yes: bool) -> anyhow::Result<()> {
 /// Do not suggest erasing data to a user who only asked for a backup or restore.
 fn restricted_loader_error(command: &SessionCommand) -> Option<&'static str> {
     match command {
+        SessionCommand::RestoreStock => None,
         SessionCommand::Jailbreak(params) if params.allows_restricted_flash() => None,
         SessionCommand::Jailbreak(_) => Some(
             "Ограниченный загрузчик Rockchip. Прошивка возможна только с \
@@ -690,6 +701,19 @@ mod tests {
     }
 
     #[test]
+    fn stock_restore_uses_the_selected_model_before_usb_discovery() {
+        for (name, available) in [
+            ("capsula", false),
+            ("capsula-mini-amlogic", true),
+            ("prestigio-smartvoice", true),
+        ] {
+            let cli =
+                Cli::try_parse_from(["capsula-jb", "restore-stock", "--model", name]).unwrap();
+            assert_eq!(cli.validate().is_ok(), available, "{name}");
+        }
+    }
+
+    #[test]
     fn yes_cannot_authorize_a_restricted_flash_or_a_partial_backup() {
         let flash = |no_backup, format_userdata| {
             SessionCommand::Jailbreak(Params {
@@ -701,6 +725,7 @@ mod tests {
         for (command, allowed) in [
             (SessionCommand::Backup, false),
             (SessionCommand::Restore, false),
+            (SessionCommand::RestoreStock, true),
             (flash(false, false), false),
             (flash(true, false), false),
             (flash(false, true), false),

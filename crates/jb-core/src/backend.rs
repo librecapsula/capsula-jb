@@ -55,12 +55,18 @@ pub trait Backend: Platform + Send {
     /// Offline view shared by the connected speaker and the CLI catalog.
     /// `parent` is the backup root for this model.
     fn backup_state_at(&self, parent: &std::path::Path, serial: &str) -> BackupState {
-        self.backup_format().state(parent, serial)
+        match self.backup_format() {
+            Ok(format) => format.state(parent, serial),
+            Err(error) => BackupState::Invalid {
+                dir: parent.join(crate::backup_store::dir_name(serial)),
+                reason: error.to_string(),
+            },
+        }
     }
 
     /// Check an existing catalog entry without starting or resuming a dump.
     fn verify_backup(&self, entry: &crate::backup_catalog::BackupEntry) -> Result<()> {
-        (self.backup_format().verify)(entry)
+        (self.backup_format()?.verify)(entry)
     }
 
     /// Prepare the selected platform once, before the first bus poll.

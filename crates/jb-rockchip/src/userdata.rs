@@ -50,12 +50,78 @@ pub enum UserDataError {
     Verify { path: String },
     #[error("размер образа userdata не совпал с размером раздела")]
     Size,
+    #[error("некорректная разметка нового образа ext2")]
+    Ext2Layout,
     #[error(transparent)]
     Wifi(#[from] WifiConfigError),
     #[error(transparent)]
     Fs(#[from] ext4_lwext4::Error),
     #[error(transparent)]
     Io(#[from] std::io::Error),
+}
+
+/// lwext4 mkfs counts a partial final group as full, even though its
+/// block bitmap correctly marks the tail as unavailable. Fix both primary
+/// counters before mounting. Never run this on a capture or on ext4.
+fn check_fresh_ext2(path: &Path) -> Result<(), UserDataError> {
+    use std::io::{Read, Seek, SeekFrom::Start, Write};
+
+    const BLOCK: u64 = 4096;
+    const SUPER: u64 = 1024;
+    const DESC: u64 = 32;
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)?;
+    let mut sb = [0; 256];
+    file.seek(Start(SUPER))?;
+    file.read_exact(&mut sb)?;
+    let field = |i| u32::from_le_bytes(sb[i..i + 4].try_into().unwrap());
+    let blocks = field(4);
+    let per_group = field(32);
+    // Only the plain ext2 layout emitted by MkfsOptions::ext2().
+    if sb[56..58] != [0x53, 0xef]
+        || field(24) != 2
+        || field(20) != 0
+        || per_group != 32768
+        || sb[254..256] != [32, 0]
+        || blocks == 0
+        || u64::from(blocks) * BLOCK > file.metadata()?.len()
+    {
+        return Err(UserDataError::Ext2Layout);
+    }
+    let tail = blocks % per_group;
+    if tail == 0 {
+        return Ok(());
+    }
+    let offset = BLOCK + u64::from(blocks / per_group) * DESC;
+    let mut group = [0; DESC as usize];
+    file.seek(Start(offset))?;
+    file.read_exact(&mut group)?;
+    let bitmap_block = u32::from_le_bytes(group[..4].try_into().unwrap());
+    if !(blocks - tail..blocks).contains(&bitmap_block) {
+        return Err(UserDataError::Ext2Layout);
+    }
+    let mut bitmap = [0; BLOCK as usize];
+    file.seek(Start(u64::from(bitmap_block) * BLOCK))?;
+    file.read_exact(&mut bitmap)?;
+    let free: u32 = bitmap.iter().map(|b| b.count_zeros()).sum();
+    if free > tail {
+        return Err(UserDataError::Ext2Layout);
+    }
+    let reported = u32::from(u16::from_le_bytes(group[12..14].try_into().unwrap()));
+    if reported == free {
+        return Ok(());
+    }
+    let excess = per_group - tail;
+    if reported != free + excess || field(12) < excess {
+        return Err(UserDataError::Ext2Layout);
+    }
+    file.seek(Start(offset + 12))?;
+    file.write_all(&(free as u16).to_le_bytes())?;
+    file.seek(Start(SUPER + 12))?;
+    file.write_all(&(field(12) - excess).to_le_bytes())?;
+    Ok(())
 }
 
 /// Patch a private copy of the live image, or create a clean filesystem
@@ -91,7 +157,10 @@ pub fn build_image(
             part_size
         )));
         let device = FileBlockDevice::create(out, part_size)?;
-        ext4_lwext4::mkfs(device, &MkfsOptions::ext2())?;
+        // Prestigio's S21mountall.sh treats an unlabelled volume as needing
+        // a resize and may format it on failure. We already use the full GPT size.
+        ext4_lwext4::mkfs(device, &MkfsOptions::ext2().with_label("userdata"))?;
+        check_fresh_ext2(out)?;
     }
     let device = FileBlockDevice::open(out)?;
     let fs = Ext4Fs::mount(device, false).map_err(|e| UserDataError::NotExt(e.to_string()))?;
@@ -243,10 +312,65 @@ fn verify<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jb_core::model::Model;
+    use jb_core::overlay::WifiNetwork;
+    use jb_core::scenario::Params;
     use std::sync::Mutex;
 
     // Parallel mounts conflict inside lwext4.
     static LWEXT4_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn prestigio_uses_a_labelled_ext2_and_only_the_requested_init_overrides() {
+        let _guard = LWEXT4_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("userdata.img");
+        let size = 4 * 1024 * 1024 + 7 * 512;
+        for (adbd, disable_voice_agent, wifi) in [
+            (true, false, false),
+            (true, true, true),
+            (false, true, true),
+            (false, false, false),
+        ] {
+            let params = Params {
+                adbd,
+                disable_voice_agent,
+                wifi: wifi.then(|| WifiNetwork::new("IEEE", "password").unwrap()),
+                no_backup: true,
+                format_userdata: true,
+            };
+            let overlay = Overlay::new(Model::PrestigioSmartvoice, "test".into(), &params);
+            let image = build_image(None, &out, size, &overlay, &|_| {}).unwrap();
+            assert_eq!(image.len() as u64, size);
+            let fs = Ext4Fs::mount(MemoryBlockDevice::from_vec(image, 512), true).unwrap();
+            let stats = fs.stat().unwrap();
+            assert_eq!(stats.volume_name, "userdata");
+            assert!(stats.free_blocks < stats.total_blocks);
+            assert!(fs.is_dir("/overlay/work"));
+            assert!(fs.is_file("/overlay/upper/etc/jailbreak"));
+            assert!(!fs.exists("/overlay/upper/etc/init.d/.usb_config"));
+            for (file, expected) in [
+                ("usr/bin/adbd", adbd),
+                ("etc/init.d/S25fwlabel.sh", adbd),
+                ("etc/init.d/S97voice-agent.sh", disable_voice_agent),
+                ("etc/init.d/S98selfcheck.sh", disable_voice_agent),
+            ] {
+                let path = format!("/overlay/upper/{file}");
+                assert_eq!(fs.is_file(&path), expected, "{file}");
+                if expected {
+                    assert_eq!(fs.metadata(&path).unwrap().mode & 0o777, 0o755);
+                }
+            }
+            assert_eq!(fs.is_file(WIFI_CONFIG), wifi);
+            if wifi {
+                assert_eq!(fs.metadata(WIFI_CONFIG).unwrap().mode & 0o777, 0o600);
+                let config = String::from_utf8(saved_wifi(&fs).unwrap()).unwrap();
+                assert!(config.contains("ssid=49454545\n"));
+                assert!(!config.contains("password"));
+            }
+            fs.umount().unwrap();
+        }
+    }
 
     #[test]
     fn reads_only_the_live_ext2_marker_even_without_adbd() {
@@ -287,15 +411,15 @@ mod tests {
         let base = dir.path().join("base.img");
         let out = dir.path().join("userdata.img");
         let size = 4 * 1024 * 1024;
-        let mut files = Overlay::new("original".into(), &Default::default());
-        files.wifi = Some(jb_core::overlay::WifiNetwork::new("old", "password").unwrap());
+        let mut files = Overlay::new(Model::Capsula, "original".into(), &Default::default());
+        files.wifi = Some(WifiNetwork::new("old", "password").unwrap());
         build_image(None, &base, size, &files, &|_| {}).unwrap();
         assert_eq!(base.metadata().unwrap().len(), size);
         let before = jb_core::backup_store::file_sha256(&base).unwrap();
 
         // Replacing an existing file must also truncate the old contents.
-        let mut updated = Overlay::new("new".into(), &Default::default());
-        updated.wifi = Some(jb_core::overlay::WifiNetwork::new("new", "password").unwrap());
+        let mut updated = Overlay::new(Model::Capsula, "new".into(), &Default::default());
+        updated.wifi = Some(WifiNetwork::new("new", "password").unwrap());
         build_image(Some(&base), &out, size, &updated, &|_| {}).unwrap();
         assert_eq!(jb_core::backup_store::file_sha256(&base).unwrap(), before);
         let dev = FileBlockDevice::open_read_only(&out).unwrap();
@@ -320,8 +444,6 @@ mod tests {
 
     #[test]
     fn reinstall_removes_adbd_and_self_check_override_but_keeps_a_modified_voice_script() {
-        use jb_core::scenario::Params;
-
         let _guard = LWEXT4_LOCK.lock().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path().join("base.img");
@@ -333,6 +455,7 @@ mod tests {
         };
         let marker = "capsula-jb userspace 2026-01-03T00:00:00Z version=1.2.3\n";
         let mut original = Overlay::new(
+            Model::Capsula,
             marker.into(),
             &Params {
                 disable_voice_agent: true,
@@ -348,7 +471,7 @@ mod tests {
             .unwrap()
             .data = custom.to_vec();
         build_image(None, &base, size, &original, &|_| {}).unwrap();
-        let updated = Overlay::new(marker.into(), &next);
+        let updated = Overlay::new(Model::Capsula, marker.into(), &next);
         build_image(Some(&base), &out, size, &updated, &|_| {}).unwrap();
         let fs = Ext4Fs::mount(FileBlockDevice::open_read_only(&out).unwrap(), true).unwrap();
         assert!(!fs.exists("/overlay/upper/usr/bin/adbd"));

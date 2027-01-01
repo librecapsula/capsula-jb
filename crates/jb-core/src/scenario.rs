@@ -12,8 +12,10 @@
 
 use crate::backup::{Format, InvalidBackup};
 use crate::backup_catalog::BackupEntry;
-use crate::firmware::{FirmwareInfo, REQUIRED_VERSION, RecoveryAvailable};
-use crate::ota::{FirstgenBoot, Update};
+use crate::config::Config;
+use crate::firmware::{FirmwareInfo, RecoveryAvailable};
+use crate::model::Model;
+use crate::ota::{BootPriorities, Update};
 use crate::overlay::{JailbreakStatus, Overlay, WifiNetwork, overlay_marker};
 use crate::progress::{AdbStatus, Progress, ProgressFn};
 use anyhow::{Context, Result, bail};
@@ -25,7 +27,7 @@ use std::time::Duration;
 pub const ADB_STABLE: Duration = Duration::from_secs(10);
 
 /// Shared by the CLI confirmation and the visible GUI warning.
-pub const MISC_REPAIR_NOTICE: &str = "Оба приоритета в misc равны нулю. После записи данных назначу слоту A приоритет 15, слоту B — 14. У каждого будет 7 попыток загрузки.";
+pub const MISC_REPAIR_NOTICE: &str = "Оба приоритета в misc равны нулю. После записи назначу слоту A приоритет 15, слоту B — 14. У каждого будет 7 попыток загрузки.";
 
 /// Run modifiers, straight from the CLI flags / the GUI settings.
 #[derive(Debug, Clone)]
@@ -121,6 +123,7 @@ impl WriteKind {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DataAction {
+    Preserve,
     ApplyToCurrent,
     Format,
     Restore,
@@ -169,11 +172,11 @@ impl PlanBackup {
 /// The write about to happen, as the confirmation prompt sees it.
 #[derive(Clone, Debug)]
 pub struct WritePlan {
+    pub model: Model,
     /// The partition name as the platform calls it (userdata on
     /// rockchip, data on amlogic).
     pub partition: &'static str,
-    /// Image size in bytes — exactly the partition size: the image must
-    /// cover the partition and fit it.
+    /// Image size in bytes, or the package size for a stock-only update.
     pub size: u64,
     pub data: DataAction,
     pub backup: Option<PlanBackup>,
@@ -189,6 +192,7 @@ impl WritePlan {
     /// backup metadata or values read from the device here.
     pub fn summary(&self) -> String {
         let data = match self.data {
+            DataAction::Preserve => "без изменений",
             DataAction::ApplyToCurrent => "текущие",
             DataAction::Format => "очистить",
             DataAction::Restore => "из бэкапа",
@@ -204,7 +208,7 @@ impl WritePlan {
             self.size
         );
         if let Some(update) = &self.update {
-            line.push_str(&format!(" · OTA {REQUIRED_VERSION} · "));
+            line.push_str(&format!(" · OTA {} · ", update.target_version()));
             if let Some(slot) = update.active_slot() {
                 line.push_str(&format!("слот {slot}"));
             } else {
@@ -214,7 +218,8 @@ impl WritePlan {
                 }
             }
         } else if self.kind == WriteKind::RestoreStock {
-            line.push_str(&format!(" · {REQUIRED_VERSION} · оба слота"));
+            let version = self.model.firmware_version();
+            line.push_str(&format!(" · {version} · оба слота"));
         }
         line
     }
@@ -233,6 +238,9 @@ pub type CheckFirmware<'a> =
 /// only fixes the order. The device is already connected
 /// ([`crate::backend::Backend::connect`]) when the hooks run.
 pub trait Platform {
+    /// Select the overlay for the actual speaker, independently of any OTA.
+    fn model(&self) -> Model;
+
     /// Read the active system from the speaker. Only a restricted loader
     /// that cannot access system may return None. Read errors must propagate.
     fn read_firmware(&mut self, progress: ProgressFn) -> Result<Option<FirmwareInfo>>;
@@ -241,14 +249,15 @@ pub trait Platform {
     /// filesystem gives Unknown, while USB and reconnect errors propagate.
     fn read_jailbreak(&mut self, progress: ProgressFn) -> Result<JailbreakStatus>;
 
-    fn backup_format(&self) -> &'static Format;
+    /// Only models that support backups have a catalog format.
+    fn backup_format(&self) -> Result<&'static Format>;
     fn backup_serial(&self) -> Result<String>;
 
     /// Capture into an empty working directory, verify and seal the manifest.
     fn capture_backup(&mut self, dir: &Path, progress: ProgressFn) -> Result<BackupEntry>;
 
     fn ensure_backup(&mut self, progress: ProgressFn) -> Result<BackupEntry> {
-        let format = self.backup_format();
+        let format = self.backup_format()?;
         let serial = self.backup_serial()?;
         format.ensure(&format.parent(), &serial, |dir| {
             self.capture_backup(dir, progress)
@@ -256,7 +265,9 @@ pub trait Platform {
     }
 
     fn backup_state(&self) -> BackupState {
-        let format = self.backup_format();
+        let Ok(format) = self.backup_format() else {
+            return BackupState::None;
+        };
         self.backup_serial().map_or(BackupState::None, |serial| {
             format.state(&format.parent(), &serial)
         })
@@ -276,22 +287,17 @@ pub trait Platform {
     }
 
     /// Validate A/B without selecting a slot or inspecting boot or system.
-    fn firstgen_boot(&mut self, _progress: ProgressFn) -> Result<FirstgenBoot> {
+    fn boot_priorities(&mut self, _progress: ProgressFn) -> Result<BootPriorities> {
         bail!("проверка misc недоступна для этой модели")
     }
 
-    /// Only after both firmware slots and userdata were successfully written.
-    fn repair_firstgen_boot(&mut self, _progress: ProgressFn) -> Result<()> {
+    /// Only after both firmware slots and any planned data write succeeded.
+    fn repair_boot_priorities(&mut self, _progress: ProgressFn) -> Result<()> {
         bail!("восстановление приоритетов недоступно для этой модели")
     }
 
     /// The entire current partition, independent of previews and backup files.
     fn read_data(&mut self, progress: ProgressFn) -> Result<Vec<u8>>;
-
-    /// Only these devices need to probe their installed system to route restore.
-    fn supports_layout_recovery(&self) -> bool {
-        false
-    }
 
     /// Build the data partition image with the overlay files: EXACTLY
     /// `size` bytes. Return the verified bytes, never reopen a file after OTA.
@@ -395,31 +401,44 @@ pub(crate) fn flash(
     confirm: Confirm,
     progress: ProgressFn,
 ) -> Result<(Option<Update>, WriteOutcome, Option<AdbCheck>)> {
-    anyhow::ensure!(
-        !platform.restricted_loader() || params.allows_restricted_flash(),
-        "Загрузчик не позволяет снять бэкап или прочитать текущие данные. \
-         Для прошивки с удалением всех данных укажите --no-backup --format-userdata."
-    );
-    let backup = if params.no_backup {
-        None
-    } else {
-        let entry = platform.ensure_backup(progress)?;
-        entry
-            .require_rollback_image(platform.data_partition())
-            .context("проверка возможности отката")?;
-        Some(entry)
-    };
-    let update = check_firmware(platform, backup.as_ref())?;
-    if let Some(update) = &update {
+    let model = platform.model();
+    let restricted = platform.restricted_loader();
+    let (backup, update) = if restricted {
         anyhow::ensure!(
-            if update.is_firstgen() {
-                platform.restricted_loader() && backup.is_none()
-            } else {
-                backup.is_some()
-            },
-            "режим обновления не соответствует доступу к колонке"
+            params.allows_restricted_flash(),
+            "Загрузчик не позволяет снять бэкап или прочитать текущие данные. \
+             Для прошивки с удалением всех данных укажите --no-backup --format-userdata."
         );
-    }
+        let update = Update::limited(model, platform.boot_priorities(progress)?)?;
+        (None, Some(update))
+    } else {
+        anyhow::ensure!(
+            !model.requires_stock_loader(),
+            "Для {} нужен штатный загрузчик.",
+            model.label()
+        );
+        let backup = if params.no_backup {
+            None
+        } else {
+            let entry = platform.ensure_backup(progress)?;
+            entry
+                .require_rollback_image(platform.data_partition())
+                .context("проверка возможности отката")?;
+            Some(entry)
+        };
+        let update = check_firmware(platform, backup.as_ref())?;
+        if let Some(update) = &update {
+            anyhow::ensure!(
+                update.model() == model,
+                "Пакет не соответствует выбранной модели."
+            );
+            anyhow::ensure!(
+                !update.is_limited() && backup.is_some(),
+                "для обновления активного слота нужен полный бэкап"
+            );
+        }
+        (backup, update)
+    };
     let size = platform.data_size(backup.as_ref(), progress)?;
     let fresh = params.format_userdata;
     let mut mode = String::from(if fresh {
@@ -430,7 +449,8 @@ pub(crate) fn flash(
     if params.no_backup {
         mode.push_str("\nБез проверки и создания бэкапа.");
     }
-    if platform.restricted_loader() {
+    if restricted {
+        mode.push_str("\nСверьте выбранную модель и серийный номер.");
         mode.push_str("\nЗагрузчик не позволяет полностью проверить запись чтением.");
     }
     let repair_misc = update.as_ref().is_some_and(Update::repairs_misc);
@@ -454,6 +474,7 @@ pub(crate) fn flash(
         });
     }
     let plan = WritePlan {
+        model,
         partition: platform.data_partition(),
         size,
         data: if fresh {
@@ -479,7 +500,7 @@ pub(crate) fn flash(
         }
     );
     let marker = overlay_marker();
-    let overlay = Overlay::new(marker.clone(), params);
+    let overlay = Overlay::new(model, marker.clone(), params);
     // Even an unmodified Wi-Fi profile contains credentials. Both images
     // are private to this operation and dropped on any return, including errors.
     let private_dir = crate::backup_store::private_tempdir(Path::new("work"), "flash-")?;
@@ -517,12 +538,7 @@ pub(crate) fn flash(
     }
     platform.write_data_image(&image, progress)?;
     drop(image);
-    if repair_misc {
-        platform
-            .repair_firstgen_boot(progress)
-            .context("восстановление приоритетов в misc")?;
-    }
-    platform.finish(progress)?;
+    finish_update(platform, repair_misc, progress)?;
     let check = params.adbd.then_some(AdbCheck {
         marker,
         wifi_requested: params.wifi.is_some(),
@@ -572,6 +588,7 @@ pub fn restore(
         .join(", ");
     log::info!("Бэкап от {date} · разделы {names}");
     let plan = WritePlan {
+        model: platform.model(),
         partition: "все разделы",
         size: total,
         data: DataAction::Restore,
@@ -594,6 +611,62 @@ pub fn restore(
     })
 }
 
+/// Finalise only after every partition covered by the plan was written.
+fn finish_update(
+    platform: &mut dyn Platform,
+    repair_misc: bool,
+    progress: ProgressFn,
+) -> Result<()> {
+    if repair_misc {
+        platform
+            .repair_boot_priorities(progress)
+            .context("восстановление приоритетов в misc")?;
+    }
+    platform.finish(progress)
+}
+
+/// Install only the manufacturer's signed images. Do not prepare or write userdata.
+pub(crate) fn install_stock(
+    platform: &mut dyn Platform,
+    confirm: Confirm,
+    progress: ProgressFn,
+) -> Result<WriteOutcome> {
+    let model = platform.model();
+    anyhow::ensure!(
+        model.requires_stock_loader() && platform.restricted_loader(),
+        "ожидался штатный загрузчик {}",
+        model.label()
+    );
+    let update = Update::limited(model, platform.boot_priorities(progress)?)?;
+    let mut mode = String::from(
+        "Сверьте модель и серийный номер. Установка пройдёт без бэкапа. Раздел userdata не изменится. Установленный ранее джейлбрейк сохранится. Загрузчик не позволяет полностью проверить запись чтением.",
+    );
+    if update.repairs_misc() {
+        mode.push('\n');
+        mode.push_str(MISC_REPAIR_NOTICE);
+    }
+    confirm(&WritePlan {
+        model,
+        kind: WriteKind::RestoreStock,
+        partition: "system, boot, vbmeta (B, A)",
+        size: update.download_size(),
+        data: DataAction::Preserve,
+        backup: None,
+        update: Some(update.clone()),
+        mode,
+    })?;
+    platform.update_firmware(&update, None, progress)?;
+    finish_update(platform, update.repairs_misc(), progress)?;
+    Ok(WriteOutcome {
+        kind: WriteKind::RestoreStock,
+        message: format!(
+            "Штатная прошивка {} записана в оба слота. Раздел userdata не изменялся.",
+            update.target_version()
+        ),
+        adb: None,
+    })
+}
+
 /// A separate destructive operation. Neither source can fall back to the other.
 #[derive(Clone, Copy)]
 pub enum RecoverySource<'a> {
@@ -611,11 +684,13 @@ pub fn recover_layout(
     confirm: Confirm,
     progress: ProgressFn,
 ) -> Result<WriteOutcome> {
+    let stock_version = platform.model().firmware_version();
+    let host = &Config::embedded().ota_host;
     let (kind, mode) = match source {
         RecoverySource::Ota => (
             WriteKind::RestoreStock,
             format!(
-                "{offer}\nСкачаю штатную прошивку {REQUIRED_VERSION} с vcfw.vkcdn.ru. \
+                "{offer}\nСкачаю штатную прошивку {stock_version} с {host}. \
                  Верну штатную разметку, оба слота и загрузку U-Boot.\n\
                  Все данные на колонке будут удалены. Копии на компьютере сохранятся."
             ),
@@ -631,6 +706,7 @@ pub fn recover_layout(
         ),
     };
     confirm(&WritePlan {
+        model: platform.model(),
         kind,
         partition: "boot_a, boot_b, system_a, system_b, data",
         size: offer.size,
@@ -651,7 +727,7 @@ pub fn recover_layout(
     platform.finish(progress)?;
     let message = match source {
         RecoverySource::Ota => {
-            format!("Оба слота восстановлены из OTA {REQUIRED_VERSION}. Данные очищены.")
+            format!("Оба слота восстановлены из OTA {stock_version}. Данные очищены.")
         }
         RecoverySource::Backup { entry, .. } => format!(
             "Разметка, оба слота и данные восстановлены из бэкапа от {}.",

@@ -26,6 +26,7 @@ fn main() -> anyhow::Result<()> {
         }
     };
     let files = Overlay::new(
+        jb_core::model::Model::CapsulaMiniAmlogic,
         format!("capsula-jb fsck {}\n", std::process::id()),
         &Default::default(),
     )

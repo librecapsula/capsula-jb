@@ -3,13 +3,14 @@
 //! version strings: other programs and stale blocks have their own versions.
 
 use crate::backup_catalog::BackupEntry;
+use crate::model::Model;
+use crate::ota::Package;
 use anyhow::{Context, Result, ensure};
 use std::fmt;
 
 pub const DEVINFO: &str = "/usr/bin/devinfo";
 pub const MAX_DEVINFO_SIZE: u64 = 1024 * 1024;
 pub const MAX_SYSTEM_SIZE: u64 = 64 * 1024 * 1024;
-pub const REQUIRED_VERSION: &str = "44.90";
 
 /// Boot selection from the same source as the system image.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,11 +55,11 @@ impl fmt::Display for BootSlot {
 /// for inspection and restore.
 #[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
 pub enum FirmwareError {
-    #[error("На колонке версия {0}. Для установки {REQUIRED_VERSION} нужен полный бэкап.")]
-    Incompatible(String),
-    #[error(
-        "Не удалось определить версию прошивки на колонке. Для продолжения нужна версия {REQUIRED_VERSION}."
-    )]
+    #[error("На колонке версия {found}. Для установки {target} нужен полный бэкап.")]
+    Incompatible { found: String, target: &'static str },
+    #[error("Для выбранной модели нет проверенного пакета {0}. Проверьте модель колонки.")]
+    UnsupportedPlatform(String),
+    #[error("Не удалось определить версию прошивки на колонке.")]
     Unknown,
 }
 
@@ -221,11 +222,15 @@ impl FirmwareInfo {
             .context(FirmwareError::Unknown)
     }
 
-    pub fn check_version(&self) -> Result<(), FirmwareError> {
-        if self.fw_version == REQUIRED_VERSION {
+    pub fn check_version(&self, model: Model) -> Result<(), FirmwareError> {
+        let target = Package::new(model, &self.platform)?.version;
+        if self.fw_version == target {
             Ok(())
         } else {
-            Err(FirmwareError::Incompatible(self.fw_version.clone()))
+            Err(FirmwareError::Incompatible {
+                found: self.fw_version.clone(),
+                target,
+            })
         }
     }
 

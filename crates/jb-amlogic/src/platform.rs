@@ -398,6 +398,10 @@ impl Backend for Amlogic {
 }
 
 impl Platform for Amlogic {
+    fn model(&self) -> Model {
+        Model::CapsulaMiniAmlogic
+    }
+
     fn read_firmware(&mut self, progress: ProgressFn) -> Result<Option<FirmwareInfo>> {
         self.rootfs = None;
         let live = self.preflight_live_layout(progress)?;
@@ -424,7 +428,7 @@ impl Platform for Amlogic {
             "неподдерживаемая платформа {}",
             info.platform
         );
-        if info.check_version().is_err() {
+        if info.check_version(Model::CapsulaMiniAmlogic).is_err() {
             // An unsupported volume layout prevents an update, but does
             // not invalidate the firmware version we just read.
             self.rootfs = crate::swupdate::Rootfs::read(&image)
@@ -450,8 +454,8 @@ impl Platform for Amlogic {
         })
     }
 
-    fn backup_format(&self) -> &'static Format {
-        &capture::FORMAT
+    fn backup_format(&self) -> Result<&'static Format> {
+        Ok(&capture::FORMAT)
     }
 
     fn backup_serial(&self) -> Result<String> {
@@ -576,10 +580,6 @@ impl Platform for Amlogic {
         }
         self.session = Some(s);
         Ok(())
-    }
-
-    fn supports_layout_recovery(&self) -> bool {
-        true
     }
 
     fn verify_recovery_backup(&self, entry: &BackupEntry, info: &FirmwareInfo) -> Result<()> {

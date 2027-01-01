@@ -18,20 +18,74 @@ use script::{LIMIT_ADDR, READ_LIMIT, Script};
 mod bus;
 use bus::{FakeBus, signature_steps, stock_probe_steps, synth_loader};
 
-const BATCH_0100: &str = "01009EB3613ABD80";
+const REVISION_ZERO: &str = "01009EB3613ABD80";
+
+#[test]
+fn restricted_speakers_require_consent_before_opening_the_stock_loader() {
+    let gift = "e5fe5a07c23ce39a";
+    for (model, serial) in [
+        (Model::Capsula, gift),
+        (Model::PrestigioSmartvoice, gift),
+        (Model::PrestigioSmartvoice, REVISION_ZERO),
+        (Model::PrestigioSmartvoice, "01139EB3613ABD80"),
+    ] {
+        let mut platform = Rockchip::new(model);
+        assert_eq!(
+            platform.backup_format().ok().map(|format| format.model),
+            (model == Model::Capsula).then_some(model)
+        );
+        let mut initial = FakeBus::new(vec![Some(DeviceMode::Loader)], serial);
+        let Err(ConnectError::Attention { notice }) =
+            platform.connect_once(&mut initial, &synth_loader(), None, &|_| {})
+        else {
+            panic!("no compatibility notice for {model:?}, {serial}")
+        };
+        assert!(initial.opened.is_empty());
+        assert!(notice[0].contains(model.label()));
+        assert!(!notice.iter().any(|line| line.contains("Recovery")));
+        let mut bus = FakeBus::new(vec![Some(DeviceMode::Loader)], serial)
+            .with_loader(vec![stock_probe_steps()]);
+        let id = platform
+            .connect_once(&mut bus, &synth_loader(), None, &|_| {})
+            .unwrap()
+            .identity;
+        assert_eq!(id.model, model);
+        assert_eq!(id.serial, serial);
+        assert_eq!(id.firstgen, model == Model::Capsula);
+        assert!(id.restricted_loader);
+        assert_eq!(bus.opened, [DeviceMode::Loader]);
+    }
+}
+
+#[test]
+fn switching_prestigio_speakers_requires_new_consent() {
+    let mut platform = Rockchip::new(Model::PrestigioSmartvoice);
+    let mut initial = FakeBus::new(vec![Some(DeviceMode::Loader)], REVISION_ZERO);
+    assert!(matches!(
+        platform.connect_once(&mut initial, &synth_loader(), None, &|_| {}),
+        Err(ConnectError::Attention { .. })
+    ));
+    let other = "01139EB3613ABD80";
+    let mut bus = FakeBus::new(vec![Some(DeviceMode::Loader); 2], other)
+        .with_loader(vec![stock_probe_steps()]);
+    bus.serials.push_back(other.into());
+    assert!(matches!(
+        platform.connect_once(&mut bus, &synth_loader(), None, &|_| {}),
+        Err(ConnectError::Attention { .. })
+    ));
+    assert_eq!(platform.stock_serial.as_deref(), Some(other));
+}
 
 #[test]
 fn rejected_usbplug_requests_reentry_then_identifies_the_same_stock_loader() {
     let loader = synth_loader();
     // Fail either transfer, or complete both and time out waiting for UsbPlug.
-    for (serial, stages_sent, firstgen) in [
-        (BATCH_0100, 0, true),
-        (BATCH_0100, 1, true),
-        (BATCH_0100, 2, true),
-        ("01130100613ABD80", 0, false),
-        ("01139EB3613ABD80", 2, false),
+    for (serial, stages_sent) in [
+        (REVISION_ZERO, 0),
+        ("01019EB3613ABD80", 1),
+        ("01099EB3613ABD80", 2),
     ] {
-        let mut platform = Rockchip::new();
+        let mut platform = Rockchip::default();
         let mut bus = FakeBus::regular(serial);
         bus.maskrom_scenario.truncate(stages_sent);
         bus.wait_mode_results.push_back(true); // MaskROM
@@ -54,39 +108,54 @@ fn rejected_usbplug_requests_reentry_then_identifies_the_same_stock_loader() {
         let id = platform
             .connect_once(&mut reentry, &loader, None, &|_| {})
             .unwrap()
-            .identity();
+            .identity;
         assert_eq!(id.serial, serial);
         assert!(id.restricted_loader);
-        assert_eq!(id.restricted_firstgen(), firstgen);
+        assert!(!id.firstgen);
+        assert_eq!(id.model.limited_platform(), Some("Capsule-14"));
         assert!(reentry.loader_scenarios.is_empty());
     }
 }
 
 #[test]
-fn batch_0100_keeps_full_access_after_an_unrelated_connection_error() {
+fn other_serials_do_not_enter_limited_compatibility_after_a_failed_start() {
+    for serial in ["01130100613ABD80", "00109EB3613ABD80"] {
+        let mut platform = Rockchip::default();
+        let mut bus = FakeBus::regular(serial);
+        bus.maskrom_scenario.clear();
+        assert!(matches!(
+            platform.connect_once(&mut bus, &synth_loader(), None, &|_| {}),
+            Err(ConnectError::Fatal(_))
+        ));
+        assert!(!platform.stock_loader_only());
+    }
+}
+
+#[test]
+fn revision_zero_keeps_full_access_after_an_unrelated_connection_error() {
     let loader = synth_loader();
-    let mut platform = Rockchip::new();
-    let mut bus = FakeBus::regular(BATCH_0100);
+    let mut platform = Rockchip::default();
+    let mut bus = FakeBus::regular(REVISION_ZERO);
     bus.wait_mode_results.push_back(false); // MaskROM itself never appeared
     assert!(matches!(
         platform.connect_once(&mut bus, &loader, None, &|_| {}),
         Err(ConnectError::Fatal(_))
     ));
-    let mut retry = FakeBus::regular(BATCH_0100);
+    let mut retry = FakeBus::regular(REVISION_ZERO);
     retry.loader_scenarios.push_back(signature_steps(None));
     let id = platform
         .connect_once(&mut retry, &loader, None, &|_| {})
         .unwrap()
-        .identity();
+        .identity;
     assert!(!id.firstgen && !id.restricted_loader);
     assert!(retry.loader_scenarios.is_empty());
 }
 
 #[test]
-fn another_0100_speaker_does_not_inherit_the_rejected_loader() {
+fn another_revision_zero_speaker_does_not_inherit_the_rejected_loader() {
     let loader = synth_loader();
-    let mut platform = Rockchip::new();
-    let mut bus = FakeBus::regular(BATCH_0100);
+    let mut platform = Rockchip::default();
+    let mut bus = FakeBus::regular(REVISION_ZERO);
     bus.maskrom_scenario.clear();
     assert!(matches!(
         platform.connect_once(&mut bus, &loader, None, &|_| {}),
@@ -102,7 +171,7 @@ fn another_0100_speaker_does_not_inherit_the_rejected_loader() {
     let id = platform
         .connect_once(&mut reentry, &loader, None, &|_| {})
         .unwrap()
-        .identity();
+        .identity;
     assert_eq!(id.serial, other);
     assert!(!id.firstgen && !id.restricted_loader);
     assert!(reentry.loader_scenarios.is_empty());
@@ -188,7 +257,7 @@ fn firstgen_planning_reads_only_gpt_and_the_ab_sector() {
         ("system_a", 92576, 88064),
         ("system_b", 180640, 88064),
     ]);
-    use FirstgenBoot::{Preserve, RestorePriorities};
+    use BootPriorities::{Preserve, RestorePriorities};
     for (a, b, expected) in [
         (15, 14, Preserve),
         (14, 15, Preserve),
@@ -199,7 +268,7 @@ fn firstgen_planning_reads_only_gpt_and_the_ab_sector() {
         usb.read_lba(1, raw.clone());
         usb.read_lba(24580, ab_sector([a, 0, 0], [b, 0, 0]));
         // Any probe of a boot or system partition is an unexpected USB command.
-        let (_, boot) = read_firstgen_boot(&mut usb.session(), &|_| {}).unwrap();
+        let (_, boot) = read_boot_priorities(&mut usb.session(), &|_| {}).unwrap();
         assert_eq!(boot, expected);
     }
 }
@@ -252,7 +321,7 @@ fn restricted_update_rechecks_misc_and_verifies_readable_bytes_of_both_slots() {
         lba,
         bytes: bytes.into(),
     });
-    use FirstgenBoot::{Preserve, RestorePriorities};
+    use BootPriorities::{Preserve, RestorePriorities};
     for (boot, a, b, changed) in [
         (Preserve, 0, 0, true),
         (RestorePriorities, 0, 1, true),
@@ -260,7 +329,7 @@ fn restricted_update_rechecks_misc_and_verifies_readable_bytes_of_both_slots() {
         (Preserve, 0, 15, false),
         (RestorePriorities, 0, 0, false),
     ] {
-        let update = Update::firstgen(boot).unwrap();
+        let update = Update::limited(Model::Capsula, boot).unwrap();
         let mut usb = Script::default();
         usb.read_lba(1, raw.clone());
         usb.read_lba(260, ab_sector([a, 0, 0], [b, 0, 0]));

@@ -635,6 +635,7 @@ mod tests {
 
     #[test]
     fn reinstall_restores_voice_and_self_check_and_keeps_a_modified_adbd() {
+        use jb_core::model::Model;
         use jb_core::scenario::Params;
 
         let dir = tempfile::tempdir().unwrap();
@@ -649,7 +650,7 @@ mod tests {
             ..next.clone()
         };
         let marker = "capsula-jb userspace 2026-01-03T00:00:00Z\n";
-        let mut original = Overlay::new(marker.into(), &old);
+        let mut original = Overlay::new(Model::CapsulaMiniAmlogic, marker.into(), &old);
         let adbd = "/overlay/upper/usr/bin/adbd";
         original.files.push(OverlayFile {
             path: adbd.into(),
@@ -657,7 +658,7 @@ mod tests {
             mode: 0o755,
         });
         build_verified(None, &base, CAPACITY, &original, &quiet).unwrap();
-        let updated = Overlay::new(marker.into(), &next);
+        let updated = Overlay::new(Model::CapsulaMiniAmlogic, marker.into(), &next);
         build_verified(Some(&base), &out, CAPACITY, &updated, &quiet).unwrap();
         let fs = open_image(&out);
         for script in ["S97voice-agent.sh", "S98selfcheck.sh"] {

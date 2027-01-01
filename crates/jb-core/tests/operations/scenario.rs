@@ -24,16 +24,14 @@ fn flash_plan_matches_the_image_and_reboot_policy() {
         no_backup: true,
         ..format.clone()
     };
-    for (params, restricted_loader, fresh) in [
-        (&patch, false, false),
-        (&format, false, true),
-        (&format_without_backup, true, true),
-        (&format_without_backup, false, true),
-        (&skip, false, false),
-        (&without_adb, false, false),
+    for (params, fresh) in [
+        (&patch, false),
+        (&format, true),
+        (&format_without_backup, true),
+        (&skip, false),
+        (&without_adb, false),
     ] {
         let mut device = Device {
-            restricted_loader,
             live_byte: 42,
             ..Device::default()
         };
@@ -93,11 +91,7 @@ fn flash_plan_matches_the_image_and_reboot_policy() {
         if params.adbd {
             expected.push(CheckAdb);
         }
-        assert_eq!(
-            trace.take(),
-            expected,
-            "{params:?}, restricted={restricted_loader}"
-        );
+        assert_eq!(trace.take(), expected, "{params:?}");
         assert!(!device.work_dir.borrow().as_ref().unwrap().exists());
     }
 }
@@ -137,28 +131,31 @@ fn repeat_flash_reads_the_latest_data_and_leaves_the_rollback_point_untouched() 
 
 #[test]
 fn restricted_loader_requires_both_explicit_choices_and_never_takes_or_restores_backups() {
-    let mut device = Device {
-        restricted_loader: true,
-        restore: Some(capture()),
-        ..Default::default()
-    };
-    jb_core::scenario::backup(&mut device, &|_| {}).unwrap_err();
-    restore(&mut device, &|_| panic!("no restore"), &|_| {}).unwrap_err();
-    for (no_backup, format_userdata) in [(false, false), (true, false), (false, true)] {
-        let err = jailbreak(
-            &mut device,
-            &Params {
-                no_backup,
-                format_userdata,
-                ..Default::default()
-            },
-            &|_, _| Ok(None),
-            &|_| Ok(()),
-            &|_| {},
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("--no-backup --format-userdata"));
-        assert!(device.trace.take().is_empty());
+    for model in [Model::Capsula, Model::PrestigioSmartvoice] {
+        let mut device = Device {
+            restricted_loader: true,
+            model: Some(model),
+            restore: Some(capture()),
+            ..Default::default()
+        };
+        jb_core::scenario::backup(&mut device, &|_| {}).unwrap_err();
+        restore(&mut device, &|_| panic!("no restore"), &|_| {}).unwrap_err();
+        for (no_backup, format_userdata) in [(false, false), (true, false), (false, true)] {
+            let err = jailbreak(
+                &mut device,
+                &Params {
+                    no_backup,
+                    format_userdata,
+                    ..Default::default()
+                },
+                &|_, _| Ok(None),
+                &|_| Ok(()),
+                &|_| {},
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("--no-backup --format-userdata"));
+            assert!(device.trace.take().is_empty());
+        }
     }
 }
 

@@ -15,6 +15,7 @@
 //!   cargo run -p jb-rockchip --example readsize --release
 
 use jb_core::config::Config;
+use jb_core::model::Model;
 use jb_rockchip::backup::patch_read_limit;
 use jb_rockchip::session::{BringUpError, UsbBus, bring_up};
 
@@ -25,16 +26,16 @@ fn main() -> anyhow::Result<()> {
     let up = match bring_up(
         &mut bus,
         config,
-        &loader,
+        loader,
         None,
-        jb_rockchip::session::Goal::UsbPlug,
+        jb_rockchip::session::Goal::Detect(Model::Capsula),
         &|_| {},
     ) {
         Ok(v) => v,
-        Err(BringUpError::LoaderRejected) => anyhow::bail!("BootROM rejected the loader"),
-        Err(BringUpError::FirstGeneration { serial }) => anyhow::bail!(
-            "the BootROM refuses our loader ({serial}) — this probe needs our usbplug"
-        ),
+        Err(BringUpError::LoaderNotStarted) => anyhow::bail!("Service loader did not start"),
+        Err(BringUpError::LimitedCompatibility { serial, .. }) => {
+            anyhow::bail!("limited compatibility ({serial}) — this probe needs our usbplug")
+        }
         Err(e) => return Err(e.into()),
     };
     if up.firstgen {

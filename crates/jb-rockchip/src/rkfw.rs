@@ -5,6 +5,7 @@
 use crate::firmware::read_devinfo;
 use crate::gpt::{Gpt, GptEntry, LBA_SIZE};
 use anyhow::{Context, Result, ensure};
+use jb_core::model::Model;
 use jb_core::ota::Update;
 use std::borrow::Cow;
 
@@ -24,7 +25,7 @@ fn number(bytes: &[u8], offset: usize) -> Result<usize> {
     Ok(u32::from_le_bytes(field.try_into()?) as usize)
 }
 
-fn parse(data: &[u8]) -> Result<Package<'_>> {
+fn parse(data: &[u8], model: Model) -> Result<Package<'_>> {
     ensure!(
         data.starts_with(b"RKFW\x66\0") && data.get(21..25) == Some(b"8033"),
         "ожидался RKFW для RK3308"
@@ -48,7 +49,7 @@ fn parse(data: &[u8]) -> Result<Package<'_>> {
         "неверный заголовок RKAF"
     );
 
-    // 44.90 has six 112-byte records. The vendor leaves arbitrary bytes
+    // Both releases have six 112-byte records. The vendor leaves arbitrary bytes
     // after each NUL, and the block count includes alignment padding.
     let mut next = BLOCK;
     let mut entry = |index: usize, name: &str, file: &str| -> Result<&[u8]> {
@@ -72,11 +73,21 @@ fn parse(data: &[u8]) -> Result<Package<'_>> {
         Ok(&payload[offset..offset + size])
     };
     entry(0, "package-file", "package-file")?;
-    let parameter = entry(1, "parameter", "parameter.txt")?;
-    entry(2, "bootloader", "miniloader-img.bin")?;
-    let boot = entry(3, "boot", "boot.img")?;
-    let system = entry(4, "rootfs", "rootfs_dmv.img")?;
-    let vbmeta = entry(5, "vbmeta", "vbmeta.img")?;
+    let (parameter, prefix) = match model {
+        Model::PrestigioSmartvoice => {
+            entry(1, "bootloader", "Image/MiniLoaderAll.bin")?;
+            (entry(2, "parameter", "Image/parameter.txt")?, "Image/")
+        }
+        Model::Capsula => {
+            let parameter = entry(1, "parameter", "parameter.txt")?;
+            entry(2, "bootloader", "miniloader-img.bin")?;
+            (parameter, "")
+        }
+        Model::CapsulaMiniAmlogic => anyhow::bail!("ожидалась модель Rockchip"),
+    };
+    let boot = entry(3, "boot", &format!("{prefix}boot.img"))?;
+    let system = entry(4, "rootfs", &format!("{prefix}rootfs_dmv.img"))?;
+    let vbmeta = entry(5, "vbmeta", &format!("{prefix}vbmeta.img"))?;
     ensure!(
         next == payload.len()
             && boot.starts_with(b"ANDROID!")
@@ -150,10 +161,10 @@ impl<'a> Package<'a> {
 }
 
 pub(crate) fn prepare<'a>(data: &'a [u8], update: &Update, gpt: &Gpt) -> Result<Vec<Image<'a>>> {
-    let package = parse(data)?;
+    let package = parse(data, update.model())?;
     update.verify_devinfo(&read_devinfo(package.system)?)?;
     partition(gpt, package.layout, "misc")?;
-    if update.is_firstgen() {
+    if update.is_limited() {
         let userdata = crate::firmware::partition(gpt, "userdata")?;
         let expected = format!("-@0x{:08X}(userdata:grow)", userdata.first_lba);
         ensure!(
@@ -168,8 +179,8 @@ pub(crate) fn prepare<'a>(data: &'a [u8], update: &Update, gpt: &Gpt) -> Result<
 mod tests {
     use super::*;
     use jb_core::firmware::{BootSlot, FirmwareInfo};
-    use jb_core::model::Model;
-    use jb_core::ota::FirstgenBoot::{Preserve, RestorePriorities};
+    use jb_core::ota::BootPriorities::{Preserve, RestorePriorities};
+    use jb_core::ota::Package as Stock;
 
     fn gpt() -> Gpt {
         Gpt::parse(&crate::common::synth_gpt(&[
@@ -237,7 +248,7 @@ mod tests {
     #[test]
     fn ordinary_ota_validates_and_writes_only_the_active_slot() {
         let data = sample();
-        let package = parse(&data).unwrap();
+        let package = parse(&data, Model::Capsula).unwrap();
         let update = Update::new(
             Model::Capsula,
             FirmwareInfo {
@@ -276,7 +287,7 @@ mod tests {
     #[test]
     fn firstgen_requires_both_complete_slots_before_writing_either() {
         let data = sample();
-        let package = parse(&data).unwrap();
+        let package = parse(&data, Model::Capsula).unwrap();
         let a = [("system_a", 92576), ("boot_a", 26624), ("vbmeta_a", 268704)];
         let b = [
             ("system_b", 180640),
@@ -284,7 +295,7 @@ mod tests {
             ("vbmeta_b", 270752),
         ];
         for boot in [Preserve, RestorePriorities] {
-            let update = Update::firstgen(boot).unwrap();
+            let update = Update::limited(Model::Capsula, boot).unwrap();
             let images = package.images(&update, &gpt()).unwrap();
             let expected = [b, a].concat();
             assert_eq!(
@@ -305,18 +316,15 @@ mod tests {
     #[test]
     #[ignore = "requires the local Capsule-14 OTA in CAPSULA_TEST_RK_OTA_DIR"]
     fn real_firstgen_rkfw() {
-        use jb_core::firmware::REQUIRED_VERSION;
-        use jb_core::ota::Package as Stock;
         let dir = std::path::PathBuf::from(std::env::var_os("CAPSULA_TEST_RK_OTA_DIR").unwrap());
-        let file =
-            std::fs::File::open(dir.join(format!("Capsule-14-{REQUIRED_VERSION}.bin"))).unwrap();
+        let file = std::fs::File::open(dir.join("Capsule-14-44.90.bin")).unwrap();
         let data = Stock::new(Model::Capsula, "Capsule-14")
             .unwrap()
             .receive(file, &|_| {})
             .unwrap();
-        let package = parse(&data).unwrap();
+        let package = parse(&data, Model::Capsula).unwrap();
         for boot in [Preserve, RestorePriorities] {
-            let update = Update::firstgen(boot).unwrap();
+            let update = Update::limited(Model::Capsula, boot).unwrap();
             let images = prepare(&data, &update, &gpt()).unwrap();
             assert_eq!(images.len(), 6);
             assert_eq!(images[0].name, "system_b");
@@ -331,10 +339,66 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires the local Prestigio OTA in CAPSULA_TEST_RK_OTA_DIR"]
+    fn real_prestigio_rkfw() {
+        use squinter::squashfs::SquashFS;
+        use std::io::{Cursor, Read};
+
+        let dir = std::path::PathBuf::from(std::env::var_os("CAPSULA_TEST_RK_OTA_DIR").unwrap());
+        let file =
+            std::fs::File::open(dir.join("prestigio-smartvoice-1-29.13.4-prod.bin")).unwrap();
+        let model = Model::PrestigioSmartvoice;
+        let stock = Stock::new(model, "prestigio-smartvoice-1").unwrap();
+        let data = stock.receive(file, &|_| {}).unwrap();
+        let package = parse(&data, model).unwrap();
+        let update = Update::limited(model, Preserve).unwrap();
+        let images = prepare(&data, &update, &gpt()).unwrap();
+        assert_eq!(
+            images.iter().map(|image| image.name).collect::<Vec<_>>(),
+            [
+                "system_b", "boot_b", "vbmeta_b", "system_a", "boot_a", "vbmeta_a"
+            ]
+        );
+        for [system, boot, vbmeta] in images.as_chunks::<3>().0 {
+            assert_eq!(system.bytes, package.system);
+            assert_eq!(boot.bytes, package.boot);
+            assert_eq!(&vbmeta.bytes[..package.vbmeta.len()], package.vbmeta);
+        }
+        let wrong = Update::limited(Model::Capsula, Preserve).unwrap();
+        assert!(prepare(&data, &wrong, &gpt()).is_err());
+
+        // rcS expands the script list before the overlay is mounted. A
+        // replacement must already have a name in the stock root filesystem.
+        let mut fs = SquashFS::new(Cursor::new(package.system)).unwrap();
+        let scripts: Vec<_> = fs
+            .read_dir("/etc/init.d")
+            .unwrap()
+            .map(|e| e.file_name())
+            .collect();
+        assert!(!scripts.iter().any(|name| name == "S50usbdevice"));
+        for (name, expected) in [
+            ("rcS", "/etc/init.d/S??*"),
+            ("S23overlayfs.sh", "do_overlay_mount /data/overlay"),
+            ("S25fwlabel.sh", "/etc/fwlabel"),
+            ("S41wpa_supplicant", "-i wlan0 -c /etc/wpa_supplicant.conf"),
+            ("S97voice-agent.sh", "voice-agent.sh"),
+            ("S98selfcheck.sh", "rkboot_control now"),
+        ] {
+            let mut script = String::new();
+            fs.open_file(format!("/etc/init.d/{name}"))
+                .unwrap()
+                .read_to_string(&mut script)
+                .unwrap();
+            assert!(script.contains(expected), "{name}");
+        }
+    }
+
+    #[test]
     fn rejects_truncated_misnamed_or_overlapping_rkaf_entries() {
         let data = sample();
+        assert!(parse(&data, Model::PrestigioSmartvoice).is_err());
         for end in [0, 40, 128, 256, data.len() - 1] {
-            assert!(parse(&data[..end]).is_err());
+            assert!(parse(&data[..end], Model::Capsula).is_err());
         }
         let last = 128 + 140 + 5 * 112;
         for offset in [
@@ -350,7 +414,7 @@ mod tests {
         ] {
             let mut bad = data.clone();
             bad[offset] ^= 0x80;
-            assert!(parse(&bad).is_err());
+            assert!(parse(&bad, Model::Capsula).is_err());
         }
     }
 

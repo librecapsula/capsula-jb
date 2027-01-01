@@ -6,7 +6,7 @@ use super::{
 use crate::app::{App, Busy, DataMode, Focus};
 use iced::widget::{column, container, row, space, text};
 use iced::{Center, Fill};
-use jb_core::firmware::{BootSlot, FirmwareInfo, REQUIRED_VERSION};
+use jb_core::firmware::{BootSlot, FirmwareError, FirmwareInfo};
 use jb_core::format::humansize;
 use jb_core::model::Model;
 use jb_core::overlay::JailbreakStatus;
@@ -15,10 +15,11 @@ use jb_core::scenario::BackupState;
 pub(super) fn view(app: &App, compact: bool) -> View<'_> {
     let id = app.identity.as_ref().expect("connected speaker");
     let firmware = app.session.as_ref().and_then(|s| s.device_firmware());
-    let variant = match id.model {
-        Model::Capsula if id.firstgen => "· Большая, первое поколение",
-        Model::Capsula => "· Большая",
-        Model::CapsulaMiniAmlogic => "· Мини",
+    let (name, variant) = match id.model {
+        Model::Capsula if id.firstgen => ("Капсула", "· Большая, первое поколение"),
+        Model::Capsula => ("Капсула", "· Большая"),
+        Model::CapsulaMiniAmlogic => ("Капсула", "· Мини"),
+        Model::PrestigioSmartvoice => (id.model.label(), ""),
     };
     let version = match firmware.as_ref() {
         Some(info) => format!("Прошивка {}  ·  ", info.fw_version),
@@ -28,7 +29,7 @@ pub(super) fn view(app: &App, compact: bool) -> View<'_> {
     };
     let device = column![
         row![
-            text("Капсула").font(BOLD).size(22),
+            text(name).font(BOLD).size(22),
             text(variant).style(MUTED.text()).size(22)
         ]
         .spacing(7),
@@ -141,36 +142,33 @@ fn preparation<'a>(app: &'a App, firmware: Option<&FirmwareInfo>, compact: bool)
     let mut sheet = column![].spacing(if compact { 15 } else { 21 });
     if app.needs_reconnect {
         sheet = sheet.push(text("Выберите действие, затем подключите ту же колонку."));
-    } else if app
-        .identity
-        .as_ref()
-        .is_some_and(|id| id.restricted_firstgen())
-    {
+    } else if app.restricted_loader() {
+        let version = app.selected_model.firmware_version();
         sheet = sheet.push(
             text(format!(
-                "Установлю версию {REQUIRED_VERSION} в оба слота. Нужен интернет."
+                "Установлю версию {version} в оба слота. Нужен интернет."
             ))
             .font(BOLD),
         );
-    } else if let Some(info) = firmware.filter(|f| f.check_version().is_err()) {
-        if app.settings.no_backup {
-            sheet = sheet.push(
-                text(format!(
-                    "Для версии {REQUIRED_VERSION} снимите галочку «Пропустить копию»."
-                ))
-                .style(WARNING.text()),
-            );
-        } else {
-            sheet = sheet.push(firmware_update(&info.fw_version).size(20));
-        }
+    } else if let Some(info) = firmware
+        && let Err(reason) = info.check_version(app.selected_model)
+    {
+        sheet = sheet.push(match reason {
+            FirmwareError::Incompatible { target, .. } if app.settings.no_backup => text(format!(
+                "Для версии {target} снимите галочку «Пропустить копию»."
+            ))
+            .style(WARNING.text()),
+            FirmwareError::Incompatible { target, .. } => {
+                firmware_update(&info.fw_version, target).size(20)
+            }
+            _ => text(reason.to_string()).style(WARNING.text()),
+        });
     } else if let Some(status) = marker {
         let label = match &status {
             JailbreakStatus::Current => Some("Джейлбрейк уже установлен".into()),
             JailbreakStatus::Different(v) => Some(format!("Установлен джейлбрейк версии {v}")),
             JailbreakStatus::Legacy => Some("Установлен джейлбрейк неизвестной версии".into()),
-            JailbreakStatus::Unknown if !app.restricted_loader() => {
-                Some("Не удалось проверить наличие джейлбрейка".into())
-            }
+            JailbreakStatus::Unknown => Some("Не удалось проверить наличие джейлбрейка".into()),
             _ => None,
         };
         if let Some(label) = label {
@@ -214,7 +212,7 @@ fn preparation<'a>(app: &'a App, firmware: Option<&FirmwareInfo>, compact: bool)
     ]
     .align_y(Center)
     .spacing(12);
-    if app.backup_command(Focus::TakeBackup).is_some() {
+    if app.backup_or_restore(Focus::TakeBackup).is_some() {
         info = info.push(link(app, Focus::TakeBackup, "Только создать копию", BLUE));
     } else if app.backup_dir().is_some() {
         info = info.push(link(app, Focus::Details, "Подробнее о копии", BLUE));
@@ -323,7 +321,20 @@ fn details(app: &App) -> View<'_> {
         .align_y(Center),
     ]
     .spacing(12);
-    if let Some(platform) = app.device_platform() {
+    if app.enabled(Focus::RestoreStock) {
+        if let Some(platform) = app.selected_model.limited_platform() {
+            info = info.push(super::limited_update(
+                platform,
+                app.selected_model.firmware_version(),
+            ));
+        }
+        info = info.push(divider()).push(link(
+            app,
+            Focus::RestoreStock,
+            "Только штатная прошивка без очистки…",
+            BLUE,
+        ));
+    } else if let Some(platform) = app.device_platform() {
         info = info.push(text(platform).size(14).style(MUTED.text()));
     }
     match &app.backup {
@@ -352,7 +363,7 @@ fn details(app: &App) -> View<'_> {
             }
             info = info.push(text(dir.display().to_string()).size(14).style(MUTED.text()));
             let mut actions = row![].spacing(6).align_y(Center);
-            if app.backup_command(Focus::Restore).is_some() {
+            if app.backup_or_restore(Focus::Restore).is_some() {
                 actions = actions
                     .push(container(action(app, Focus::Restore, "Восстановить…", BLUE)).width(168));
             }
@@ -390,6 +401,7 @@ fn details(app: &App) -> View<'_> {
 }
 
 fn recovery(app: &App) -> View<'_> {
+    let stock_version = app.selected_model.firmware_version();
     let details = match (&app.backup, &app.recovery_backup_version) {
         _ if app.busy == Busy::InspectBackup => "Проверяю, подходит ли копия…".into(),
         (Some(BackupState::Complete { .. }), Some(version)) => {
@@ -425,10 +437,7 @@ fn recovery(app: &App) -> View<'_> {
         choice("Резервная копия", details, focus, label, BLUE),
         choice(
             "Штатная прошивка",
-            format!(
-                "Установлю версию {} и удалю все данные с колонки.",
-                jb_core::firmware::REQUIRED_VERSION
-            ),
+            format!("Установлю версию {stock_version} и удалю все данные с колонки."),
             Focus::RestoreStock,
             "Скачать и установить…",
             DANGER

@@ -1,7 +1,6 @@
 //! The embedded loader: a signed BOOT container (DDR init 0x471 +
-//! usbplug 0x472) extracted from OTA Capsule-14 44.90. One loader for
-//! every supported board — all current rk3308 firmware ships the same
-//! build.
+//! usbplug 0x472) extracted from OTA Capsule-14 44.90. Sharing an
+//! RK3308 SoC does not establish loader compatibility with Prestigio.
 //!
 //! The loader is embedded in the binary; the tool needs no network.
 
@@ -14,11 +13,11 @@ const LOADER_BIN: &[u8] = include_bytes!("../../../resources/loader/loader.bin")
 static LOADER: OnceLock<Result<LoaderContainer, String>> = OnceLock::new();
 
 /// The embedded loader, parsed and CRC32-verified once per process.
-pub fn embedded() -> Result<LoaderContainer, UsbError> {
+pub fn embedded() -> Result<&'static LoaderContainer, UsbError> {
     LOADER
         .get_or_init(|| LoaderContainer::parse(LOADER_BIN.to_vec()).map_err(|e| e.to_string()))
-        .clone()
-        .map_err(UsbError::Loader)
+        .as_ref()
+        .map_err(|error| UsbError::Loader(error.clone()))
 }
 
 #[cfg(test)]
