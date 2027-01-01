@@ -34,6 +34,7 @@ fn pending_write(update: Option<Update>) -> (App, Receiver<Decision>) {
     let (reply, answer) = channel();
     app.on_session_event(Event::ConfirmRequested {
         plan: WritePlan {
+            model: Model::Capsula,
             partition: "data",
             size: 4096,
             data: jb_core::scenario::DataAction::Format,
@@ -51,26 +52,43 @@ fn pending_write(update: Option<Update>) -> (App, Receiver<Decision>) {
 }
 
 #[test]
-fn prestigio_keeps_the_model_picker_accessible_without_enabling_flash() {
-    let mut app = test_app();
-    app.selected_model = Model::PrestigioSmartvoice;
-    app.on_session_event(Event::DeviceConnected {
-        identity: Identity {
-            model: Model::PrestigioSmartvoice,
+fn restricted_loaders_load_the_profile_but_never_remember_consent_to_erase() {
+    for model in [Model::Capsula, Model::PrestigioSmartvoice] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app();
+        app.settings_dir = Some(dir.path().into());
+        app.selected_model = model;
+        let identity = Identity {
+            model,
             serial: "TEST".into(),
-            firstgen: false,
+            firstgen: model == Model::Capsula,
             restricted_loader: true,
-        },
-    });
-    app.on_session_event(Event::Finished(Ok(None)));
-    app.settings.format_userdata = true;
-    app.settings.no_backup = true;
-    assert!(!app.can_prepare_flash());
-    assert!(!app.enabled(Focus::Advanced));
-    assert_eq!(app.primary_focus(), Focus::BackToModels);
-    app.on_key(Key::Named(Named::Escape), Modifiers::default());
-    assert_eq!(app.screen, Screen::ModelSelect);
-    assert_eq!(app.selected_model, Model::PrestigioSmartvoice);
+        };
+        profiles::save(
+            dir.path(),
+            &identity,
+            &Params {
+                adbd: false,
+                disable_voice_agent: true,
+                no_backup: true,
+                format_userdata: true,
+                ..Params::default()
+            },
+        )
+        .unwrap();
+        app.on_session_event(Event::DeviceConnected { identity });
+        let next = app.on_session_event(Event::BackupState(BackupState::None));
+        assert!(matches!(next, Next::None));
+        assert_eq!(app.busy, Busy::None);
+        assert!(app.backup_or_restore(Focus::TakeBackup).is_none());
+        assert!(!app.settings.adbd && app.settings.disable_voice_agent);
+        assert!(!app.settings.no_backup && !app.settings.format_userdata);
+        assert!(!app.can_prepare_flash());
+        assert_eq!(app.primary_focus(), Focus::Advanced);
+        assert!(!app.enabled(Focus::RestoreStock));
+        app.on_key(Key::Named(Named::Escape), Modifiers::default());
+        assert!(app.quit);
+    }
 }
 
 #[test]
@@ -362,8 +380,10 @@ fn only_restricted_loaders_require_both_explicit_options() {
         (Model::Capsula, false, false),
         (Model::Capsula, true, true),
         (Model::Capsula, false, true),
+        (Model::PrestigioSmartvoice, false, true),
     ] {
         let mut app = test_app();
+        app.selected_model = model;
         app.screen = Screen::Main;
         app.needs_reconnect = true;
         app.backup = Some(BackupState::None);
@@ -431,9 +451,45 @@ fn restricted_connection_consent_cannot_enable_flash_or_resume_a_backup_action()
             },
         });
         let next = app.on_session_event(Event::BackupState(state));
-        assert!(matches!(next, Next::Run(Command::InspectDevice)));
+        assert!(matches!(next, Next::None));
         assert!(app.pending.is_none() && app.error.is_some());
         assert!(!app.settings.format_userdata && !app.settings.no_backup);
+    }
+}
+
+#[test]
+fn only_prestigio_offers_a_stock_install_in_details_and_rechecks_identity() {
+    for (model, serial, resume) in [
+        (Model::Capsula, "A", false),
+        (Model::PrestigioSmartvoice, "A", true),
+        (Model::PrestigioSmartvoice, "B", false),
+    ] {
+        let mut app = test_app();
+        let id = Identity {
+            model,
+            serial: "A".into(),
+            firstgen: model == Model::Capsula,
+            restricted_loader: true,
+        };
+        app.selected_model = model;
+        app.screen = Screen::Main;
+        app.identity = Some(id.clone());
+        app.needs_reconnect = true;
+        assert!(!app.enabled(Focus::RestoreStock));
+        app.activate(Focus::Details);
+        assert_eq!(app.details, model == Model::PrestigioSmartvoice);
+        assert_eq!(app.enabled(Focus::RestoreStock), app.details);
+
+        app.pending = Some((id.clone(), Focus::RestoreStock));
+        app.on_session_event(Event::DeviceConnected {
+            identity: Identity {
+                serial: serial.into(),
+                ..id
+            },
+        });
+        let next = app.on_session_event(Event::BackupState(BackupState::None));
+        assert_eq!(matches!(next, Next::Run(Command::RestoreStock)), resume);
+        assert_eq!(app.error.is_some(), !resume);
     }
 }
 

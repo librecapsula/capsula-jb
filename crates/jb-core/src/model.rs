@@ -4,7 +4,7 @@
 //! derived from the registry (the GUI menu, the backup layout scan,
 //! the CLI `--model` vocabulary, the config hints) follows by itself.
 
-use crate::config::Config;
+use crate::config::{Config, Firmware};
 use serde::{Deserialize, Serialize};
 
 /// The supported speaker models.
@@ -19,6 +19,20 @@ pub enum Model {
     PrestigioSmartvoice,
 }
 
+/// Hardware family selected before USB discovery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlatformKind {
+    Rockchip,
+    Amlogic,
+}
+
+/// What the existing restore-stock command can do on this speaker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StockRestore {
+    FirmwareOnly,
+    RecoverLayout,
+}
+
 impl Model {
     /// The registry and its order: menu rows top to bottom, backup
     /// catalog scans, error vocabularies.
@@ -28,14 +42,40 @@ impl Model {
         Model::PrestigioSmartvoice,
     ];
 
-    /// Target release for the model, independent of the installed version.
-    pub fn firmware_version(self) -> &'static str {
-        &Config::embedded().firmware_version[&self]
+    pub fn platform(self) -> PlatformKind {
+        match self {
+            Self::Capsula | Self::PrestigioSmartvoice => PlatformKind::Rockchip,
+            Self::CapsulaMiniAmlogic => PlatformKind::Amlogic,
+        }
     }
 
-    /// A known stock firmware does not by itself enable backup or flashing.
-    pub fn connection_only(self) -> bool {
+    /// Known before connection. A Capsula can also fall back to the stock
+    /// loader at runtime, without gaining a stock-only restore action.
+    pub fn requires_stock_loader(self) -> bool {
         matches!(self, Self::PrestigioSmartvoice)
+    }
+
+    pub fn stock_restore(self) -> Option<StockRestore> {
+        match self.platform() {
+            PlatformKind::Rockchip if self.requires_stock_loader() => {
+                Some(StockRestore::FirmwareOnly)
+            }
+            PlatformKind::Rockchip => None,
+            PlatformKind::Amlogic => Some(StockRestore::RecoverLayout),
+        }
+    }
+
+    pub(crate) fn firmware(self) -> &'static Firmware {
+        &Config::embedded().firmware[self.name()]
+    }
+
+    pub fn firmware_version(self) -> &'static str {
+        &self.firmware().version
+    }
+
+    /// Target board when the installed system cannot be read.
+    pub fn limited_platform(self) -> Option<&'static str> {
+        self.firmware().limited_platform.as_deref()
     }
 
     /// The human label (the GUI menu, logs).

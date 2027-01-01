@@ -4,7 +4,7 @@
 use super::{AdbStatus, AdvancedSettings, App, Busy, Confirm, Screen};
 use iced::keyboard::{Key, Modifiers, key::Named};
 use iced::widget::text_editor;
-use jb_core::model::Model;
+use jb_core::model::{Model, StockRestore};
 use jb_core::scenario::BackupState;
 use jb_core::session::{Command, Decision, Session};
 
@@ -61,8 +61,15 @@ impl App {
             && !self.journal.content().is_empty()
     }
 
-    /// The same catalog rules apply to clicks and planned reconnects.
-    pub(crate) fn backup_command(&self, focus: Focus) -> Option<Command> {
+    /// The same rules apply to clicks and planned reconnects. Mini layout
+    /// recovery has its own screen and cannot be queued across connections.
+    pub(crate) fn backup_or_restore(&self, focus: Focus) -> Option<Command> {
+        if focus == Focus::RestoreStock {
+            let id = self.identity.as_ref()?;
+            let available = id.restricted_loader
+                && id.model.stock_restore() == Some(StockRestore::FirmwareOnly);
+            return available.then_some(Command::RestoreStock);
+        }
         if self.restricted_loader() {
             return None;
         }
@@ -132,9 +139,6 @@ impl App {
         if let Focus::Model(i) = focus {
             return self.screen == Screen::ModelSelect && i < Model::ALL.len();
         }
-        if self.screen == Screen::Main && self.selected_model.connection_only() {
-            return focus == Focus::BackToModels && self.busy == Busy::None;
-        }
         if focus == Focus::BackToModels {
             return self.screen == Screen::Waiting
                 && !self.writing()
@@ -167,7 +171,10 @@ impl App {
         }
         match focus {
             Focus::Details => {
-                self.details || self.backup_dir().is_some() || self.device_platform().is_some()
+                self.details
+                    || self.backup_dir().is_some()
+                    || self.device_platform().is_some()
+                    || self.backup_or_restore(Focus::RestoreStock).is_some()
             }
             Focus::RetryBackup => {
                 self.session.is_some()
@@ -178,8 +185,10 @@ impl App {
                     && (self.details || self.backup_error())
             }
             Focus::Advanced => !self.details,
-            Focus::TakeBackup => !self.details && self.backup_command(focus).is_some(),
-            Focus::Restore => self.details && self.backup_command(focus).is_some(),
+            Focus::TakeBackup => !self.details && self.backup_or_restore(focus).is_some(),
+            Focus::Restore | Focus::RestoreStock => {
+                self.details && self.backup_or_restore(focus).is_some()
+            }
             Focus::DeleteBackup => self.details && self.backup_dir().is_some(),
             Focus::Flash => !self.details && self.can_prepare_flash(),
             _ => false,
@@ -209,11 +218,10 @@ impl App {
                 Screen::ModelSelect => (0..jb_core::model::Model::ALL.len()).map(Model).collect(),
                 Screen::Waiting => vec![BackToModels, Help],
                 Screen::Preparing => vec![],
-                Screen::Main if self.enabled(BackToModels) => {
-                    vec![BackToModels]
-                }
                 Screen::Main if self.recovery.is_some() => vec![Restore, RetryBackup, RestoreStock],
-                Screen::Main if self.details => vec![Details, Restore, RetryBackup, DeleteBackup],
+                Screen::Main if self.details => {
+                    vec![Details, Restore, RestoreStock, RetryBackup, DeleteBackup]
+                }
                 Screen::Main if self.backup_error() => vec![Details, RetryBackup, Advanced],
                 Screen::Main => vec![Flash, TakeBackup, Details, Advanced],
             };
@@ -264,7 +272,7 @@ impl App {
             }
             Key::Named(Named::Escape) if self.help_open => self.activate(Focus::Help),
             Key::Named(Named::Escape) if self.details => self.activate(Focus::Details),
-            Key::Named(Named::Escape) if self.enabled(Focus::BackToModels) => {
+            Key::Named(Named::Escape) if self.screen == Screen::Waiting => {
                 self.activate(Focus::BackToModels)
             }
             Key::Named(Named::Escape) | Key::Character("q" | "Q") => self.request_quit(),
@@ -289,7 +297,10 @@ impl App {
         }
         self.focus = focus;
         if self.needs_reconnect
-            && matches!(focus, Focus::TakeBackup | Focus::Restore | Focus::Flash)
+            && matches!(
+                focus,
+                Focus::TakeBackup | Focus::Restore | Focus::RestoreStock | Focus::Flash
+            )
         {
             let Some(identity) = self.identity.take() else {
                 return;
@@ -310,30 +321,28 @@ impl App {
                 self.wait_for_device();
             }
             Focus::BackToModels => {
-                if self.screen == Screen::Waiting {
-                    let cancelled = match &self.reconnect {
-                        Some(wait) => wait.cancel(),
-                        None => self.session.as_ref().is_none_or(Session::cancel_wait),
-                    };
-                    if !cancelled {
-                        // Connecting may be queued between the last tick and this click.
-                        self.poll_events();
-                        return;
-                    }
-                    if self.session.is_some() {
-                        // Dropping the session below also drops its final event.
-                        log::info!(target: super::SESSION, "Ожидание подключения отменено пользователем.");
-                    }
-                    self.journal
-                        .report
-                        .record(&jb_core::session::Event::Finished(Err(
-                            jb_core::progress::UserCancelled.into(),
-                        )));
+                let cancelled = match &self.reconnect {
+                    Some(wait) => wait.cancel(),
+                    None => self.session.as_ref().is_none_or(Session::cancel_wait),
+                };
+                if !cancelled {
+                    // Connecting may be queued between the last tick and this click.
+                    self.poll_events();
+                    return;
+                }
+                if self.session.is_some() {
+                    // Dropping the session below also drops its final event.
+                    log::info!(target: super::SESSION, "Ожидание подключения отменено пользователем.");
                 }
                 let selected = Model::ALL
                     .iter()
                     .position(|&m| m == self.selected_model)
                     .unwrap();
+                self.journal
+                    .report
+                    .record(&jb_core::session::Event::Finished(Err(
+                        jb_core::progress::UserCancelled.into(),
+                    )));
                 *self = Self {
                     selected_model: self.selected_model,
                     focus: Focus::Model(selected),
@@ -389,8 +398,10 @@ impl App {
                 self.error = None;
                 self.run(match focus {
                     Focus::Flash => Command::Jailbreak(self.settings.clone()),
-                    Focus::RestoreStock => Command::RestoreStock,
-                    _ => self.backup_command(focus).expect("enabled backup action"),
+                    Focus::RestoreStock if self.recovery.is_some() => Command::RestoreStock,
+                    _ => self
+                        .backup_or_restore(focus)
+                        .expect("enabled backup or restore"),
                 });
             }
             Focus::DeleteBackup => {

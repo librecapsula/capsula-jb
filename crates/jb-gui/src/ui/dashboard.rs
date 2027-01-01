@@ -137,22 +137,12 @@ fn working(app: &App) -> View<'_> {
 }
 
 fn preparation<'a>(app: &'a App, firmware: Option<&FirmwareInfo>, compact: bool) -> View<'a> {
-    if app.selected_model.connection_only() {
-        return column![
-            text("Штатный загрузчик не позволяет проверить версию системы. Прошивка и резервное копирование пока недоступны.").style(WARNING.text()),
-            action(app, Focus::BackToModels, "← К выбору модели", BLUE),
-        ].spacing(16).into();
-    }
     let marker = app.session.as_ref().and_then(|s| s.device_jailbreak());
     let current = marker == Some(JailbreakStatus::Current);
     let mut sheet = column![].spacing(if compact { 15 } else { 21 });
     if app.needs_reconnect {
         sheet = sheet.push(text("Выберите действие, затем подключите ту же колонку."));
-    } else if app
-        .identity
-        .as_ref()
-        .is_some_and(|id| id.restricted_firstgen())
-    {
+    } else if app.restricted_loader() {
         let version = app.selected_model.firmware_version();
         sheet = sheet.push(
             text(format!(
@@ -178,9 +168,7 @@ fn preparation<'a>(app: &'a App, firmware: Option<&FirmwareInfo>, compact: bool)
             JailbreakStatus::Current => Some("Джейлбрейк уже установлен".into()),
             JailbreakStatus::Different(v) => Some(format!("Установлен джейлбрейк версии {v}")),
             JailbreakStatus::Legacy => Some("Установлен джейлбрейк неизвестной версии".into()),
-            JailbreakStatus::Unknown if !app.restricted_loader() => {
-                Some("Не удалось проверить наличие джейлбрейка".into())
-            }
+            JailbreakStatus::Unknown => Some("Не удалось проверить наличие джейлбрейка".into()),
             _ => None,
         };
         if let Some(label) = label {
@@ -224,7 +212,7 @@ fn preparation<'a>(app: &'a App, firmware: Option<&FirmwareInfo>, compact: bool)
     ]
     .align_y(Center)
     .spacing(12);
-    if app.backup_command(Focus::TakeBackup).is_some() {
+    if app.backup_or_restore(Focus::TakeBackup).is_some() {
         info = info.push(link(app, Focus::TakeBackup, "Только создать копию", BLUE));
     } else if app.backup_dir().is_some() {
         info = info.push(link(app, Focus::Details, "Подробнее о копии", BLUE));
@@ -333,7 +321,20 @@ fn details(app: &App) -> View<'_> {
         .align_y(Center),
     ]
     .spacing(12);
-    if let Some(platform) = app.device_platform() {
+    if app.enabled(Focus::RestoreStock) {
+        if let Some(platform) = app.selected_model.limited_platform() {
+            info = info.push(super::limited_update(
+                platform,
+                app.selected_model.firmware_version(),
+            ));
+        }
+        info = info.push(divider()).push(link(
+            app,
+            Focus::RestoreStock,
+            "Только штатная прошивка без очистки…",
+            BLUE,
+        ));
+    } else if let Some(platform) = app.device_platform() {
         info = info.push(text(platform).size(14).style(MUTED.text()));
     }
     match &app.backup {
@@ -362,7 +363,7 @@ fn details(app: &App) -> View<'_> {
             }
             info = info.push(text(dir.display().to_string()).size(14).style(MUTED.text()));
             let mut actions = row![].spacing(6).align_y(Center);
-            if app.backup_command(Focus::Restore).is_some() {
+            if app.backup_or_restore(Focus::Restore).is_some() {
                 actions = actions
                     .push(container(action(app, Focus::Restore, "Восстановить…", BLUE)).width(168));
             }

@@ -33,7 +33,7 @@ fn run(bus: &mut FakeBus, goal: Goal) -> Result<BroughtUp<MockTransport>, BringU
 fn regular_column_goes_through_maskrom_to_usbplug() {
     let mut bus = FakeBus::regular(REGULAR_SERIAL);
     bus.loader_scenarios.push_back(signature_steps(None));
-    let up = run(&mut bus, Goal::UsbPlug).unwrap();
+    let up = run(&mut bus, Goal::Detect(Model::Capsula)).unwrap();
     assert!(!up.firstgen);
     assert_eq!(up.serial, REGULAR_SERIAL);
     assert_eq!(bus.serial_reads, 1);
@@ -48,8 +48,8 @@ fn regular_column_goes_through_maskrom_to_usbplug() {
 #[test]
 fn first_generation_requires_consent_before_any_loader_access() {
     let mut bus = FakeBus::new(vec![Some(DeviceMode::Loader)], GIFT_SERIAL);
-    assert!(matches!(run(&mut bus, Goal::UsbPlug),
-        Err(BringUpError::FirstGeneration { serial }) if serial == GIFT_SERIAL));
+    assert!(matches!(run(&mut bus, Goal::Detect(Model::Capsula)),
+        Err(BringUpError::LimitedCompatibility { serial, .. }) if serial == GIFT_SERIAL));
 }
 
 #[test]
@@ -157,7 +157,7 @@ fn cancel_during_disconnect_or_identification_stops_before_serial_read() {
             Config::embedded(),
             &synth_loader(),
             None,
-            Goal::UsbPlug,
+            Goal::Detect(Model::Capsula),
             &|p| {
                 let Progress::WaitingForDevice { hint, wait } = p else {
                     panic!("unexpected progress after cancellation");
@@ -179,7 +179,7 @@ fn loader_wait_honours_the_cli_deadline() {
         Config::embedded(),
         &synth_loader(),
         Some(Duration::ZERO),
-        Goal::UsbPlug,
+        Goal::Detect(Model::Capsula),
         &|_| {},
     );
     assert!(matches!(result, Err(BringUpError::UnknownIdentity)));
@@ -192,7 +192,7 @@ fn either_wrong_dram_signature_is_fatal() {
         let mut bus = FakeBus::regular(REGULAR_SERIAL);
         bus.loader_scenarios.push_back(signature_steps(Some(index)));
         assert!(matches!(
-            run(&mut bus, Goal::UsbPlug),
+            run(&mut bus, Goal::Detect(Model::Capsula)),
             Err(BringUpError::Usb(rockusb::Error::WrongMode(_)))
         ));
         assert!(bus.loader_scenarios.is_empty());

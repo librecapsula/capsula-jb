@@ -2,9 +2,10 @@
 //! Pin the complete packages, including the partition table/manifest and
 //! signatures, before either backend gets to parse any network input.
 
+use crate::config::Config;
 use crate::firmware::{BootSlot, FirmwareError, FirmwareInfo};
 use crate::format::humansize;
-use crate::model::Model;
+use crate::model::{Model, PlatformKind};
 use crate::progress::{Progress, ProgressFn};
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
@@ -21,12 +22,12 @@ pub struct Update {
 #[derive(Clone, Debug)]
 enum Source {
     Installed(FirmwareInfo),
-    FirstGeneration(FirstgenBoot),
+    Limited(BootPriorities),
 }
 
 /// Both slots get the same firmware. Only the final misc write depends on A/B.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FirstgenBoot {
+pub enum BootPriorities {
     Preserve,
     RestorePriorities,
 }
@@ -34,8 +35,8 @@ pub enum FirstgenBoot {
 impl Update {
     pub fn new(model: Model, source: FirmwareInfo) -> Result<Self> {
         ensure!(
-            !model.connection_only(),
-            "для {} обновление пока недоступно",
+            !model.requires_stock_loader(),
+            "для {} доступна только установка штатной прошивки в оба слота",
             model.label()
         );
         let package = Package::new(model, &source.platform)?;
@@ -46,13 +47,24 @@ impl Update {
         })
     }
 
-    /// All first-generation speakers use the Capsule-14 board.
-    pub fn firstgen(boot: FirstgenBoot) -> Result<Self> {
+    /// The stock loader cannot identify the installed platform or version.
+    pub fn limited(model: Model, boot: BootPriorities) -> Result<Self> {
+        let platform = model
+            .limited_platform()
+            .context("для этой модели нет пакета ограниченной совместимости")?;
         Ok(Self {
-            source: Source::FirstGeneration(boot),
-            model: Model::Capsula,
-            package: Package::new(Model::Capsula, "Capsule-14")?,
+            source: Source::Limited(boot),
+            model,
+            package: Package::new(model, platform)?,
         })
+    }
+
+    pub fn model(&self) -> Model {
+        self.model
+    }
+
+    pub(crate) fn download_size(&self) -> u64 {
+        self.package.size as u64
     }
 
     pub fn download(&self, progress: ProgressFn) -> Result<Vec<u8>> {
@@ -67,7 +79,7 @@ impl Update {
     pub fn active_slot(&self) -> Option<BootSlot> {
         match &self.source {
             Source::Installed(info) => Some(info.active_slot),
-            Source::FirstGeneration(_) => None,
+            Source::Limited(_) => None,
         }
     }
 
@@ -83,23 +95,23 @@ impl Update {
     pub fn repairs_misc(&self) -> bool {
         matches!(
             self.source,
-            Source::FirstGeneration(FirstgenBoot::RestorePriorities)
+            Source::Limited(BootPriorities::RestorePriorities)
         )
     }
 
     pub fn source_version(&self) -> Option<&str> {
         match &self.source {
             Source::Installed(info) => Some(&info.fw_version),
-            Source::FirstGeneration(_) => None,
+            Source::Limited(_) => None,
         }
     }
 
-    pub fn is_firstgen(&self) -> bool {
-        matches!(self.source, Source::FirstGeneration(_))
+    pub fn is_limited(&self) -> bool {
+        matches!(self.source, Source::Limited(_))
     }
 
     pub fn platform(&self) -> &str {
-        &self.package.platform
+        self.package.platform
     }
 
     pub fn target_version(&self) -> &'static str {
@@ -113,7 +125,7 @@ impl Update {
                 ..info
             }),
             // Restricted writes lack full read-back, even after a successful reboot.
-            Source::FirstGeneration(_) => None,
+            Source::Limited(_) => None,
         }
     }
 
@@ -121,7 +133,7 @@ impl Update {
         let mut parts = Vec::new();
         for slot in self.target_slots() {
             parts.extend([slot.system_partition(), slot.boot_partition()]);
-            if self.model == Model::Capsula {
+            if self.model.platform() == PlatformKind::Rockchip {
                 parts.push(slot.vbmeta_partition());
             }
         }
@@ -130,20 +142,21 @@ impl Update {
 
     pub fn description(&self) -> String {
         let parts = self.partitions().join(", ");
-        let device = match self.model {
-            Model::Capsula | Model::PrestigioSmartvoice => self.platform(),
-            Model::CapsulaMiniAmlogic => self.model.label(),
+        let device = match self.model.platform() {
+            PlatformKind::Rockchip => self.platform(),
+            PlatformKind::Amlogic => self.model.label(),
         };
         let (version, target) = match &self.source {
             Source::Installed(info) => (
                 format!("версия {}", info.fw_version),
                 format!("активный слот {}", info.active_slot),
             ),
-            Source::FirstGeneration(_) => ("текущая версия неизвестна".into(), "оба слота".into()),
+            Source::Limited(_) => ("текущая версия неизвестна".into(), "оба слота".into()),
         };
         format!(
-            "{device} · {version}. Скачаю прошивку {} с vcfw.vkcdn.ru ({}) и обновлю {target} ({parts}).",
+            "{device} · {version}. Скачаю прошивку {} с {} ({}) и обновлю {target} ({parts}).",
             self.target_version(),
+            Config::embedded().ota_host,
             humansize(self.package.size as u64),
         )
     }
@@ -153,58 +166,31 @@ impl Update {
 /// Recovery has no usable source system from which to construct an Update.
 #[derive(Clone, Debug)]
 pub struct Package {
-    platform: String,
+    platform: &'static str,
     pub(crate) version: &'static str,
     size: usize,
-    sha256: &'static str,
+    sha256: [u8; 32],
 }
 
 impl Package {
     pub fn new(model: Model, platform: &str) -> Result<Self, FirmwareError> {
-        // Original files from vcfw.vkcdn.ru. Never substitute another
-        // board revision, even when the file size or loader is identical.
-        let (size, sha256) = match (model, platform) {
-            (Model::Capsula, "Capsule-14") => (
-                49_494_545,
-                "b13af88714cfc114f2c6909c6e56a2ecbefc77d4fb857df0e78bacff0a44ad26",
-            ),
-            (Model::Capsula, "Capsule-15") => (
-                50_924_049,
-                "aa219c810cfe5c0ac9d761832962ff33236e484a377b5076ee3cb1e56347fde4",
-            ),
-            (Model::Capsula, "Capsula-mini-2") => (
-                50_952_721,
-                "eedeffe4585a24a199a89f11f6d06e94c62a1ef9ee3e148c578c390fd36e9286",
-            ),
-            (Model::Capsula, "Capsula-mini-4") => (
-                50_919_953,
-                "ea941360e203353d39f417ba5be6562a1004422240ea2aabede28ee67082c152",
-            ),
-            (Model::Capsula, "Capsula-mini-5") => (
-                50_924_049,
-                "3f62aafa96ca3db2ef072afde919cc2d5d3663d493ec3fd55663db41420100f0",
-            ),
-            (Model::CapsulaMiniAmlogic, "Capsula-mini-6") => (
-                63_473_152,
-                "7aa9055240b33f4115524b7d7b149653ae867309870baa2ce6e64382d050641c",
-            ),
-            (Model::PrestigioSmartvoice, "prestigio-smartvoice-1") => (
-                52_595_217,
-                "af8f019a14c9ed84f0713a1d8d489b099761c1547cf163ffef3bd73bbcf25159",
-            ),
-            _ => return Err(FirmwareError::UnsupportedPlatform(platform.into())),
-        };
+        let firmware = model.firmware();
+        let (platform, metadata) = firmware
+            .packages
+            .get_key_value(platform)
+            .ok_or_else(|| FirmwareError::UnsupportedPlatform(platform.into()))?;
         Ok(Self {
-            platform: platform.into(),
-            version: model.firmware_version(),
-            size,
-            sha256,
+            platform,
+            version: &firmware.version,
+            size: metadata.size.get(),
+            sha256: metadata.sha256,
         })
     }
 
     fn url(&self) -> String {
         format!(
-            "https://vcfw.vkcdn.ru/{}/{}?capsula_jb={}",
+            "https://{}/{}/{}?capsula_jb={}",
+            Config::embedded().ota_host,
             self.platform,
             self.version,
             env!("CARGO_PKG_VERSION")
@@ -269,7 +255,7 @@ impl Package {
         progress(Progress::TransferDone { name });
         progress(Progress::Step("Проверяю пакет обновления".into()));
         ensure!(
-            hex::encode(Sha256::digest(&data)) == self.sha256,
+            Sha256::digest(&data).as_slice() == self.sha256,
             "не совпала SHA256 прошивки {}",
             self.platform
         );
@@ -353,7 +339,7 @@ mod tests {
     fn truncated_oversized_and_corrupt_downloads_are_rejected() {
         let mut update = Package::new(Model::Capsula, "Capsule-14").unwrap();
         update.size = 3;
-        update.sha256 = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        update.sha256 = Sha256::digest(b"abc").into();
         for bad in ["ab", "abcd", "bad"] {
             assert!(update.receive(bad.as_bytes(), &|_| {}).is_err());
         }

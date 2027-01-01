@@ -1,8 +1,7 @@
-//! The overlay file set placed into the data partition. The set is
-//! platform-independent (rockchip patches it into ext4 userdata, the
-//! amlogic Mini into the UBIFS data volume); the per-platform builders
-//! own the filesystem mechanics.
+//! The file set for each model's stock init scripts. The platform
+//! builders own the filesystem mechanics (ext2 on Rockchip, UBIFS on Mini).
 
+use crate::model::Model;
 use crate::scenario::Params;
 mod marker;
 mod wifi;
@@ -28,6 +27,11 @@ pub const OVERLAY_ADBD: &[u8] = include_bytes!("../../../resources/overlay/usr/b
 pub const OVERLAY_USB_CONFIG: &[u8] =
     include_bytes!("../../../resources/overlay/etc/init.d/.usb_config");
 const ADBD_PATH: &str = "/overlay/upper/usr/bin/adbd";
+// Prestigio rcS expands S??* BEFORE S23 mounts the overlay. A new
+// S50usbdevice would be missed. Wrap an existing post-pivot script instead.
+const PRESTIGIO_INIT: &str = "/overlay/upper/etc/init.d/S25fwlabel.sh";
+const PRESTIGIO_ADB: &[u8] =
+    include_bytes!("../../../resources/overlay/prestigio-smartvoice/S25fwlabel.sh");
 const VOICE_PATH: &str = "/overlay/upper/etc/init.d/S97voice-agent.sh";
 const VOICE_STUB: &[u8] = b"#!/bin/sh\nexit 0\n";
 const SELF_CHECK_PATH: &str = "/overlay/upper/etc/init.d/S98selfcheck.sh";
@@ -66,7 +70,7 @@ pub struct Overlay {
 }
 
 impl Overlay {
-    pub fn new(marker: String, params: &Params) -> Self {
+    pub fn new(model: Model, marker: String, params: &Params) -> Self {
         let mut files = Vec::with_capacity(3 + VOICE_OVERRIDES.len());
         if params.adbd {
             files.push(OverlayFile {
@@ -75,11 +79,21 @@ impl Overlay {
                 mode: 0o755,
             });
         }
-        files.push(OverlayFile {
-            path: format!("{UPPER_DIR}/etc/init.d/.usb_config"),
-            data: OVERLAY_USB_CONFIG.to_vec(),
-            mode: 0o644,
-        });
+        if model == Model::PrestigioSmartvoice {
+            if params.adbd {
+                files.push(OverlayFile {
+                    path: PRESTIGIO_INIT.into(),
+                    data: PRESTIGIO_ADB.to_vec(),
+                    mode: 0o755,
+                });
+            }
+        } else {
+            files.push(OverlayFile {
+                path: format!("{UPPER_DIR}/etc/init.d/.usb_config"),
+                data: OVERLAY_USB_CONFIG.to_vec(),
+                mode: 0o644,
+            });
+        }
         files.push(OverlayFile {
             path: MARKER_PATH.into(),
             data: marker.into_bytes(),
@@ -117,6 +131,8 @@ pub fn obsolete_overrides<E>(
     ) {
         return Ok(remove);
     }
+    // Only the two Capsula models reuse an existing filesystem. Prestigio
+    // starts from a fresh image or leaves userdata entirely untouched.
     for (path, expected) in [(ADBD_PATH, OVERLAY_ADBD)]
         .into_iter()
         .chain(VOICE_OVERRIDES)
@@ -136,7 +152,7 @@ mod tests {
 
     #[test]
     fn removing_an_override_requires_a_previous_installation_and_a_new_marker() {
-        let next = Overlay::new(overlay_marker(), &Params::default());
+        let next = Overlay::new(Model::Capsula, overlay_marker(), &Params::default());
         for (marker, files) in [
             (None, next.files.as_slice()),
             (Some(b"other".to_vec()), next.files.as_slice()),
@@ -156,7 +172,7 @@ mod tests {
 
     #[test]
     fn optional_overrides_match_stock_init_paths_and_keep_secrets_out_of_logs() {
-        let defaults = Overlay::new("test".into(), &Params::default()).files;
+        let defaults = Overlay::new(Model::Capsula, "test".into(), &Params::default()).files;
         assert_eq!(defaults.len(), 3);
         assert!(defaults.iter().any(|f| f.path.ends_with("/usr/bin/adbd")));
 
@@ -166,7 +182,7 @@ mod tests {
             wifi: Some(WifiNetwork::new("IEEE", "password").unwrap()),
             ..Params::default()
         };
-        let overlay = Overlay::new("test".into(), &params);
+        let overlay = Overlay::new(Model::Capsula, "test".into(), &params);
         let files = overlay.files;
         assert!(!files.iter().any(|f| f.path.ends_with("/usr/bin/adbd")));
         let get = |path| files.iter().find(|f| f.path == path).unwrap();
@@ -187,6 +203,83 @@ mod tests {
         assert!(!config.contains("password"));
         let debug = format!("{params:?}");
         assert!(!debug.contains("IEEE") && !debug.contains(key) && !debug.contains("password"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prestigio_init_runs_stock_label_and_binds_usb_after_functionfs_is_ready() {
+        use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+
+        // Substitute a private tree for the board. No real mount, daemon or USB access.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let script = std::str::from_utf8(PRESTIGIO_ADB)
+            .unwrap()
+            .replace("/sys/", "./sys/")
+            .replace("/dev/usb-ffs/", "./dev/usb-ffs/")
+            .replace("/rom/", "./rom/")
+            .replace("/usr/bin/adbd", "./adbd");
+        fs::write(root.join("init.sh"), script).unwrap();
+        fs::create_dir_all(root.join("sys/class/udc/controller")).unwrap();
+        fs::create_dir_all(root.join("rom/etc/init.d")).unwrap();
+        fs::write(
+            root.join("rom/etc/init.d/S25fwlabel.sh"),
+            "echo \"$1\" >> label",
+        )
+        .unwrap();
+        fs::write(
+            root.join("adbd"),
+            "#!/bin/sh\n[ -e dev/usb-ffs/adb/ep0 ] && : > dev/usb-ffs/adb/ep2\n",
+        )
+        .unwrap();
+        fs::set_permissions(root.join("adbd"), fs::Permissions::from_mode(0o755)).unwrap();
+        let run = |action| {
+            let output = Command::new("/bin/sh")
+                .current_dir(root)
+                .env_clear()
+                .env("PATH", "/bin:/usr/bin")
+                .args([
+                    "-c",
+                    r#"
+                    pidof() { return 1; }
+                    devinfo() { echo SERIAL=TESTSERIAL; }
+                    pkill() { echo "$@" > stopped; }
+                    mount() {
+                        case "$2" in
+                            configfs) mkdir -p "$4/usb_gadget" ;;
+                            functionfs) : > "$4/ep0" ;;
+                            *) return 1 ;;
+                        esac
+                    }
+                    . ./init.sh
+                "#,
+                    "rc",
+                    action,
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success() && output.stderr.is_empty(),
+                "{output:?}"
+            );
+        };
+        let gadget = root.join("sys/kernel/config/usb_gadget/smartvoice");
+        let read = |file: &str| fs::read_to_string(gadget.join(file)).unwrap();
+        run("start");
+        assert_eq!(read("idVendor"), "0x2207\n");
+        assert_eq!(read("idProduct"), "0x0006\n");
+        assert_eq!(read("strings/0x409/serialnumber"), "TESTSERIAL\n");
+        assert_eq!(read("UDC"), "controller\n");
+        run("stop");
+        assert_eq!(read("UDC"), "\n");
+        assert_eq!(
+            fs::read_to_string(root.join("stopped")).unwrap(),
+            "-x adbd\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("label")).unwrap(),
+            "start\nstop\n"
+        );
     }
 
     #[cfg(unix)]

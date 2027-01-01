@@ -13,7 +13,7 @@ use crate::backend::{Backend, ConnectError};
 use crate::backup::InvalidBackup;
 use crate::backup_catalog::{self, BackupEntry};
 use crate::firmware::{self, BackupFirmware, FirmwareInfo, RecoveryAvailable};
-use crate::model::Model;
+use crate::model::{Model, StockRestore};
 use crate::ota::{Package, Update};
 use crate::overlay::JailbreakStatus;
 use crate::progress::{AdbStatus, Progress, ProgressFn, UserCancelled, WaitTimeout};
@@ -36,16 +36,19 @@ pub struct Identity {
     pub model: Model,
     /// Speaker serial number from the Rockchip loader or Amlogic U-Boot.
     pub serial: String,
-    /// First-generation mode, including batch 0100 after UsbPlug rejection.
+    /// True only for a first-generation Capsula serial.
     pub firstgen: bool,
-    /// The loader cannot read user data, including some later batches.
+    /// Limited compatibility: stock loader, no inspection or backups.
     pub restricted_loader: bool,
 }
 
 impl Identity {
-    /// Other boards can have the same read limit without qualifying for this OTA.
-    pub fn restricted_firstgen(&self) -> bool {
-        self.model == Model::Capsula && self.firstgen && self.restricted_loader
+    fn backup_state(&self, backend: &dyn Backend) -> BackupState {
+        if self.restricted_loader {
+            BackupState::None
+        } else {
+            backend.backup_state()
+        }
     }
 }
 
@@ -160,30 +163,26 @@ impl FirmwareCache {
         *self.device.lock().unwrap() = DeviceInfo::default();
     }
 
+    /// Only a readable system can be used for a preview or a single-slot OTA.
     fn read_device(
         &self,
         platform: &mut dyn Platform,
         progress: ProgressFn,
-    ) -> Result<Option<FirmwareInfo>> {
+    ) -> Result<FirmwareInfo> {
         self.clear_device();
         let info = platform
             .read_firmware(progress)
-            .context("чтение прошивки колонки")?;
-        if let Some(info) = &info {
-            log::info!("прошивка на колонке: {info}");
-        }
-        self.device.lock().unwrap().firmware = info.clone();
+            .context("чтение прошивки колонки")?
+            .context(firmware::FirmwareError::Unknown)?;
+        log::info!("прошивка на колонке: {info}");
+        self.device.lock().unwrap().firmware = Some(info.clone());
         Ok(info)
     }
 
-    fn current(
-        &self,
-        platform: &mut dyn Platform,
-        progress: ProgressFn,
-    ) -> Result<Option<FirmwareInfo>> {
+    fn current(&self, platform: &mut dyn Platform, progress: ProgressFn) -> Result<FirmwareInfo> {
         let cached = self.device.lock().unwrap().firmware.clone();
         match cached {
-            Some(info) => Ok(Some(info)),
+            Some(info) => Ok(info),
             None => self.read_device(platform, progress),
         }
     }
@@ -191,15 +190,11 @@ impl FirmwareCache {
     /// Reading the marker can mean transferring the whole data partition.
     /// Only the initial dashboard needs this preview.
     fn inspect_device(&self, platform: &mut dyn Platform, progress: ProgressFn) -> Result<()> {
-        let firmware = if platform.restricted_loader() {
-            None
+        let (firmware, status) = if platform.restricted_loader() {
+            (None, JailbreakStatus::Unknown)
         } else {
-            self.read_device(platform, progress)?
-        };
-        let status = if firmware.is_some() {
-            platform.read_jailbreak(progress)?
-        } else {
-            JailbreakStatus::Unknown // restricted stock loader
+            let info = self.read_device(platform, progress)?;
+            (Some(info), platform.read_jailbreak(progress)?)
         };
         log::info!("{status}");
         // A verified reconnect during the transfer clears the old cache.
@@ -502,26 +497,22 @@ fn run_flash(
     confirm: Confirm,
     progress: ProgressFn,
 ) -> Result<(WriteOutcome, Option<scenario::AdbCheck>)> {
-    let reader = backend.firmware_reader();
-    // A preview is optional. Verify the current system before taking
-    // a new automatic snapshot, then re-read it after a reconnect.
-    if !identity.restricted_loader
-        && let Some(info) = firmware.current(backend, progress)?
-    {
-        // Even a matching version number cannot identify the board.
-        Package::new(identity.model, &info.platform)?;
+    // Full access requires a recognised live board even when no OTA is needed.
+    // Re-read it after a reconnect, which invalidates the session cache.
+    if !identity.restricted_loader {
+        let current = firmware.current(backend, progress)?;
+        Package::new(identity.model, &current.platform)?;
     }
+    let reader = backend.firmware_reader();
     let check = |platform: &mut dyn Platform, backup: Option<&BackupEntry>| {
         if let Some(entry) = backup {
             firmware.inspect_verified(entry, identity, reader)?;
         }
-        if identity.restricted_firstgen() {
-            return Update::firstgen(platform.firstgen_boot(progress)?).map(Some);
-        }
-        match firmware.current(platform, progress)? {
-            Some(info) => planned_update(identity.model, backup, info),
-            None => Ok(None), // restricted stock loader
-        }
+        planned_update(
+            identity.model,
+            backup,
+            firmware.current(platform, progress)?,
+        )
     };
     let (update, outcome, adb) = scenario::flash(backend, params, &check, confirm, progress)?;
     if let Some(update) = update {
@@ -547,18 +538,25 @@ fn run_restore(
     confirm: Confirm,
     progress: ProgressFn,
 ) -> Result<WriteOutcome> {
-    // A damaged active system must not block an ordinary Rockchip restore.
-    let available = if backend.supports_layout_recovery() {
-        match recovery {
-            Recovery::Offered(offer) => Some(offer.clone()),
-            Recovery::Inactive | Recovery::PreviewOnly => match firmware.current(backend, progress)
-            {
-                Err(err) => Some(err.downcast::<RecoveryAvailable>()?),
-                Ok(_) => None,
-            },
+    // Only layout recovery needs to read the installed system. A damaged
+    // active slot must never block an ordinary Rockchip restore.
+    match (identity.model.stock_restore(), ota) {
+        (Some(StockRestore::FirmwareOnly), true) => {
+            return scenario::install_stock(backend, confirm, progress);
         }
-    } else {
-        None
+        (None, true) => bail!(
+            "Для {} команда restore-stock недоступна.",
+            identity.model.label()
+        ),
+        (Some(StockRestore::RecoverLayout), _) => {}
+        (_, false) => return scenario::restore(backend, confirm, progress),
+    }
+    let available = match recovery {
+        Recovery::Offered(offer) => Some(offer.clone()),
+        Recovery::Inactive | Recovery::PreviewOnly => match firmware.current(backend, progress) {
+            Err(err) => Some(err.downcast::<RecoveryAvailable>()?),
+            Ok(_) => None,
+        },
     };
     let Some(available) = available else {
         *recovery = Recovery::Inactive;
@@ -668,11 +666,6 @@ fn worker(
                 })
         );
         let result = (|| -> Result<Option<WriteOutcome>> {
-            anyhow::ensure!(
-                !identity.model.connection_only() || matches!(cmd, Command::InspectDevice),
-                "Для {} пока доступно только подключение через штатный загрузчик.",
-                identity.model.label()
-            );
             match cmd {
                 Command::Jailbreak(params) => {
                     let (outcome, check) = run_flash(
@@ -709,6 +702,9 @@ fn worker(
                     let entry = scenario::backup(backend.as_mut(), &progress)?;
                     firmware.inspect_verified(&entry, &identity, backend.firmware_reader())?;
                 }
+                Command::InspectBackup if identity.restricted_loader => {
+                    bail!("В режиме ограниченной совместимости проверка бэкапа недоступна.")
+                }
                 Command::InspectBackup if !matches!(recovery, Recovery::Inactive) => {
                     if let Some((_, info)) = firmware.recovery_entry(backend.as_ref(), &identity)? {
                         let _ = events.send(Event::RecoveryBackupReady {
@@ -743,7 +739,7 @@ fn worker(
             recovery = Recovery::Offered(available.clone());
         }
         // A metadata-only lookup must never undo a failed integrity check.
-        let mut state = backend.backup_state();
+        let mut state = identity.backup_state(backend.as_ref());
         if state.dir().is_none() {
             firmware.clear_backup();
             invalid_backup = None;
@@ -827,6 +823,17 @@ fn wait_for_backend(
             let _ = events.send(Event::Connecting);
             let error = match backend.connect(wait, &progress) {
                 Ok(identity) => {
+                    // Validate once, before the first catalog lookup or command.
+                    anyhow::ensure!(
+                        identity.model == backend.model()
+                            && identity.restricted_loader == backend.restricted_loader(),
+                        "Модель или режим загрузчика не совпадают с подключённой колонкой."
+                    );
+                    anyhow::ensure!(
+                        !identity.model.requires_stock_loader() || identity.restricted_loader,
+                        "Для {} нужен штатный загрузчик.",
+                        identity.model.label()
+                    );
                     log::info!(
                         "{}, серийный номер колонки {}",
                         identity.model.label(),
@@ -835,7 +842,7 @@ fn wait_for_backend(
                     let _ = events.send(Event::DeviceConnected {
                         identity: identity.clone(),
                     });
-                    let _ = events.send(Event::BackupState(backend.backup_state()));
+                    let _ = events.send(Event::BackupState(identity.backup_state(backend)));
                     return Ok(identity);
                 }
                 Err(error) => error,

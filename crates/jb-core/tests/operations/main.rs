@@ -9,7 +9,7 @@ use jb_core::backend::{Backend, ConnectError};
 use jb_core::backup_catalog;
 use jb_core::firmware::{self, BootSlot, FirmwareInfo};
 use jb_core::model::Model;
-use jb_core::ota::FirstgenBoot;
+use jb_core::ota::BootPriorities;
 use jb_core::overlay::{JailbreakStatus, Overlay};
 use jb_core::progress::{Progress, ProgressFn};
 use jb_core::scenario::{BackupState, Platform, RecoverySource, RestoreSet};
@@ -61,7 +61,7 @@ type AdbReply = Result<Option<std::net::Ipv4Addr>, &'static str>;
 #[derive(Default)]
 struct Device {
     trace: Trace,
-    prestigio: bool,
+    model: Option<Model>,
     live_platform: Option<&'static str>,
     prepare_error: Option<anyhow::Error>,
     absent: bool,
@@ -78,7 +78,7 @@ struct Device {
     jailbreak: Option<JailbreakStatus>,
     restricted_loader: bool,
     firstgen: bool,
-    firstgen_boot: Option<FirstgenBoot>,
+    boot_priorities: Option<BootPriorities>,
     fail_repair: bool,
     live_byte: u8,
     read_size: Option<usize>,
@@ -111,13 +111,7 @@ impl Backend for Device {
             return Err(error);
         }
         Ok(Identity {
-            model: if self.prestigio {
-                Model::PrestigioSmartvoice
-            } else if self.recovery {
-                Model::CapsulaMiniAmlogic
-            } else {
-                Model::Capsula
-            },
+            model: self.model(),
             serial: SERIAL.into(),
             firstgen: self.firstgen,
             restricted_loader: self.restricted_loader,
@@ -138,6 +132,10 @@ impl Backend for Device {
 }
 
 impl Platform for Device {
+    fn model(&self) -> Model {
+        self.model.unwrap_or(Model::Capsula)
+    }
+
     fn read_firmware(&mut self, _: ProgressFn) -> Result<Option<FirmwareInfo>> {
         self.trace.push(Call::ReadFirmware);
         if self.recovery {
@@ -156,7 +154,7 @@ impl Platform for Device {
         Ok(self.jailbreak.clone().unwrap_or(JailbreakStatus::NotFound))
     }
 
-    fn backup_format(&self) -> &'static jb_core::backup::Format {
+    fn backup_format(&self) -> Result<&'static jb_core::backup::Format> {
         unreachable!()
     }
     fn backup_serial(&self) -> Result<String> {
@@ -183,6 +181,10 @@ impl Platform for Device {
     }
 
     fn backup_state(&self) -> BackupState {
+        assert!(
+            !self.restricted_loader,
+            "no backup scan in limited compatibility"
+        );
         self.capture
             .as_ref()
             .and_then(|(path, _)| backup_catalog::read(path))
@@ -204,12 +206,12 @@ impl Platform for Device {
         self.restricted_loader
     }
 
-    fn firstgen_boot(&mut self, _: ProgressFn) -> Result<FirstgenBoot> {
+    fn boot_priorities(&mut self, _: ProgressFn) -> Result<BootPriorities> {
         self.trace.push(Call::InspectBoot);
-        self.firstgen_boot.context("invalid A/B record")
+        self.boot_priorities.context("invalid A/B record")
     }
 
-    fn repair_firstgen_boot(&mut self, progress: ProgressFn) -> Result<()> {
+    fn repair_boot_priorities(&mut self, progress: ProgressFn) -> Result<()> {
         self.trace.push(Call::RepairBoot);
         progress(Progress::WriteStarted {
             name: "misc".into(),
@@ -225,10 +227,6 @@ impl Platform for Device {
         self.trace.push(Call::ReadData);
         anyhow::ensure!(!self.fail_read, "read failed");
         Ok(vec![self.live_byte; self.read_size.unwrap_or(4096)])
-    }
-
-    fn supports_layout_recovery(&self) -> bool {
-        self.recovery
     }
 
     fn build_data_image(
@@ -277,7 +275,10 @@ impl Platform for Device {
         backup: Option<&backup_catalog::BackupEntry>,
         progress: ProgressFn,
     ) -> Result<()> {
-        assert!(!self.work_dir.borrow().as_ref().unwrap().exists());
+        assert_eq!(update.model(), self.model());
+        if let Some(dir) = self.work_dir.borrow().as_ref() {
+            assert!(!dir.exists());
+        }
         assert_eq!(backup.is_none(), self.restricted_loader);
         for &slot in update.target_slots() {
             let name = slot.system_partition().to_owned();

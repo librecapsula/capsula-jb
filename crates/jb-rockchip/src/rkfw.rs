@@ -161,10 +161,10 @@ impl<'a> Package<'a> {
 }
 
 pub(crate) fn prepare<'a>(data: &'a [u8], update: &Update, gpt: &Gpt) -> Result<Vec<Image<'a>>> {
-    let package = parse(data, Model::Capsula)?;
+    let package = parse(data, update.model())?;
     update.verify_devinfo(&read_devinfo(package.system)?)?;
     partition(gpt, package.layout, "misc")?;
-    if update.is_firstgen() {
+    if update.is_limited() {
         let userdata = crate::firmware::partition(gpt, "userdata")?;
         let expected = format!("-@0x{:08X}(userdata:grow)", userdata.first_lba);
         ensure!(
@@ -179,7 +179,7 @@ pub(crate) fn prepare<'a>(data: &'a [u8], update: &Update, gpt: &Gpt) -> Result<
 mod tests {
     use super::*;
     use jb_core::firmware::{BootSlot, FirmwareInfo};
-    use jb_core::ota::FirstgenBoot::{Preserve, RestorePriorities};
+    use jb_core::ota::BootPriorities::{Preserve, RestorePriorities};
     use jb_core::ota::Package as Stock;
 
     fn gpt() -> Gpt {
@@ -295,7 +295,7 @@ mod tests {
             ("vbmeta_b", 270752),
         ];
         for boot in [Preserve, RestorePriorities] {
-            let update = Update::firstgen(boot).unwrap();
+            let update = Update::limited(Model::Capsula, boot).unwrap();
             let images = package.images(&update, &gpt()).unwrap();
             let expected = [b, a].concat();
             assert_eq!(
@@ -324,7 +324,7 @@ mod tests {
             .unwrap();
         let package = parse(&data, Model::Capsula).unwrap();
         for boot in [Preserve, RestorePriorities] {
-            let update = Update::firstgen(boot).unwrap();
+            let update = Update::limited(Model::Capsula, boot).unwrap();
             let images = prepare(&data, &update, &gpt()).unwrap();
             assert_eq!(images.len(), 6);
             assert_eq!(images[0].name, "system_b");
@@ -341,6 +341,9 @@ mod tests {
     #[test]
     #[ignore = "requires the local Prestigio OTA in CAPSULA_TEST_RK_OTA_DIR"]
     fn real_prestigio_rkfw() {
+        use squinter::squashfs::SquashFS;
+        use std::io::{Cursor, Read};
+
         let dir = std::path::PathBuf::from(std::env::var_os("CAPSULA_TEST_RK_OTA_DIR").unwrap());
         let file =
             std::fs::File::open(dir.join("prestigio-smartvoice-1-29.13.4-prod.bin")).unwrap();
@@ -348,9 +351,46 @@ mod tests {
         let stock = Stock::new(model, "prestigio-smartvoice-1").unwrap();
         let data = stock.receive(file, &|_| {}).unwrap();
         let package = parse(&data, model).unwrap();
-        stock
-            .verify_devinfo(&read_devinfo(package.system).unwrap())
-            .unwrap();
+        let update = Update::limited(model, Preserve).unwrap();
+        let images = prepare(&data, &update, &gpt()).unwrap();
+        assert_eq!(
+            images.iter().map(|image| image.name).collect::<Vec<_>>(),
+            [
+                "system_b", "boot_b", "vbmeta_b", "system_a", "boot_a", "vbmeta_a"
+            ]
+        );
+        for [system, boot, vbmeta] in images.as_chunks::<3>().0 {
+            assert_eq!(system.bytes, package.system);
+            assert_eq!(boot.bytes, package.boot);
+            assert_eq!(&vbmeta.bytes[..package.vbmeta.len()], package.vbmeta);
+        }
+        let wrong = Update::limited(Model::Capsula, Preserve).unwrap();
+        assert!(prepare(&data, &wrong, &gpt()).is_err());
+
+        // rcS expands the script list before the overlay is mounted. A
+        // replacement must already have a name in the stock root filesystem.
+        let mut fs = SquashFS::new(Cursor::new(package.system)).unwrap();
+        let scripts: Vec<_> = fs
+            .read_dir("/etc/init.d")
+            .unwrap()
+            .map(|e| e.file_name())
+            .collect();
+        assert!(!scripts.iter().any(|name| name == "S50usbdevice"));
+        for (name, expected) in [
+            ("rcS", "/etc/init.d/S??*"),
+            ("S23overlayfs.sh", "do_overlay_mount /data/overlay"),
+            ("S25fwlabel.sh", "/etc/fwlabel"),
+            ("S41wpa_supplicant", "-i wlan0 -c /etc/wpa_supplicant.conf"),
+            ("S97voice-agent.sh", "voice-agent.sh"),
+            ("S98selfcheck.sh", "rkboot_control now"),
+        ] {
+            let mut script = String::new();
+            fs.open_file(format!("/etc/init.d/{name}"))
+                .unwrap()
+                .read_to_string(&mut script)
+                .unwrap();
+            assert!(script.contains(expected), "{name}");
+        }
     }
 
     #[test]

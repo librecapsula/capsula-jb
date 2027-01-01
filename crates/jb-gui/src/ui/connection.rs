@@ -2,22 +2,28 @@
 use super::*;
 use iced::widget::column;
 
-pub(super) fn picker(app: &App) -> View<'static> {
+pub(super) fn picker(app: &App, width: f32) -> View<'static> {
     let heading = text("Выберите колонку").font(BOLD).size(32);
 
-    let mut cards = row![].spacing(14);
+    // Keep the original card height and fit all three labels on one line.
+    let (gap, padding, font_size) = if width < 880.0 {
+        (14, 12, 17)
+    } else {
+        (20, 20, 19)
+    };
+    let mut cards = row![].spacing(gap);
     for (i, &model) in Model::ALL.iter().enumerate() {
         let focus = Focus::Model(i);
         let selected = app.focus == focus;
         let label = row![
-            text(model.label()).font(BOLD).size(17).width(Fill),
+            text(model.label()).font(BOLD).size(font_size).width(Fill),
             text("→").size(23).style(BLUE.text()),
         ]
         .align_y(Center)
         .spacing(8);
-        let card = button(column![speaker(model, 164), label].spacing(16))
+        let card = button(column![speaker(model, 184), label].spacing(16))
             .width(Fill)
-            .padding([18, 12])
+            .padding([20, padding])
             .style(move |theme, status| {
                 let hover = matches!(status, button::Status::Hovered | button::Status::Pressed);
                 button::Style {
@@ -36,7 +42,7 @@ pub(super) fn picker(app: &App) -> View<'static> {
     let mut body = column![heading, cards]
         .align_x(Center)
         .spacing(16)
-        .max_width(900);
+        .max_width(1080);
     if app.journal.has_report() {
         body = body.push(copy_button(app, LogCopy::Report, "Отчёт для GitHub"));
     }

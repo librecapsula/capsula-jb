@@ -3,19 +3,37 @@
 //! The embedded loader settings apply to Capsula only. Prestigio uses
 //! the stock Loader already running on the speaker.
 
-use crate::model::Model;
-use anyhow::{Result, ensure};
+use crate::model::{Model, PlatformKind};
+use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::num::NonZeroUsize;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Config {
     /// usbplug RAM-patch constants, bound to the embedded loader build.
     pub usbplug: UsbplugPatch,
-    /// One target release per speaker model. Package hashes are board-specific.
-    pub(crate) firmware_version: HashMap<Model, String>,
+    pub(crate) ota_host: String,
+    /// The catalog includes firmware for speakers outside the device picker.
+    pub(crate) firmware: HashMap<String, Firmware>,
     /// Loader-mode instructions, shown while the tool waits for the device.
     pub hint: Hint,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Firmware {
+    pub version: String,
+    pub limited_platform: Option<String>,
+    pub packages: HashMap<String, PackageMetadata>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PackageMetadata {
+    pub size: NonZeroUsize,
+    #[serde(with = "hex")]
+    pub sha256: [u8; 32],
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -51,17 +69,47 @@ impl Config {
     }
 
     fn validate(&self) -> Result<()> {
-        for (key, values) in [
-            ("firmware_version", &self.firmware_version),
-            ("hint.connect_text", &self.hint.connect_text),
-        ] {
-            for &model in Model::ALL {
+        ensure!(
+            self.ota_host.split('.').all(|label| !label.is_empty()
+                && label
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'-')),
+            "ожидалось имя сервера в ota_host"
+        );
+        for (name, firmware) in &self.firmware {
+            ensure!(
+                !firmware.version.trim().is_empty(),
+                "не заполнено firmware.{name}.version"
+            );
+            ensure!(
+                !firmware.packages.is_empty(),
+                "не заполнено firmware.{name}.packages"
+            );
+            if let Some(board) = &firmware.limited_platform {
                 ensure!(
-                    values.get(&model).is_some_and(|v| !v.trim().is_empty()),
-                    "не заполнено {key}.{}",
-                    model.name()
+                    firmware.packages.contains_key(board),
+                    "нет пакета для firmware.{name}.limited_platform"
                 );
             }
+        }
+        for &model in Model::ALL {
+            let name = model.name();
+            ensure!(
+                self.hint
+                    .connect_text
+                    .get(&model)
+                    .is_some_and(|v| !v.trim().is_empty()),
+                "не заполнено hint.connect_text.{name}"
+            );
+            let firmware = self
+                .firmware
+                .get(name)
+                .with_context(|| format!("не заполнено firmware.{name}"))?;
+            let needs_limited_platform = model.platform() == PlatformKind::Rockchip;
+            ensure!(
+                firmware.limited_platform.is_some() == needs_limited_platform,
+                "проверьте firmware.{name}.limited_platform"
+            );
         }
         Ok(())
     }
@@ -72,17 +120,51 @@ impl Config {
 }
 
 #[test]
-fn missing_and_blank_firmware_versions_name_the_model() {
+fn each_speaker_requires_a_firmware_entry_and_version() {
+    let name = Model::PrestigioSmartvoice.name();
     let mut config = Config::embedded().clone();
-    let model = Model::PrestigioSmartvoice;
-    config.firmware_version.remove(&model);
-    for value in [None, Some(""), Some("  ")] {
-        if let Some(value) = value {
-            config.firmware_version.insert(model, value.into());
-        }
-        assert_eq!(
-            config.validate().unwrap_err().to_string(),
-            "не заполнено firmware_version.prestigio-smartvoice"
-        );
+    config.firmware.get_mut(name).unwrap().version = "  ".into();
+    assert!(config.validate().unwrap_err().to_string().contains(name));
+    config.firmware.remove(name);
+    assert!(config.validate().unwrap_err().to_string().contains(name));
+}
+
+#[test]
+fn limited_compatibility_requires_a_package_for_the_selected_model() {
+    for (model, board) in [
+        (Model::PrestigioSmartvoice, Some("Capsule-14")),
+        (Model::Capsula, None),
+        (Model::CapsulaMiniAmlogic, Some("Capsula-mini-6")),
+    ] {
+        let mut config = Config::embedded().clone();
+        config
+            .firmware
+            .get_mut(model.name())
+            .unwrap()
+            .limited_platform = board.map(String::from);
+        assert!(config.validate().is_err());
+    }
+}
+
+#[test]
+fn package_metadata_requires_positive_size_and_a_sha256_digest() {
+    for (size, hash) in [
+        (0, "ab".repeat(32)),
+        (1, "ab".repeat(31)),
+        (1, "xx".repeat(32)),
+    ] {
+        let input = format!("size = {size}\nsha256 = \"{hash}\"");
+        assert!(toml::from_str::<PackageMetadata>(&input).is_err());
+    }
+}
+
+#[test]
+fn catalog_only_packages_are_isolated_from_connected_models() {
+    let config = Config::embedded();
+    assert_eq!(config.firmware["orca"].version, "44.87");
+    let orca = &config.firmware["orca"].packages["orca-1"];
+    assert_eq!(orca.size.get(), 114_960_896);
+    for &model in Model::ALL {
+        assert!(crate::ota::Package::new(model, "orca-1").is_err());
     }
 }

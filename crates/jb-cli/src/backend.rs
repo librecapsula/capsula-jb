@@ -6,14 +6,12 @@
 //! [`for_model`].
 
 use jb_core::backend::Backend;
-use jb_core::model::Model;
+use jb_core::model::{Model, PlatformKind};
 
 /// The backend of the model.
 pub(crate) fn for_model(model: Model) -> Box<dyn Backend> {
-    match model {
-        Model::Capsula | Model::PrestigioSmartvoice => {
-            Box::new(jb_rockchip::platform::Rockchip::new(model))
-        }
-        Model::CapsulaMiniAmlogic => Box::new(jb_amlogic::platform::Amlogic::new()),
+    match model.platform() {
+        PlatformKind::Rockchip => Box::new(jb_rockchip::platform::Rockchip::new(model)),
+        PlatformKind::Amlogic => Box::new(jb_amlogic::platform::Amlogic::new()),
     }
 }

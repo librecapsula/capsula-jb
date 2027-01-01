@@ -1,8 +1,9 @@
 # capsula-jb — конфигурация инструмента.
-#
+ota_host = "vcfw.vkcdn.ru"
+
 # Лоадер Капсулы: подписанный usbplug из OTA Capsule-14 44.90.
 # Он вшит в бинарник (resources/loader/loader.bin) — сеть не нужна.
-
+#
 # Константы RAM-патча usbplug. read_limit_addr указывает на u32 LE —
 # предел чтения (в секторах) внутри работающего usbplug; стоковое
 # значение 0x10000, всё выше читается 0xCC, поэтому перед дампом
@@ -14,11 +15,39 @@ signature1_hex = "29c54eb91f01096b02030054"
 signature2_addr = 0x03012390
 signature2_hex = "29c54eb91f01096bc2000054"
 
-# Версия штатной прошивки по модели колонки.
-[firmware_version]
-capsula = "44.90"
-capsula-mini-amlogic = "44.90"
-prestigio-smartvoice = "29.13.4-prod"
+# Версия и пакеты каждой модели. Ключ пакета совпадает с PLATFORM в devinfo.
+# Размер в байтах и SHA-256 относятся к полному файлу прошивки.
+# limited_platform применяется только при недоступном devinfo на Rockchip.
+[firmware.capsula]
+version = "44.90"
+limited_platform = "Capsule-14"
+
+[firmware.capsula.packages]
+Capsule-14             = { size = 49_494_545, sha256 = "b13af88714cfc114f2c6909c6e56a2ecbefc77d4fb857df0e78bacff0a44ad26" }
+Capsule-15             = { size = 50_924_049, sha256 = "aa219c810cfe5c0ac9d761832962ff33236e484a377b5076ee3cb1e56347fde4" }
+Capsula-mini-2         = { size = 50_952_721, sha256 = "eedeffe4585a24a199a89f11f6d06e94c62a1ef9ee3e148c578c390fd36e9286" }
+Capsula-mini-4         = { size = 50_919_953, sha256 = "ea941360e203353d39f417ba5be6562a1004422240ea2aabede28ee67082c152" }
+Capsula-mini-5         = { size = 50_924_049, sha256 = "3f62aafa96ca3db2ef072afde919cc2d5d3663d493ec3fd55663db41420100f0" }
+
+[firmware.capsula-mini-amlogic]
+version = "44.90"
+
+[firmware.capsula-mini-amlogic.packages]
+Capsula-mini-6         = { size = 63_473_152, sha256 = "7aa9055240b33f4115524b7d7b149653ae867309870baa2ce6e64382d050641c" }
+
+[firmware.prestigio-smartvoice]
+version = "29.13.4-prod"
+limited_platform = "prestigio-smartvoice-1"
+
+[firmware.prestigio-smartvoice.packages]
+prestigio-smartvoice-1 = { size = 52_595_217, sha256 = "af8f019a14c9ed84f0713a1d8d489b099761c1547cf163ffef3bd73bbcf25159" }
+
+# Orca присутствует только в каталоге. Сумма относится к .bin после распаковки gzip.
+[firmware.orca]
+version = "44.87"
+
+[firmware.orca.packages]
+orca-1 = { size = 114_960_896, sha256 = "694e28d95c1abcdb124cfea47b01a6afacb694515644f736c9ff2db4a484bfd3" }
 
 # Инструкции режима лоадера — по каноническому имени модели
 # (jb_core::model::Model::name): то, что инструмент печатает/показывает,

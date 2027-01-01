@@ -1,20 +1,13 @@
 //! Device bring-up and pipeline primitives shared by the operations.
 //!
-//! The production connect (`platform::connect_once`) runs bring-up with
-//! [`Goal::UsbPlug`]: the loader persona (330d) identifies the column,
-//! then it is reset into MaskROM and OUR usbplug is loaded into RAM
-//! from the OTA loader (the RAM-patch address is only known for this
-//! build, so the DRAM signatures are always verified). A column that
-//! cannot run it — the first generation by its serial, or a batch with
-//! an incompatible BootROM (the maskrom→loader hand-off fails on some
-//! 0100 units) — comes back as [`BringUpError::FirstGeneration`]: the
-//! caller asks the user and re-connects with [`Goal::StockLoader`]
-//! over the stock u-boot rockusb loader (330d) alone.
+//! Prestigio always uses the stock loader. Capsula offers limited compatibility
+//! for first-generation serials and for 010* after an unsuccessful UsbPlug start.
+//! An ordinary USB error does not identify a compatible board.
 //!
 //! The stock loader can read GPT and misc below its 32 MiB read limit.
 //! It can write partitions above the limit, with only partial read-back.
 
-use crate::firstgen::{is_batch_0100, is_first_generation};
+use crate::firstgen::{is_first_generation, is_revision_zero};
 use jb_core::config::Config;
 use jb_core::model::Model;
 use jb_core::progress::{DeviceWait, Progress, ProgressFn, WaitTimeout};
@@ -23,24 +16,21 @@ use rockusb::monitor::{POLL_INTERVAL, wait_download_mode};
 use rockusb::{Error as UsbError, LoaderContainer, MaskRomSession, NusbTransport, Transport};
 use std::time::{Duration, Instant};
 
-/// Bring-up error. `LoaderRejected`: the usbplug did not start — BootROM
-/// silently rejected the loader signature (an unsupported board).
-/// `FirstGeneration`: under [`Goal::UsbPlug`] the column cannot run our
-/// loader — either the first generation (the serial says so up front) or
-/// a batch with an incompatible BootROM (the maskrom→loader hand-off
-/// fails on some 0100 units); the only way on is the stock loader, so
-/// the caller must ask the user and wait for a 330d re-entry.
-/// `UnknownIdentity`: the wait for an identifying stock loader expired.
+/// Failure to start a loader does not establish a signature mismatch.
 #[derive(Debug, thiserror::Error)]
 pub enum BringUpError {
     #[error("прервано пользователем")]
     Cancelled,
     #[error(transparent)]
     Usb(#[from] rockusb::Error),
-    #[error("usbplug не запустился: BootROM отклонил лоадер")]
-    LoaderRejected,
-    #[error("первое поколение/несовместимый BootROM (S/N {serial}): полный бэкап невозможен")]
-    FirstGeneration { serial: String },
+    #[error("Служебный загрузчик не запустился. Проверьте USB и подключите колонку заново.")]
+    LoaderNotStarted,
+    #[error("Режим ограниченной совместимости (S/N {serial}). Полный бэкап недоступен.")]
+    LimitedCompatibility {
+        serial: String,
+        /// Only a failed service-loader start requires a power cycle.
+        reentry: bool,
+    },
     #[error("время ожидания истекло — не удалось прочитать серийный номер в режиме загрузчика")]
     UnknownIdentity,
 }
@@ -70,7 +60,7 @@ pub struct BroughtUp<T: Transport> {
     pub session: LoaderSession<T>,
     /// The first identifying stock-loader serial, kept for the entire session.
     pub serial: String,
-    /// First-generation mode on the stock loader (gift serial or batch 0100).
+    /// First-generation Capsula serial, independent of the selected loader.
     pub firstgen: bool,
 }
 
@@ -194,25 +184,13 @@ fn wait_for_download(
     }
 }
 
-/// What the caller needs from bring-up. The session persona follows
-/// the goal. The first generation never runs our usbplug (its locked
-/// BootROM rejects it) — with [`Goal::UsbPlug`] that is an error for
-/// the caller to settle with the user, with [`Goal::StockLoader`] the
-/// stock loader is kept.
+/// Identify the speaker before deciding which loader can be used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Goal {
-    /// Identity + the below-mask range (GPT at LBA 1, stock WRITE_LBA):
-    /// the stock loader (330d) is enough — the degraded (first
-    /// generation / incompatible-batch) re-connect.
-    /// No MaskROM round-trip or RAM download. Gift speakers and batch
-    /// 0100 use the first-generation firmware plan on this path.
+    /// Ask for consent before using a restricted loader.
+    Detect(Model),
+    /// The caller has accepted limited access and will check the serial.
     StockLoader(Model),
-    /// A session that can read above the stock 32 MiB read mask (the
-    /// full dump): our usbplug loaded into RAM. Never degrades on its
-    /// own: a first-generation serial or a loader the BootROM refuses
-    /// is [`BringUpError::FirstGeneration`] — the caller asks the user
-    /// and re-connects with [`Goal::StockLoader`].
-    UsbPlug,
 }
 
 const LOADER_HINT: &str = "Для чтения серийного номера нужен режим загрузчика.\n\
@@ -277,16 +255,7 @@ fn identify_loader(
 /// Bring the board into a working session. Only the stock loader
 /// identifies a speaker. Keep its serial across every later mode change.
 ///
-/// - Loader (330d) with a first-generation serial: [`Goal::StockLoader`]
-///   keeps the stock loader — `firstgen = true`; [`Goal::UsbPlug`]
-///   returns [`BringUpError::FirstGeneration`] without touching the
-///   board (its locked BootROM rejects our loader anyway);
-/// - Loader (330d) with a regular serial: [`Goal::StockLoader`] keeps
-///   the stock loader; [`Goal::UsbPlug`] resets into MaskROM and loads
-///   our loader — if it does not start (an incompatible-batch BootROM),
-///   [`BringUpError::FirstGeneration`] names the column for the caller
-///   to settle with the user;
-/// - Other USB modes or no usable serial: wait for an identifying loader.
+/// Both models require the same consent before attaching the stock loader.
 pub fn bring_up<B: Bus>(
     bus: &mut B,
     config: &Config,
@@ -296,45 +265,33 @@ pub fn bring_up<B: Bus>(
     progress: ProgressFn,
 ) -> Result<BroughtUp<B::T>, BringUpError> {
     let model = match goal {
-        Goal::StockLoader(model) => model,
-        Goal::UsbPlug => Model::Capsula,
+        Goal::Detect(model) | Goal::StockLoader(model) => model,
     };
     let serial = identify_loader(bus, config, model, wait, progress)?;
     let firstgen = model == Model::Capsula && is_first_generation(&serial);
-    // Under Goal::UsbPlug the first generation is the
-    // caller's decision, not ours: its locked BootROM
-    // rejects our loader, so ask (the caller shows the
-    // notice) instead of silently degrading. The board is
-    // NOT reset — it stays on the loader persona.
-    if firstgen && goal == Goal::UsbPlug {
-        return Err(BringUpError::FirstGeneration { serial });
-    }
-    // Both stay on the stock loader: first generation
-    // cannot run our usbplug at all, and a stock-loader
-    // goal never reads above the stock read mask.
-    if let Goal::StockLoader(model) = goal {
-        let firstgen = firstgen || (model == Model::Capsula && is_batch_0100(&serial));
-        let why = if model == Model::PrestigioSmartvoice {
-            model.label()
-        } else if firstgen {
-            "первое поколение"
-        } else {
-            "без полного бэкапа"
-        };
-        let session = attach_stock_loader(bus, progress, why)?;
+    if let Goal::StockLoader(_) = goal {
+        let session = attach_stock_loader(bus, progress, "режим ограниченной совместимости")?;
         return Ok(BroughtUp {
             session,
             serial,
             firstgen,
         });
     }
-    // The board reached MaskROM, so the pipe is fine: a
-    // loader that does not start there is an incompatible
-    // BootROM (some 0100 batches) — the same first-
-    // generation settlement, the column named for the
-    // caller.
-    let session = load_usbplug(bus, config, loader, progress)
-        .map_err(|e| first_generation_or(e, serial.clone()))?;
+    if model.requires_stock_loader() || firstgen {
+        return Err(BringUpError::LimitedCompatibility {
+            serial,
+            reentry: false,
+        });
+    }
+    let session = match load_usbplug(bus, config, loader, progress) {
+        Err(BringUpError::LoaderNotStarted) if is_revision_zero(&serial) => {
+            return Err(BringUpError::LimitedCompatibility {
+                serial,
+                reentry: true,
+            });
+        }
+        other => other?,
+    };
     Ok(BroughtUp {
         session,
         serial,
@@ -348,7 +305,7 @@ pub fn bring_up<B: Bus>(
 /// loader persona re-reads the serial and refuses a different column,
 /// a sighted usbplug is opened directly (its persona carries no
 /// serial). First generation re-attaches the stock loader; a regular
-/// column ends on a verified usbplug session ([`Goal::UsbPlug`]).
+/// column ends on a verified usbplug session.
 pub fn reattach<B: Bus>(
     bus: &mut B,
     config: &Config,
@@ -428,29 +385,10 @@ fn load_usbplug<B: Bus>(
     download_usbplug(bus, config, loader, progress)
 }
 
-/// How long the downloaded loader has to come up as the usbplug
-/// persona. On compatible hardware it enumerates within a couple of
-/// seconds; the locked first-generation BootROM silently drops the
-/// loader and the persona never appears — the maskrom entry itself
-/// proves the pipe is fine, so this deadline separates "incompatible
-/// BootROM" from a cable problem.
+/// Wait for the new USB persona after a completed transfer.
 const USBPLUG_WAIT: Duration = Duration::from_secs(10);
 
-/// A `bring_up` loader-start failure becomes [`BringUpError::
-/// FirstGeneration`] naming the column; anything else (a dead 330d
-/// session, a wrong mode) stays as-is for the caller to report.
-fn first_generation_or(e: BringUpError, serial: String) -> BringUpError {
-    match e {
-        BringUpError::LoaderRejected => BringUpError::FirstGeneration { serial },
-        other => other,
-    }
-}
-
-/// The board is in MaskROM: download our loader into RAM (flash
-/// untouched), wait for the usbplug persona and open a verified
-/// session. A download rejected over the wire (a USB transfer reset —
-/// the locked BootROM throws the loader out) is the same "did not
-/// start" as the persona never appearing.
+/// A transfer failure or missing persona only tells us that startup failed.
 fn download_usbplug<B: Bus>(
     bus: &mut B,
     config: &Config,
@@ -467,7 +405,7 @@ fn download_usbplug<B: Bus>(
             progress(Progress::Step(
                 "не удалось передать служебный загрузчик".into(),
             ));
-            BringUpError::LoaderRejected
+            BringUpError::LoaderNotStarted
         })?;
     }
     progress(Progress::Step("жду служебный загрузчик (до 10 с)".into()));
@@ -476,7 +414,7 @@ fn download_usbplug<B: Bus>(
         .is_err()
     {
         progress(Progress::Step("служебный загрузчик не запустился".into()));
-        return Err(BringUpError::LoaderRejected);
+        return Err(BringUpError::LoaderNotStarted);
     }
     let mut s = bus.open_loader(rockusb::DeviceMode::UsbPlug)?;
     verify_usbplug_signatures(&mut s, config, progress)?;

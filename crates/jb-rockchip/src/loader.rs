@@ -13,11 +13,11 @@ const LOADER_BIN: &[u8] = include_bytes!("../../../resources/loader/loader.bin")
 static LOADER: OnceLock<Result<LoaderContainer, String>> = OnceLock::new();
 
 /// The embedded loader, parsed and CRC32-verified once per process.
-pub fn embedded() -> Result<LoaderContainer, UsbError> {
+pub fn embedded() -> Result<&'static LoaderContainer, UsbError> {
     LOADER
         .get_or_init(|| LoaderContainer::parse(LOADER_BIN.to_vec()).map_err(|e| e.to_string()))
-        .clone()
-        .map_err(UsbError::Loader)
+        .as_ref()
+        .map_err(|error| UsbError::Loader(error.clone()))
 }
 
 #[cfg(test)]

@@ -19,7 +19,7 @@ use jb_core::config::Config;
 use jb_core::firmware::FirmwareInfo;
 use jb_core::format::humansize;
 use jb_core::model::Model;
-use jb_core::ota::{FirstgenBoot, Update};
+use jb_core::ota::{BootPriorities, Update};
 use jb_core::overlay::{JailbreakStatus, Overlay};
 use jb_core::progress::{ProgressFn, UserCancelled, WaitTimeout};
 use jb_core::scenario::{Platform, RestoreSet};
@@ -89,15 +89,15 @@ fn firstgen_repair<T: rockusb::Transport>(
     Ok(crate::firmware::firstgen_ab_repair(&sector)?.map(|bytes| (lba, bytes)))
 }
 
-fn read_firstgen_boot<T: rockusb::Transport>(
+fn read_boot_priorities<T: rockusb::Transport>(
     session: &mut rockusb::LoaderSession<T>,
     progress: ProgressFn,
-) -> Result<(crate::gpt::Gpt, FirstgenBoot)> {
+) -> Result<(crate::gpt::Gpt, BootPriorities)> {
     let (gpt, _) = crate::session::read_gpt(session, progress).map_err(device_error)?;
     let boot = if firstgen_repair(session, &gpt)?.is_some() {
-        FirstgenBoot::RestorePriorities
+        BootPriorities::RestorePriorities
     } else {
-        FirstgenBoot::Preserve
+        BootPriorities::Preserve
     };
     Ok((gpt, boot))
 }
@@ -122,7 +122,7 @@ fn write_update<T: rockusb::Transport>(
     images: &[crate::rkfw::Image<'_>],
     progress: ProgressFn,
 ) -> Result<()> {
-    let restricted = update.is_firstgen();
+    let restricted = update.is_limited();
     if !restricted {
         prepare_full_read(session, progress)?;
     }
@@ -156,44 +156,10 @@ fn write_update<T: rockusb::Transport>(
     Ok(())
 }
 
-/// Only known Capsule-14 speakers qualify for an update without a backup.
+/// The serial identifies the physical speaker across reconnects.
 struct Device<T: rockusb::Transport = NusbTransport> {
-    model: Model,
+    identity: Identity,
     session: rockusb::LoaderSession<T>,
-    serial: String,
-    /// Gift serial or batch 0100 on the stock loader.
-    firstgen: bool,
-    /// The session is our usbplug in RAM (readable above the stock
-    /// mask) — as opposed to the stock loader persona.
-    usbplug: bool,
-}
-
-impl<T: rockusb::Transport> Device<T> {
-    fn identity(&self) -> Identity {
-        Identity {
-            model: self.model,
-            serial: self.serial.clone(),
-            firstgen: self.firstgen,
-            restricted_loader: !self.usbplug,
-        }
-    }
-}
-
-/// How the next connect must run. `Fresh` is the default: the loader
-/// persona is reset into MaskROM and our usbplug is loaded into RAM.
-/// `StockOnly` is the accepted degraded flow (the user pressed
-/// "continue"): ONLY the stock loader persona (330d) is accepted (see
-/// [`Rockchip::present`]), nothing is ever downloaded into RAM again —
-/// restarting the tool resets to `Fresh`.
-#[derive(Default)]
-enum Prep {
-    #[default]
-    Fresh,
-    StockOnly {
-        /// The column the user consented for; a different serial on
-        /// re-entry restarts the fresh flow for the new column.
-        serial: String,
-    },
 }
 
 /// The rockchip platform. Holds the Windows driver session alive for
@@ -205,7 +171,8 @@ pub struct Rockchip {
     drivers: Option<win_drv::Session>,
     device: Option<Device>,
     gpt: Option<crate::gpt::Gpt>,
-    prep: Prep,
+    /// Consent for the stock loader applies only to this serial.
+    stock_serial: Option<String>,
 }
 
 impl Rockchip {
@@ -216,12 +183,12 @@ impl Rockchip {
             drivers: None,
             device: None,
             gpt: None,
-            prep: Prep::Fresh,
+            stock_serial: None,
         }
     }
 
     fn stock_loader_only(&self) -> bool {
-        self.model.connection_only() || matches!(self.prep, Prep::StockOnly { .. })
+        self.model.requires_stock_loader() || self.stock_serial.is_some()
     }
 }
 
@@ -269,20 +236,13 @@ impl Backend for Rockchip {
     ) -> Result<Identity, ConnectError> {
         self.gpt = None;
         let loader = crate::loader::embedded().context("не удалось разобрать вшитый лоадер")?;
-        let dev = self.connect_once(&mut crate::session::UsbBus, &loader, wait, progress)?;
-        if !dev.usbplug && self.model == Model::Capsula {
+        let dev = self.connect_once(&mut crate::session::UsbBus, loader, wait, progress)?;
+        if dev.identity.restricted_loader {
             log::info!(
-                "{} S/N {} (стоковый лоадер): полный бэкап невозможен — \
-                 маска 0xCC выше 32 МиБ, чтение userdata недоступно",
-                if dev.firstgen {
-                    "первое поколение"
-                } else {
-                    "несовместимый BootROM"
-                },
-                dev.serial
+                "Режим ограниченной совместимости. Штатный загрузчик, без проверки версии и без бэкапа."
             );
         }
-        let identity = dev.identity();
+        let identity = dev.identity.clone();
         self.device = Some(dev);
         Ok(identity)
     }
@@ -296,9 +256,13 @@ const FORMAT: Format = Format {
 };
 
 impl Platform for Rockchip {
+    fn model(&self) -> Model {
+        self.model
+    }
+
     fn read_firmware(&mut self, progress: ProgressFn) -> Result<Option<FirmwareInfo>> {
         let dev = self.device.as_mut().context(DeviceDisconnected)?;
-        if !dev.usbplug {
+        if dev.identity.restricted_loader {
             log::info!("стоковый лоадер не позволяет прочитать версию прошивки");
             return Ok(None);
         }
@@ -321,25 +285,27 @@ impl Platform for Rockchip {
     }
 
     fn restricted_loader(&self) -> bool {
-        self.device.as_ref().is_some_and(|dev| !dev.usbplug)
+        self.device
+            .as_ref()
+            .is_some_and(|dev| dev.identity.restricted_loader)
     }
 
-    fn firstgen_boot(&mut self, progress: ProgressFn) -> Result<FirstgenBoot> {
+    fn boot_priorities(&mut self, progress: ProgressFn) -> Result<BootPriorities> {
         let dev = self.device.as_mut().context(DeviceDisconnected)?;
         anyhow::ensure!(
-            dev.firstgen && !dev.usbplug,
-            "ожидалась Капсула первого поколения"
+            dev.identity.restricted_loader,
+            "ожидался режим ограниченной совместимости"
         );
-        let (gpt, boot) = read_firstgen_boot(&mut dev.session, progress)?;
+        let (gpt, boot) = read_boot_priorities(&mut dev.session, progress)?;
         self.gpt = Some(gpt);
         Ok(boot)
     }
 
-    fn repair_firstgen_boot(&mut self, progress: ProgressFn) -> Result<()> {
+    fn repair_boot_priorities(&mut self, progress: ProgressFn) -> Result<()> {
         let dev = self.device.as_mut().context(DeviceDisconnected)?;
         anyhow::ensure!(
-            dev.firstgen && !dev.usbplug,
-            "ожидалась Капсула первого поколения"
+            dev.identity.restricted_loader,
+            "ожидался режим ограниченной совместимости"
         );
         let gpt = self.gpt.as_ref().context("GPT не прочитан")?;
         write_firstgen_priorities(&mut dev.session, gpt, progress)
@@ -347,7 +313,10 @@ impl Platform for Rockchip {
 
     fn read_data(&mut self, progress: ProgressFn) -> Result<Vec<u8>> {
         let dev = self.device.as_mut().context(DeviceDisconnected)?;
-        anyhow::ensure!(dev.usbplug, "чтение userdata недоступно");
+        anyhow::ensure!(
+            !dev.identity.restricted_loader,
+            "чтение userdata недоступно"
+        );
         let s = &mut dev.session;
         let (gpt, _) = crate::session::read_gpt(s, progress).map_err(device_error)?;
         if let Some(measured) = &self.gpt {
@@ -365,17 +334,13 @@ impl Platform for Rockchip {
         )
     }
 
-    fn backup_format(&self) -> &'static Format {
-        if self.model == Model::PrestigioSmartvoice {
-            &Format {
-                model: Model::PrestigioSmartvoice,
-                inspect: |_, _| anyhow::bail!("Копии Prestigio SmartVoice пока не поддерживаются."),
-                verify: |_| anyhow::bail!("Копии Prestigio SmartVoice пока не поддерживаются."),
-                ..FORMAT
-            }
-        } else {
-            &FORMAT
-        }
+    fn backup_format(&self) -> Result<&'static Format> {
+        anyhow::ensure!(
+            self.model == FORMAT.model,
+            "Копии {} пока не поддерживаются.",
+            self.model.label()
+        );
+        Ok(&FORMAT)
     }
 
     fn backup_serial(&self) -> Result<String> {
@@ -383,6 +348,7 @@ impl Platform for Rockchip {
             .device
             .as_ref()
             .context(DeviceDisconnected)?
+            .identity
             .serial
             .clone())
     }
@@ -396,7 +362,17 @@ impl Platform for Rockchip {
             dir.parent().context("нет каталога бэкапов")?,
             &jb_core::backup_store::dir_name(&self.backup_serial()?),
         )?;
-        let images = self.dump_once(dir, progress)?;
+        let dev = self.device.as_mut().context(DeviceDisconnected)?;
+        let images = crate::backup::backup(
+            &mut dev.session,
+            self.config,
+            dir,
+            progress,
+            dev.identity.restricted_loader,
+        )
+        .map_err(device_error)
+        .context("снятие бэкапа")?;
+        std::fs::write(dir.join("serial.txt"), &dev.identity.serial)?;
         Self::seal_backup(dir, images)
     }
 
@@ -406,8 +382,8 @@ impl Platform for Rockchip {
         progress: ProgressFn,
     ) -> Result<u64> {
         let dev = self.device.as_mut().context(DeviceDisconnected)?;
-        // Reuse the GPT read with the first-generation A/B record.
-        if !dev.firstgen {
+        // Limited compatibility already read the GPT with the A/B record.
+        if !dev.identity.restricted_loader {
             let (gpt, _) = crate::session::read_gpt(&mut dev.session, progress)
                 .map_err(device_error)
                 .context("не удалось прочитать GPT колонки")?;
@@ -419,7 +395,7 @@ impl Platform for Rockchip {
         if let Some(entry) = backup {
             restore::check_layout(entry, gpt)?;
         }
-        if !dev.usbplug {
+        if dev.identity.restricted_loader {
             log::info!("раздел userdata: {} (из GPT колонки)", humansize(size));
         }
         Ok(size)
@@ -448,14 +424,18 @@ impl Platform for Rockchip {
         progress: ProgressFn,
     ) -> Result<()> {
         let dev = self.device.as_mut().context(DeviceDisconnected)?;
-        if update.is_firstgen() {
+        anyhow::ensure!(
+            dev.identity.model == update.model(),
+            "Пакет не соответствует выбранной модели."
+        );
+        if update.is_limited() {
             anyhow::ensure!(
-                dev.firstgen && !dev.usbplug && backup.is_none(),
-                "ожидалась Капсула первого поколения"
+                dev.identity.restricted_loader && backup.is_none(),
+                "ожидался режим ограниченной совместимости"
             );
         } else {
             anyhow::ensure!(
-                dev.usbplug && backup.is_some(),
+                !dev.identity.restricted_loader && backup.is_some(),
                 "для обновления нужен полный бэкап"
             );
         }
@@ -472,21 +452,39 @@ impl Platform for Rockchip {
         let part = gpt
             .find("userdata")
             .context("нет проверенной разметки userdata")?;
-        crate::flash::write_partition(&mut dev.session, part, image, !dev.usbplug, progress)
-            .map_err(device_error)
-            .context("запись userdata")
+        crate::flash::write_partition(
+            &mut dev.session,
+            part,
+            image,
+            dev.identity.restricted_loader,
+            progress,
+        )
+        .map_err(device_error)
+        .context("запись userdata")
     }
 
     fn restore_set(&mut self, progress: ProgressFn) -> Result<RestoreSet> {
+        let format = self.backup_format()?;
         let dev = self.device.as_mut().context(DeviceDisconnected)?;
-        let entry = FORMAT.verified_existing(&FORMAT.parent(), &dev.serial)?;
-        restore::plan(&mut dev.session, !dev.usbplug, entry, progress)
+        let entry = format.verified_existing(&format.parent(), &dev.identity.serial)?;
+        restore::plan(
+            &mut dev.session,
+            dev.identity.restricted_loader,
+            entry,
+            progress,
+        )
     }
 
     fn write_restore(&mut self, set: &RestoreSet, progress: ProgressFn) -> Result<()> {
         let dev = self.device.as_mut().context(DeviceDisconnected)?;
-        set.entry.ensure_identity(Model::Capsula, &dev.serial)?;
-        restore::write(&mut dev.session, !dev.usbplug, set, progress)
+        set.entry
+            .ensure_identity(dev.identity.model, &dev.identity.serial)?;
+        restore::write(
+            &mut dev.session,
+            dev.identity.restricted_loader,
+            set,
+            progress,
+        )
     }
 
     fn finish(&mut self, _progress: ProgressFn) -> Result<()> {
@@ -506,14 +504,14 @@ impl Platform for Rockchip {
         let target = if bus.is_empty() || path.is_empty() {
             // Some Windows controllers do not publish USB location paths.
             jb_adb::Target::Serial {
-                expected: &dev.serial,
+                expected: &dev.identity.serial,
                 fallback_port: None,
             }
         } else {
             jb_adb::Target::Port {
                 bus,
                 path,
-                loader_serial: &dev.serial,
+                loader_serial: &dev.identity.serial,
             }
         };
         jb_adb::check(
@@ -525,23 +523,18 @@ impl Platform for Rockchip {
     }
 }
 
-/// Only gift speakers are still in loader mode. A failed UsbPlug start
-/// requires a power cycle, including on batch 0100.
-fn degraded_notice(serial: &str) -> Vec<String> {
-    let by_serial = crate::firstgen::is_first_generation(serial);
-    let reason = if by_serial {
-        "Колонка первого поколения уже в режиме загрузчика."
-    } else if crate::firstgen::is_batch_0100(serial) {
-        "Загрузчик Capsula JB не запустился. Для этой колонки из партии 0100 доступен режим первого поколения."
+fn degraded_notice(model: Model, reentry: bool) -> Vec<String> {
+    let reason = if reentry {
+        "Загрузчик Capsula JB не запустился.".into()
     } else {
-        "Загрузчик Capsula JB не запустился."
+        format!("{} уже в режиме загрузчика.", model.label())
     };
     let mut notice = vec![
-        reason.into(),
+        reason,
         "Через штатный загрузчик нельзя создать или восстановить копию.".into(),
-        "Подключение не меняет данные. Прошивка удалит все данные.".into(),
+        "Подключение не меняет данные. Джейлбрейк удалит все данные.".into(),
     ];
-    if !by_serial {
+    if reentry {
         notice.push(
             "Снова переведите колонку в режим загрузчика. Оставьте USB подключённым, \
              отключите питание, зажмите Recovery и снова подайте питание. \
@@ -553,13 +546,7 @@ fn degraded_notice(serial: &str) -> Vec<String> {
 }
 
 impl Rockchip {
-    /// One connect attempt (no retries). Fresh: bring the column up on
-    /// our usbplug (MaskROM round-trip, RAM download); a column that
-    /// cannot run it — the first generation by its serial, or a batch
-    /// whose BootROM refuses the loader — becomes the degraded-flow
-    /// Attention for the user. StockOnly (after "continue"): attach the
-    /// stock loader, refusing a different column (that one gets the
-    /// fresh flow for itself).
+    /// Re-enter with the stock loader only after the connection prompt.
     fn connect_once<B: crate::session::Bus>(
         &mut self,
         bus: &mut B,
@@ -568,11 +555,11 @@ impl Rockchip {
         progress: ProgressFn,
     ) -> Result<Device<B::T>, ConnectError> {
         loop {
-            let stock_only = self.stock_loader_only();
+            let stock_only = self.stock_serial.is_some();
             let goal = if stock_only {
                 crate::session::Goal::StockLoader(self.model)
             } else {
-                crate::session::Goal::UsbPlug
+                crate::session::Goal::Detect(self.model)
             };
             let up = crate::session::bring_up(bus, self.config, loader, wait, goal, progress)
                 .map_err(|e| match e {
@@ -583,23 +570,18 @@ impl Rockchip {
                         anyhow!(WaitTimeout)
                             .context("определение серийного номера в режиме загрузчика"),
                     ),
-                    // bring_up never surfaces a raw LoaderRejected
-                    // under Goal::UsbPlug — it becomes this variant
-                    // naming the column (first_generation_or).
-                    crate::session::BringUpError::FirstGeneration { serial } => {
-                        // The user decides; on "continue" ONLY this column's
-                        // stock loader (330d re-entry) is accepted.
-                        let notice = degraded_notice(&serial);
+                    crate::session::BringUpError::LimitedCompatibility { serial, reentry } => {
+                        let notice = degraded_notice(self.model, reentry);
                         log::warn!(
-                            "полный бэкап невозможен: колонка с S/N {serial} не запускает \
-                         загрузчик Capsula JB (первое поколение или несовместимая партия)"
+                            "{} · S/N {serial} · Ограниченный загрузчик",
+                            self.model.label()
                         );
-                        self.prep = Prep::StockOnly { serial };
+                        self.stock_serial = Some(serial);
                         ConnectError::Attention { notice }
                     }
                     e => ConnectError::Fatal(anyhow!(e)),
                 })?;
-            if let Prep::StockOnly { serial } = &self.prep
+            if let Some(serial) = &self.stock_serial
                 && &up.serial != serial
             {
                 // a different column showed up in the loader persona:
@@ -610,32 +592,19 @@ impl Rockchip {
                     up.serial,
                     serial
                 );
-                self.prep = Prep::Fresh;
+                self.stock_serial = None;
                 continue;
             }
             return Ok(Device {
-                model: self.model,
+                identity: Identity {
+                    model: self.model,
+                    serial: up.serial,
+                    firstgen: up.firstgen,
+                    restricted_loader: stock_only,
+                },
                 session: up.session,
-                serial: up.serial,
-                firstgen: up.firstgen,
-                usbplug: !stock_only,
             });
         }
-    }
-
-    /// One dump attempt (no retries): make sure the session persona can
-    /// read the whole flash (usbplug on a regular column) and take the
-    /// dump. Re-attaches from whatever persona the board was left in
-    /// by a previous failed attempt.
-    fn dump_once(&mut self, dir: &Path, progress: ProgressFn) -> Result<Vec<catalog::ImageEntry>> {
-        self.ensure_usbplug(progress)?;
-        let dev = self.device.as_mut().context(DeviceDisconnected)?;
-        let images =
-            crate::backup::backup(&mut dev.session, self.config, dir, progress, !dev.usbplug)
-                .map_err(device_error)
-                .context("снятие бэкапа")?;
-        std::fs::write(dir.join("serial.txt"), &dev.serial)?;
-        Ok(images)
     }
 
     /// Seal a finished dump as the v2 backup: hash the small extras,
@@ -659,7 +628,7 @@ impl Rockchip {
         }
         let manifest = BackupManifest {
             format: catalog::FORMAT,
-            model: Model::Capsula,
+            model: FORMAT.model,
             serial: dir
                 .file_name()
                 .map(|k| k.to_string_lossy().into_owned())
@@ -677,39 +646,6 @@ impl Rockchip {
         };
         crate::inventory::verify(&entry).context("проверка нового бэкапа")?;
         catalog::publish(dir, entry.manifest).context("публикация backup.json")
-    }
-
-    /// Switch the connected regular column from the stock loader to
-    /// our usbplug session (the readable-dump persona). No-op when the
-    /// session is usbplug already; otherwise re-attaches — from the
-    /// loader persona, a leftover usbplug of ours or a raw MaskROM.
-    fn ensure_usbplug(&mut self, progress: ProgressFn) -> Result<()> {
-        let (serial, usbplug) = self
-            .device
-            .as_ref()
-            .map(|d| (d.serial.clone(), d.usbplug))
-            .context(DeviceDisconnected)?;
-        if usbplug {
-            return Ok(());
-        }
-        let loader = crate::loader::embedded().context("не удалось разобрать вшитый лоадер")?;
-        let mut bus = crate::session::UsbBus;
-        let s = crate::session::reattach(&mut bus, self.config, &loader, &serial, false, progress)
-            .map_err(|e| match e {
-                crate::session::BringUpError::Cancelled => UserCancelled.into(),
-                crate::session::BringUpError::UnknownIdentity => WaitTimeout.into(),
-                crate::session::BringUpError::Usb(e) => device_error(e),
-                crate::session::BringUpError::LoaderRejected => anyhow!(
-                    "usbplug не запустился: BootROM отклонил лоадер (неподдерживаемая \
-                 плата или первое поколение в MaskROM — отпустите Recovery и \
-                 войдите в режим лоадера заново)"
-                ),
-                e => e.into(),
-            })?;
-        let dev = self.device.as_mut().expect("проверено выше");
-        dev.session = s;
-        dev.usbplug = true;
-        Ok(())
     }
 }
 

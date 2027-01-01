@@ -51,10 +51,10 @@ pub fn window_icon() -> anyhow::Result<window::Icon> {
 }
 
 pub fn view(app: &App) -> View<'_> {
-    let content = match app.screen {
-        Screen::ModelSelect => connection::picker(app),
-        _ => iced::widget::responsive(move |size| session(app, size.height)).into(),
-    };
+    let content = iced::widget::responsive(move |size| match app.screen {
+        Screen::ModelSelect => connection::picker(app, size.width),
+        _ => session(app, size.height),
+    });
     let base = container(column![header(app), content])
         .width(Fill)
         .height(Fill)
@@ -228,6 +228,13 @@ fn session(app: &App, height: f32) -> View<'_> {
 
 fn firmware_update<'a>(current: &str, target: &str) -> iced::widget::Text<'a> {
     text(format!("Прошивка будет обновлена с {current} до {target}")).font(BOLD)
+}
+
+fn limited_update<'a>(platform: &str, target: &str) -> iced::widget::Text<'a> {
+    text(format!(
+        "Установлю прошивку {target} для {platform} в оба слота. Текущая версия неизвестна."
+    ))
+    .font(BOLD)
 }
 
 fn settings_summary(settings: &jb_core::scenario::Params) -> String {

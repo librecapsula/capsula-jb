@@ -57,12 +57,12 @@ impl Report {
                 self.serial_prefix = mask::serial_prefix(&identity.serial).map(str::to_owned);
                 self.mask.remember_serial(&identity.serial);
                 if identity.restricted_loader {
-                    "Подключено с ограниченным загрузчиком".into()
+                    "Режим ограниченной совместимости".into()
                 } else {
                     "Колонка подключена".into()
                 }
             }
-            Event::AttentionRequested { .. } => "Обнаружен ограниченный загрузчик".into(),
+            Event::AttentionRequested { .. } => "Доступен режим ограниченной совместимости".into(),
             Event::ConnectFailed { .. } => "Ошибка подключения".into(),
             Event::BackupState(state) => {
                 if let BackupState::Complete { dir } | BackupState::Invalid { dir, .. } = state {
