@@ -5,19 +5,53 @@ use tokio::io::duplex;
 
 #[test]
 fn match_only_the_rebooted_speaker() {
-    let mini = Target::Serial("ABC123");
-    assert!(mini.matches(Some("abc123"), "1", &[1]));
+    let mini = Target::Serial {
+        expected: "ABC123",
+        fallback_port: None,
+    };
+    assert!(mini.matches(Some("abc123"), "1", &[1], true));
     for serial in [None, Some(""), Some("ABC124")] {
-        assert!(!mini.matches(serial, "1", &[1]));
+        assert!(!mini.matches(serial, "1", &[1], true));
     }
+    assert_eq!(mini.server_candidate(None, true), None);
     let rockchip = Target::Port {
         bus: "2",
         path: &[3, 1],
         loader_serial: "RK123",
     };
-    assert!(rockchip.matches(None, "2", &[3, 1]));
-    assert!(!rockchip.matches(None, "1", &[3, 1]));
-    assert!(!rockchip.matches(None, "2", &[3, 2]));
+    assert!(rockchip.matches(None, "2", &[3, 1], true));
+    assert!(!rockchip.matches(None, "1", &[3, 1], true));
+    assert!(!rockchip.matches(None, "2", &[3, 2], true));
+}
+
+#[test]
+fn mini_uses_the_reboot_port_only_when_the_usb_serial_is_unavailable() {
+    let mini = Target::Serial {
+        expected: "ABCDEF12",
+        fallback_port: Some(("1", &[4, 2])),
+    };
+    for (serial, bus, path, only, expected) in [
+        (None, "1", [4, 2], true, cfg!(windows)),
+        (None, "1", [4, 2], false, false),
+        (None, "1", [4, 1], true, false),
+        (None, "2", [4, 2], true, false),
+        (Some("AABBCCDD"), "1", [4, 2], true, false),
+        (Some("abcdef12"), "2", [1, 3], false, true),
+    ] {
+        assert_eq!(mini.matches(serial, bus, &path, only), expected);
+    }
+    assert_eq!(
+        mini.server_candidate(None, true),
+        cfg!(windows).then_some("ABCDEF12")
+    );
+    assert_eq!(mini.server_candidate(None, false), None);
+    for port in [("", &[1][..]), ("1", &[])] {
+        let target = Target::Serial {
+            expected: "ABCDEF12",
+            fallback_port: Some(port),
+        };
+        assert!(!target.matches(None, port.0, port.1, true));
+    }
 }
 
 #[test]
@@ -37,7 +71,6 @@ fn loader_serial_is_a_last_resort_for_one_port_matched_gadget() {
     ] {
         assert_eq!(rockchip.server_candidate(usb, only), expected);
     }
-    assert_eq!(Target::Serial("MINI").server_candidate(None, true), None);
     for loader_serial in ["", "000000000", "0123456789ABCDEF", "192.0.2.1:5555"] {
         let target = Target::Port {
             bus: "2",

@@ -495,7 +495,10 @@ impl Platform for Rockchip {
         let (bus, path) = dev.session.usb_port();
         let target = if bus.is_empty() || path.is_empty() {
             // Some Windows controllers do not publish USB location paths.
-            jb_adb::Target::Serial(&dev.serial)
+            jb_adb::Target::Serial {
+                expected: &dev.serial,
+                fallback_port: None,
+            }
         } else {
             jb_adb::Target::Port {
                 bus,

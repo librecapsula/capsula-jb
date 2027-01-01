@@ -19,7 +19,10 @@ const POLL: Duration = Duration::from_millis(200);
 /// The loader and Linux gadget have different USB IDs. Mini preserves
 /// its serial. Rockchip can report a different serial from devinfo.
 pub enum Target<'a> {
-    Serial(&'a str),
+    Serial {
+        expected: &'a str,
+        fallback_port: Option<(&'a str, &'a [u8])>,
+    },
     Port {
         bus: &'a str,
         path: &'a [u8],
@@ -28,14 +31,19 @@ pub enum Target<'a> {
 }
 
 impl Target<'_> {
-    fn matches(&self, serial: Option<&str>, bus_id: &str, port: &[u8]) -> bool {
+    fn matches(&self, serial: Option<&str>, bus_id: &str, port: &[u8], only_gadget: bool) -> bool {
+        let same_port = |(bus, path): (&str, &[u8])| {
+            !bus.is_empty() && !path.is_empty() && bus == bus_id && path == port
+        };
         match self {
-            Self::Serial(expected) => {
-                serial.is_some_and(|s| !s.is_empty() && s.eq_ignore_ascii_case(expected))
-            }
-            Self::Port { bus, path, .. } => {
-                !bus.is_empty() && !path.is_empty() && *bus == bus_id && *path == port
-            }
+            Self::Serial {
+                expected,
+                fallback_port,
+            } => match serial {
+                Some(s) => !s.is_empty() && s.eq_ignore_ascii_case(expected),
+                None => cfg!(windows) && only_gadget && fallback_port.is_some_and(same_port),
+            },
+            Self::Port { bus, path, .. } => same_port((bus, path)),
         }
     }
 
@@ -43,11 +51,19 @@ impl Target<'_> {
     // A Windows hub can fail to return iSerialNumber while adb owns WinUSB.
     // Never override a readable gadget serial or guess between two speakers.
     fn server_candidate<'a>(&'a self, usb: Option<&'a str>, only_gadget: bool) -> Option<&'a str> {
-        let serial = match (usb, self) {
-            (Some(serial), _) => serial,
-            (None, Self::Port { loader_serial, .. }) if cfg!(windows) && only_gadget => {
-                loader_serial
-            }
+        let serial = match usb {
+            Some(serial) => serial,
+            None if cfg!(windows) && only_gadget => match self {
+                Self::Port { loader_serial, .. } => loader_serial,
+                Self::Serial {
+                    expected,
+                    fallback_port: Some(_),
+                } => expected,
+                Self::Serial {
+                    fallback_port: None,
+                    ..
+                } => return None,
+            },
             _ => return None,
         };
         (!serial.trim_matches('0').is_empty()
@@ -80,36 +96,49 @@ pub fn check(
 
 struct Gadget {
     info: DeviceInfo,
+    // Keep the result of the same read that passed the identity check.
+    serial: Option<String>,
     only_gadget: bool,
 }
 
 async fn find(usb_id: (u16, u16), target: &Target<'_>) -> Option<(nusb::DeviceId, Gadget)> {
     let mut found = None;
-    let mut count = 0;
-    for info in nusb::list_devices().await.ok()? {
-        if (info.vendor_id(), info.product_id()) != usb_id {
-            continue;
-        }
-        count += 1;
+    let devices: Vec<_> = nusb::list_devices()
+        .await
+        .ok()?
+        .filter(|d| (d.vendor_id(), d.product_id()) == usb_id)
+        .collect();
+    let only_gadget = devices.len() == 1;
+    for info in devices {
         let serial = match target {
-            Target::Serial(_) => info.get_serial_number_string().await.ok().flatten(),
+            Target::Serial { .. } => info
+                .get_serial_number_string()
+                .await
+                .ok()
+                .flatten()
+                .filter(|s| !s.is_empty()),
             Target::Port { .. } => None,
         };
-        if target.matches(serial.as_deref(), info.bus_id(), info.port_chain()) {
+        if target.matches(
+            serial.as_deref(),
+            info.bus_id(),
+            info.port_chain(),
+            only_gadget,
+        ) {
             if found.is_some() {
                 return None; // Never pick the first of two ambiguous devices.
             }
-            found = Some(info);
+            found = Some((
+                info.id(),
+                Gadget {
+                    info,
+                    serial,
+                    only_gadget,
+                },
+            ));
         }
     }
-    let info = found?;
-    Some((
-        info.id(),
-        Gadget {
-            info,
-            only_gadget: count == 1,
-        },
-    ))
+    found
 }
 
 // A stock boot can briefly enumerate without adbd. Restart the full interval
@@ -149,7 +178,10 @@ async fn probe(gadget: Gadget, target: &Target<'_>, marker: &str) -> Result<Opti
     // An existing adb server may already own the interface. Use only its
     // entry for the selected USB serial. Never start, stop or restart it.
     let info = gadget.info;
-    let usb = info.get_serial_number_string().await.ok().flatten();
+    let usb = match target {
+        Target::Serial { .. } => gadget.serial,
+        Target::Port { .. } => info.get_serial_number_string().await.ok().flatten(),
+    };
     if let Some(serial) = target.server_candidate(usb.as_deref(), gadget.only_gadget) {
         let host = HostClient::local();
         if let Ok(Ok(devices)) = timeout(Duration::from_millis(500), host.devices()).await
@@ -159,6 +191,12 @@ async fn probe(gadget: Gadget, target: &Target<'_>, marker: &str) -> Result<Opti
         }
     }
 
+    // Other Android devices use Mini's VID/PID. A port alone never grants
+    // permission to claim their ADB interface.
+    ensure!(
+        !matches!(target, Target::Serial { .. }) || usb.is_some(),
+        "Windows не вернула серийный номер Mini, а ADB-сервер не подтвердил устройство."
+    );
     let number = adb_interface(&info).await?;
     let usb = usb::open(&usb::UsbDeviceInfo::from_parts(info, number))
         .await

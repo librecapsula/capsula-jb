@@ -300,6 +300,8 @@ pub struct Amlogic {
     config: &'static Config,
     drivers: Option<win_drv::Session>,
     session: Option<AmlogicSession<NusbTransport>>,
+    /// Preserve the last verified port for ADB retries after reset.
+    reboot_port: Option<(String, Vec<u8>)>,
     /// The environment bytes read at connect — the identity source and
     /// the input of `capture::start_capture`.
     env_raw: Option<Vec<u8>>,
@@ -316,6 +318,7 @@ impl Amlogic {
             config: Config::embedded(),
             drivers: None,
             session: None,
+            reboot_port: None,
             env_raw: None,
             last_live: None,
             rootfs: None,
@@ -373,6 +376,7 @@ impl Backend for Amlogic {
         progress: ProgressFn,
     ) -> Result<Identity, ConnectError> {
         self.session = None;
+        self.reboot_port = None;
         self.env_raw = None;
         self.last_live = None;
         self.rootfs = None;
@@ -596,6 +600,8 @@ impl Platform for Amlogic {
 
     fn finish(&mut self, _progress: ProgressFn) -> Result<()> {
         let mut s = self.session.take().context(DeviceDisconnected)?;
+        let (bus, path) = s.transport().usb_port();
+        self.reboot_port = Some((bus.to_owned(), path.to_vec()));
         // reboot (u-boot reset; the gadget dies mid-status — expected)
         // and wait for the board to leave the bus
         log::info!("перезагружаю колонку...");
@@ -620,7 +626,13 @@ impl Platform for Amlogic {
             capture::serial_number(self.env_raw.as_deref().context("нет окружения колонки")?)?;
         jb_adb::check(
             amlogic::monitor::ADB_USB_ID,
-            jb_adb::Target::Serial(&serial),
+            jb_adb::Target::Serial {
+                expected: &serial,
+                fallback_port: self
+                    .reboot_port
+                    .as_ref()
+                    .map(|(bus, path)| (bus.as_str(), path.as_slice())),
+            },
             stable,
             marker,
         )
